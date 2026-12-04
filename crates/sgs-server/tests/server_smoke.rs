@@ -221,7 +221,10 @@ async fn ws_endpoint_completes_handshake_and_handles_smoke_messages() {
     // Ping -> Pong roundtrip.
     let ping = serde_json::to_string(&ClientMessage::Ping { seq: 42 }).unwrap();
     ws.send(Message::Text(ping.into())).await.unwrap();
-    assert_eq!(recv_server_msg(&mut ws).await, ServerMessage::Pong { seq: 42 });
+    assert_eq!(
+        recv_server_msg(&mut ws).await,
+        ServerMessage::Pong { seq: 42 }
+    );
 
     // SubmitAction in M0 returns structured ActionRejected with the matching PromptId.
     let action_msg = serde_json::to_string(&ClientMessage::SubmitAction {

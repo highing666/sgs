@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "sgs-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "gen_ts"
+path = "src/bin/gen_ts.rs"
+required-features = ["ts-rs"]
+
 [features]
 default = []
 ts-rs = ["dep:ts-rs", "sgs-core/ts-rs"]

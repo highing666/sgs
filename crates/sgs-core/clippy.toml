@@ -1,0 +1,26 @@
+# Enforce sgs-core zero-I/O and deterministic simulation boundaries
+# (see docs/spec/02-core-engine.md §1 and §4.3).
+
+disallowed-types = [
+    { path = "std::time::SystemTime", reason = "sgs-core must be deterministic and zero-I/O" },
+    { path = "std::time::Instant", reason = "sgs-core must be deterministic and zero-I/O" },
+    { path = "std::collections::hash_map::DefaultHasher", reason = "use a cross-platform fixed-seed hash for state_hash" },
+    { path = "std::fs::File", reason = "sgs-core must be zero-I/O" },
+    { path = "std::fs::OpenOptions", reason = "sgs-core must be zero-I/O" },
+    { path = "std::net::TcpListener", reason = "sgs-core must be zero-I/O" },
+    { path = "std::net::TcpStream", reason = "sgs-core must be zero-I/O" },
+    { path = "std::net::UdpSocket", reason = "sgs-core must be zero-I/O" },
+    { path = "rand::rngs::StdRng", reason = "use rand_chacha::ChaCha8Rng for cross-platform determinism" },
+    { path = "rand::rngs::SmallRng", reason = "use rand_chacha::ChaCha8Rng for cross-platform determinism" },
+]
+
+disallowed-methods = [
+    { path = "std::fs::read", reason = "sgs-core must be zero-I/O" },
+    { path = "std::fs::read_to_string", reason = "sgs-core must be zero-I/O" },
+    { path = "std::fs::write", reason = "sgs-core must be zero-I/O" },
+    { path = "std::fs::read_dir", reason = "sgs-core must be zero-I/O" },
+    { path = "std::env::var", reason = "sgs-core must be deterministic and zero-I/O" },
+    { path = "std::env::var_os", reason = "sgs-core must be deterministic and zero-I/O" },
+    { path = "rand::rng", reason = "use an explicit seeded ChaCha8Rng" },
+    { path = "rand::thread_rng", reason = "use an explicit seeded ChaCha8Rng" },
+]

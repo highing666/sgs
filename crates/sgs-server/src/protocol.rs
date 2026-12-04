@@ -90,9 +90,6 @@ pub fn render_protocol_ts() -> String {
 
 #[cfg(all(test, feature = "ts-rs"))]
 mod ts_export_tests {
-    use std::fs;
-    use std::path::PathBuf;
-
     use super::*;
 
     #[test]
@@ -121,17 +118,5 @@ mod ts_export_tests {
             !ts.contains("bigint"),
             "JSON wire protocol should not emit bigint:\n{ts}"
         );
-    }
-
-    #[test]
-    #[ignore = "invoked explicitly by `make gen-ts` to write web/src/generated/protocol.ts"]
-    fn export_protocol_ts() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let out_path = manifest_dir.join("../../web/src/generated/protocol.ts");
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).expect("create generated directory");
-        }
-        let content = render_protocol_ts();
-        fs::write(&out_path, content).expect("write web/src/generated/protocol.ts");
     }
 }
