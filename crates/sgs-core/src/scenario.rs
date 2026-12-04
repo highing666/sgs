@@ -123,6 +123,7 @@ impl ScenarioBuilder {
             move_batches: [MoveBatch::default(); crate::MOVE_BATCH_POOL_CAP],
             pending: PendingDecision::default(),
             pending_blind_map: FixedVec::new(),
+            draft_picks: core::array::from_fn(|i| GeneralId(i as u8)),
         };
 
         Self {
@@ -166,11 +167,14 @@ impl ScenarioBuilder {
         let def = general_def(general);
         let p = &mut self.state.players[seat.index()];
         p.general = general;
+        p.general_picked = true;
+        p.general_revealed = true;
         p.kingdom = def.kingdom;
         p.gender = def.gender;
         let bonus = if p.role == Role::Lord { 1 } else { 0 };
         p.max_hp = def.max_hp + bonus;
         p.hp = p.max_hp;
+        self.state.draft_picks[seat.index()] = general;
         self
     }
 

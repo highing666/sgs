@@ -39,6 +39,16 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
     let pending = &state.pending;
     let kind = match pending.kind {
         PendingDecisionKind::None => return None,
+        PendingDecisionKind::DraftLord { candidates } => PromptKind::DraftLord {
+            candidates: candidates.to_vec(),
+        },
+        PendingDecisionKind::DraftOther {
+            candidates,
+            lord_general,
+        } => PromptKind::DraftOther {
+            candidates: candidates.to_vec(),
+            lord_general,
+        },
         PendingDecisionKind::PlayPhase => PromptKind::PlayPhase {
             playable_cards: compute_playable_basic_cards(state, pending.seat),
             usable_skills: Vec::new(),
@@ -279,7 +289,7 @@ pub fn project_view(state: &GameState, viewer: ViewerScope) -> PlayerView {
         let is_self = viewer_seat == Some(target);
         let role_visible =
             is_finished || p.role_revealed || target == Seat::LORD || !p.alive || is_self;
-        let general_visible = is_finished || p.general_revealed || is_self;
+        let general_visible = is_finished || p.general_revealed || (is_self && p.general_picked);
         let can_see_private_piles = is_finished || (is_self && p.alive);
 
         let (distance_from_me, in_my_attack_range) = match viewer_seat {
@@ -295,8 +305,8 @@ pub fn project_view(state: &GameState, viewer: ViewerScope) -> PlayerView {
             general: general_visible.then_some(p.general),
             kingdom: general_visible.then_some(p.kingdom),
             gender: general_visible.then_some(p.gender),
-            hp: p.hp,
-            max_hp: p.max_hp,
+            hp: if general_visible { p.hp } else { 0 },
+            max_hp: if general_visible { p.max_hp } else { 0 },
             alive: p.alive,
             hand_count: state.zones.hand(target).len() as u16,
             equips: project_equips(state, target),
@@ -452,6 +462,10 @@ pub enum LeakError {
         viewer: ViewerScope,
         target: Seat,
     },
+    HiddenGeneralLeaked {
+        viewer: ViewerScope,
+        target: Seat,
+    },
     HiddenHandCardLeaked {
         viewer: ViewerScope,
         card_id: CardId,
@@ -516,6 +530,23 @@ pub fn verify_zero_leakage(state: &GameState) -> Result<(), LeakError> {
                 || viewer_seat == Some(target);
             if !may_see_role && view.seats[target.index()].role.is_some() {
                 return Err(LeakError::HiddenRoleLeaked {
+                    viewer: scope,
+                    target,
+                });
+            }
+
+            let may_see_general = is_finished
+                || p.general_revealed
+                || (viewer_seat == Some(target) && p.general_picked);
+            let sv = &view.seats[target.index()];
+            if !may_see_general
+                && (sv.general.is_some()
+                    || sv.kingdom.is_some()
+                    || sv.gender.is_some()
+                    || sv.hp != 0
+                    || sv.max_hp != 0)
+            {
+                return Err(LeakError::HiddenGeneralLeaked {
                     viewer: scope,
                     target,
                 });

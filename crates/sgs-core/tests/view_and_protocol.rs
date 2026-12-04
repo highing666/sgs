@@ -1,15 +1,36 @@
+use sgs_core::engine::{apply_action, step_until_decision};
 use sgs_core::view::{
     build_blind_hand_slots, project_god_view, project_view, resolve_blind_hand_slot,
     verify_zero_leakage,
 };
 use sgs_core::{
-    CardId, GameState, HiddenHandSlot, MatchConfig, MatchResult, MatchStatus, Role, SEAT_COUNT,
-    Seat, SpecialPileKind, ViewerScope, Zone,
+    Action, CardId, GameState, HiddenHandSlot, MatchConfig, MatchResult, MatchStatus, NoopSink,
+    PromptKind, Role, SEAT_COUNT, Seat, SpecialPileKind, StepOutcome, ViewerScope, Zone,
 };
+
+fn new_post_draft_match(seed: u64) -> GameState {
+    let mut state = GameState::new_match(MatchConfig::standard_eight_player(), seed);
+    let mut sink = NoopSink;
+    while state.status == MatchStatus::Drafting {
+        let prompt = match step_until_decision(&mut state, &mut sink) {
+            StepOutcome::NeedDecision(p) => p,
+            other => panic!("expected draft prompt, got {other:?}"),
+        };
+        let general_id = match prompt.kind {
+            PromptKind::DraftLord { candidates } | PromptKind::DraftOther { candidates, .. } => {
+                candidates[0]
+            }
+            other => panic!("unexpected prompt during draft: {other:?}"),
+        };
+        apply_action(&mut state, Action::PickGeneral { general_id }, &mut sink)
+            .expect("draft pick");
+    }
+    state
+}
 
 #[test]
 fn project_view_enforces_strict_zero_leakage_across_all_8_seats_and_dead_observer() {
-    let mut state = GameState::new_match(MatchConfig::standard_eight_player(), 99);
+    let mut state = new_post_draft_match(99);
 
     // Put a card into seat 2's hidden SpecialPile (Qianxun)
     let hidden_sp_card = state.zones.draw_pile.as_slice()[0];
@@ -107,7 +128,7 @@ fn project_view_enforces_strict_zero_leakage_across_all_8_seats_and_dead_observe
 
 #[test]
 fn hidden_hand_slot_blind_pick_is_deterministic_bijection_and_rejects_invalid_slots() {
-    let mut state_a = GameState::new_match(MatchConfig::standard_eight_player(), 777);
+    let mut state_a = new_post_draft_match(777);
     let mut state_b = state_a;
 
     let slots_a = build_blind_hand_slots(&mut state_a, Seat(2));
