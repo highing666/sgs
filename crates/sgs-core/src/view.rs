@@ -1,10 +1,10 @@
-use crate::engine::compute_playable_cards;
 use crate::engine::judge::eligible_retrial_cards;
+use crate::engine::{compute_playable_cards, compute_usable_skills};
 use crate::protocol::{
-    ActiveDecisionView, CardView, ChooseOptionReason, ChooseZoneReason, DyingContext,
-    EquipSlotsView, GodView, JudgeCardView, NullifyContext, PlayerView, ProcessingCardView, Prompt,
-    PromptKind, PromptOption, RespondKind, SeatGodView, SeatPublicView, SelectCardsReason,
-    SkillSource, SpecialPileView, TriggerSkillOption, ViewerScope,
+    ActiveDecisionView, CardView, ChooseOptionReason, DyingContext, EquipSlotsView, GodView,
+    JudgeCardView, NullifyContext, PlayerView, ProcessingCardView, Prompt, PromptKind,
+    PromptOption, RespondKind, SeatGodView, SeatPublicView, SelectCardsReason, SkillSource,
+    SpecialPileView, TriggerSkillOption, ViewerScope,
 };
 use crate::queries::{distance, in_attack_range};
 use crate::skills::{SkillBucket, skill_meta};
@@ -52,7 +52,7 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
         },
         PendingDecisionKind::PlayPhase => PromptKind::PlayPhase {
             playable_cards: compute_playable_cards(state, pending.seat),
-            usable_skills: Vec::new(),
+            usable_skills: compute_usable_skills(state, pending.seat),
         },
         PendingDecisionKind::DiscardPhase { required_count } => {
             let exempt = state.players[pending.seat.index()].exempt_from_hand_limit;
@@ -105,6 +105,8 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
             allow_hand,
             allow_equip,
             allow_judge,
+            equip_slot_mask,
+            reason,
         } => {
             let hand_slots = if allow_hand {
                 (0..state.pending_blind_map.len())
@@ -116,6 +118,7 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
             let equips = if allow_equip {
                 EquipSlot::ALL
                     .iter()
+                    .filter(|slot| (equip_slot_mask & (1 << slot.index())) != 0)
                     .filter_map(|&slot| state.zones.equip(target, slot).map(CardView::from_card_id))
                     .collect()
             } else {
@@ -142,7 +145,7 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
                 allow_hand,
                 allow_equip,
                 allow_judge,
-                reason: ChooseZoneReason::SkillPick,
+                reason,
             }
         }
         PendingDecisionKind::ChooseOption { option_count } => {
@@ -225,6 +228,65 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
             reason: SelectCardsReason::SkillDiscard,
             is_combinatorial: false,
         },
+        PendingDecisionKind::RespondSlash {
+            respond_kind,
+            source_seat,
+            target_seat,
+        } => PromptKind::RespondCard {
+            respond_kind,
+            required_cards: vec![CardKind::Slash, CardKind::FireSlash, CardKind::ThunderSlash],
+            min_count: 1,
+            max_count: 1,
+            allow_pass: true,
+            nullify_ctx: None,
+            dying_ctx: None,
+            source_seat,
+            target_seat,
+        },
+        PendingDecisionKind::DoubleSwordsChoice => PromptKind::ChooseOption {
+            reason: ChooseOptionReason::DoubleSwordsChoice,
+            options: vec![
+                PromptOption {
+                    index: 0,
+                    key: "discard_hand_card".to_owned(),
+                },
+                PromptOption {
+                    index: 1,
+                    key: "attacker_draw_card".to_owned(),
+                },
+            ],
+        },
+        PendingDecisionKind::DoubleSwordsDiscard => PromptKind::SelectCards {
+            min_count: 1,
+            max_count: 1,
+            allow_pass: false,
+            selectable_cards: state.zones.hand(pending.seat).to_vec(),
+            reason: SelectCardsReason::DoubleSwordsDiscard,
+            is_combinatorial: false,
+        },
+        PendingDecisionKind::BladeSlash { target } => PromptKind::RespondCard {
+            respond_kind: RespondKind::Use,
+            required_cards: vec![CardKind::Slash, CardKind::FireSlash, CardKind::ThunderSlash],
+            min_count: 1,
+            max_count: 1,
+            allow_pass: true,
+            nullify_ctx: None,
+            dying_ctx: None,
+            source_seat: Some(pending.seat),
+            target_seat: Some(target),
+        },
+        PendingDecisionKind::AxeDiscard => {
+            let selectable_cards = crate::engine::equip::axe_eligible_cards(state, pending.seat);
+            let is_combinatorial = selectable_cards.len() >= 6;
+            PromptKind::SelectCards {
+                min_count: 2,
+                max_count: 2,
+                allow_pass: true,
+                selectable_cards,
+                reason: SelectCardsReason::AxeForceHit,
+                is_combinatorial,
+            }
+        }
     };
 
     Some(Prompt {

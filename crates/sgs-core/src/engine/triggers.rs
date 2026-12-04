@@ -1,5 +1,8 @@
 use crate::deck::card_def;
-use crate::engine::combat::{active_damage_frame, active_damage_frame_mut, active_death_frame};
+use crate::engine::combat::{
+    active_damage_frame, active_damage_frame_mut, active_death_frame, active_slash_frame,
+    active_slash_frame_mut,
+};
 use crate::engine::equip::equip_skill_id;
 use crate::engine::judge::{
     active_judge_frame, can_seat_retrial, eligible_retrial_cards, push_retrial_select,
@@ -92,6 +95,52 @@ fn skill_condition_met(
     move_batch_idx: Option<u8>,
 ) -> bool {
     match (skill_id, timing) {
+        (SkillId::Fan, Timing::CardUsing) => active_slash_frame(state)
+            .is_some_and(|slash| slash.user == seat && slash.card_play.kind == CardKind::Slash),
+        (SkillId::DoubleSwords, Timing::TargetSpecified) => {
+            active_slash_frame(state).is_some_and(|slash| {
+                slash.user == seat
+                    && slash
+                        .targets
+                        .get(usize::from(slash.target_idx))
+                        .is_some_and(|&t| {
+                            state.players[t.index()].alive
+                                && state.players[seat.index()].gender
+                                    != state.players[t.index()].gender
+                        })
+            })
+        }
+        (SkillId::QinggangSword, Timing::TargetSpecified) => {
+            active_slash_frame(state).is_some_and(|slash| slash.user == seat)
+        }
+        (SkillId::IceSword, Timing::BeforeDamage) => {
+            active_damage_frame(state).is_some_and(|dmg| {
+                !dmg.prevented
+                    && dmg.amount > 0
+                    && dmg.source == Some(seat)
+                    && !dmg.is_chained_propagation
+                    && dmg.from_card.is_some_and(|cp| cp.kind.is_slash())
+                    && state.players[dmg.target.index()].alive
+                    && crate::engine::equip::seat_has_hand_or_equip(state, dmg.target)
+            })
+        }
+        (SkillId::KylinBow, Timing::Damaged) => active_damage_frame(state).is_some_and(|dmg| {
+            dmg.source == Some(seat)
+                && !dmg.is_chained_propagation
+                && dmg.from_card.is_some_and(|cp| cp.kind.is_slash())
+                && state.players[dmg.target.index()].alive
+                && crate::engine::equip::seat_has_horse(state, dmg.target)
+        }),
+        (SkillId::GudingBlade, Timing::DamageModify) => {
+            active_damage_frame(state).is_some_and(|dmg| {
+                !dmg.prevented
+                    && dmg.amount > 0
+                    && dmg.source == Some(seat)
+                    && !dmg.is_chained_propagation
+                    && dmg.from_card.is_some_and(|cp| cp.kind.is_slash())
+                    && state.zones.hand(dmg.target).is_empty()
+            })
+        }
         (SkillId::VineArmor, Timing::DamageModify) => {
             active_damage_frame(state).is_some_and(|dmg| {
                 !dmg.prevented
@@ -183,6 +232,57 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     });
 
     match skill_id {
+        SkillId::Fan => {
+            if let Some(slash) = active_slash_frame_mut(state)
+                && slash.card_play.kind == CardKind::Slash
+            {
+                slash.card_play.kind = CardKind::FireSlash;
+            }
+        }
+        SkillId::DoubleSwords => {
+            if let Some(slash) = active_slash_frame(state)
+                && let Some(&target) = slash.targets.get(usize::from(slash.target_idx))
+                && state.players[target.index()].alive
+            {
+                crate::engine::equip::push_double_swords(state, seat, target);
+            }
+        }
+        SkillId::QinggangSword => {
+            if let Some(slash) = active_slash_frame_mut(state) {
+                slash.ignore_armor = true;
+            }
+        }
+        SkillId::IceSword => {
+            if let Some(dmg) = active_damage_frame_mut(state) {
+                let target = dmg.target;
+                dmg.prevented = true;
+                crate::engine::equip::push_ice_sword(state, seat, target);
+            }
+        }
+        SkillId::KylinBow => {
+            if let Some(dmg) = active_damage_frame(state)
+                && state.players[dmg.target.index()].alive
+                && crate::engine::equip::seat_has_horse(state, dmg.target)
+            {
+                crate::engine::push_choose_zone_card_ex(
+                    state,
+                    seat,
+                    dmg.target,
+                    false,
+                    true,
+                    false,
+                    crate::state::EQUIP_SLOT_HORSES_MASK,
+                    crate::protocol::ChooseZoneReason::KylinBow,
+                    Zone::DiscardPile,
+                    MoveReason::Discard,
+                );
+            }
+        }
+        SkillId::GudingBlade => {
+            if let Some(dmg) = active_damage_frame_mut(state) {
+                dmg.amount = dmg.amount.saturating_add(1);
+            }
+        }
         SkillId::VineArmor => {
             if let Some(dmg) = active_damage_frame_mut(state) {
                 dmg.amount = dmg.amount.saturating_add(1);

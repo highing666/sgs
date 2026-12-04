@@ -181,7 +181,7 @@ pub const fn skill_meta(id: SkillId) -> SkillMeta {
         ),
         SkillId::QinggangSword => meta(
             id,
-            TimingMask::EMPTY,
+            TimingMask::EMPTY.with(Timing::TargetSpecified),
             SkillBucket::Equipment,
             true,
             false,
