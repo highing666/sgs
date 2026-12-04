@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::skills::{SkillId, Timing};
-use crate::types::{CardId, CardKind, DamageElement, MatchResult, MoveReason, Phase, Seat, Zone};
+use crate::types::{
+    CardId, CardKind, DamageElement, MatchResult, MoveReason, Phase, Rank, Seat, Suit, Zone,
+};
 
 /// Zero-overhead event sink trait (ADR-0004).
 /// Hot paths (ISMCTS / fast simulation) pass `NoopSink`; server, replay, and tests pass `RecordingSink`.
@@ -117,6 +119,32 @@ pub enum GameEvent {
     CardRecast {
         seat: Seat,
         card_id: CardId,
+    },
+    NullifyResolved {
+        trick_kind: CardKind,
+        target_seat: Option<Seat>,
+        depth: u8,
+        was_nullified: bool,
+    },
+    JudgeStarted {
+        seat: Seat,
+        card_id: CardId,
+        suit: Suit,
+        rank: Rank,
+    },
+    JudgeRetried {
+        judge_seat: Seat,
+        retrier: Seat,
+        old_card: CardId,
+        new_card: CardId,
+        new_suit: Suit,
+        new_rank: Rank,
+    },
+    JudgeResolved {
+        seat: Seat,
+        card_id: CardId,
+        suit: Suit,
+        rank: Rank,
     },
     DamageDealt {
         source: Option<Seat>,

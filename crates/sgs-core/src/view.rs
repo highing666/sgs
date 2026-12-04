@@ -1,9 +1,10 @@
-use crate::engine::combat::compute_playable_basic_cards;
+use crate::engine::compute_playable_cards;
+use crate::engine::judge::eligible_retrial_cards;
 use crate::protocol::{
     ActiveDecisionView, CardView, ChooseOptionReason, ChooseZoneReason, DyingContext,
-    EquipSlotsView, GodView, JudgeCardView, PlayerView, ProcessingCardView, Prompt, PromptKind,
-    PromptOption, RespondKind, SeatGodView, SeatPublicView, SelectCardsReason, SkillSource,
-    SpecialPileView, TriggerSkillOption, ViewerScope,
+    EquipSlotsView, GodView, JudgeCardView, NullifyContext, PlayerView, ProcessingCardView, Prompt,
+    PromptKind, PromptOption, RespondKind, SeatGodView, SeatPublicView, SelectCardsReason,
+    SkillSource, SpecialPileView, TriggerSkillOption, ViewerScope,
 };
 use crate::queries::{distance, in_attack_range};
 use crate::skills::{SkillBucket, skill_meta};
@@ -50,7 +51,7 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
             lord_general,
         },
         PendingDecisionKind::PlayPhase => PromptKind::PlayPhase {
-            playable_cards: compute_playable_basic_cards(state, pending.seat),
+            playable_cards: compute_playable_cards(state, pending.seat),
             usable_skills: Vec::new(),
         },
         PendingDecisionKind::DiscardPhase { required_count } => {
@@ -194,6 +195,36 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
                 target_seat: Some(dying_seat),
             }
         }
+        PendingDecisionKind::RespondNullify {
+            trick_kind,
+            source_seat,
+            target_seat,
+            depth,
+            currently_effective,
+        } => PromptKind::RespondCard {
+            respond_kind: RespondKind::Use,
+            required_cards: vec![CardKind::Nullification],
+            min_count: 1,
+            max_count: 1,
+            allow_pass: true,
+            nullify_ctx: Some(NullifyContext {
+                trick_kind,
+                target_seat,
+                depth,
+                currently_effective,
+            }),
+            dying_ctx: None,
+            source_seat,
+            target_seat,
+        },
+        PendingDecisionKind::SelectRetrialCard { black_only } => PromptKind::SelectCards {
+            min_count: 1,
+            max_count: 1,
+            allow_pass: true,
+            selectable_cards: eligible_retrial_cards(state, pending.seat, black_only),
+            reason: SelectCardsReason::SkillDiscard,
+            is_combinatorial: false,
+        },
     };
 
     Some(Prompt {

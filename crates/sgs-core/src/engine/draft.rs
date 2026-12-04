@@ -73,6 +73,8 @@ pub(crate) fn init_new_match(config: MatchConfig, seed: u64) -> GameState {
         pending: PendingDecision::default(),
         pending_blind_map: FixedVec::new(),
         draft_picks: [GeneralId(0); SEAT_COUNT as usize],
+        last_nullify_outcome: None,
+        last_judge_result: None,
     }
 }
 

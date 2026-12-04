@@ -10,7 +10,9 @@ pub mod turn;
 
 use crate::deck::card_def;
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{Action, ActionError, Prompt, PromptKind, StepOutcome, ZoneCardPick};
+use crate::protocol::{
+    Action, ActionError, PlayableCardHint, Prompt, PromptKind, StepOutcome, ZoneCardPick,
+};
 use crate::state::{
     ChooseZoneCardFrame, ChooseZoneStage, Frame, GameState, PendingDecision, PendingDecisionKind,
     PhaseStage, StackEntry,
@@ -21,7 +23,66 @@ use crate::types::{
 use crate::view::{build_blind_hand_slots, current_prompt, resolve_blind_hand_slot};
 
 pub use combat::{push_damage, push_lose_hp, push_slash};
+pub use judge::{apply_judge_retrial, push_judge, push_nullify_window};
 pub use movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
+
+/// Pure uncached computation of all playable cards for `seat` during `Phase::Play`.
+pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<PlayableCardHint> {
+    let mut hints = combat::compute_playable_basic_cards(state, seat);
+    hints.extend(judge::compute_playable_delayed_tricks(state, seat));
+    hints
+}
+
+fn validate_play_phase_use_card(
+    state: &GameState,
+    actor: Seat,
+    cards: &[CardId],
+    targets: &[Seat],
+    as_card: Option<CardKind>,
+    recast: bool,
+    skill_id: Option<crate::SkillId>,
+) -> Result<(), ActionError> {
+    if !recast
+        && skill_id.is_none()
+        && cards.len() == 1
+        && state.zones.zone_of(cards[0]) == Zone::Hand(actor)
+    {
+        let def = card_def(cards[0]);
+        if matches!(
+            def.kind,
+            CardKind::Indulgence | CardKind::SupplyShortage | CardKind::Lightning
+        ) {
+            if let Some(k) = as_card
+                && k != def.kind
+            {
+                return Err(ActionError::InvalidCardSelection(format!(
+                    "cannot treat {:?} as {k:?} without a conversion skill",
+                    def.kind
+                )));
+            }
+            return judge::validate_play_phase_delayed_trick(state, actor, cards[0], targets);
+        }
+    }
+    combat::validate_play_phase_use_card(state, actor, cards, targets, as_card, recast, skill_id)
+}
+
+fn apply_play_phase_use_card<S: EventSink>(
+    state: &mut GameState,
+    actor: Seat,
+    cards: Vec<CardId>,
+    targets: Vec<Seat>,
+    sink: &mut S,
+) {
+    let kind = card_def(cards[0]).kind;
+    if matches!(
+        kind,
+        CardKind::Indulgence | CardKind::SupplyShortage | CardKind::Lightning
+    ) {
+        judge::apply_play_phase_delayed_trick(state, actor, cards[0], &targets, sink);
+    } else {
+        combat::apply_play_phase_use_card(state, actor, cards, targets, sink);
+    }
+}
 
 /// Push a zero-leakage blind-pick `ChooseZoneCard` continuation frame onto the stack.
 /// Shared primitive for Snatch (#24), Dismantlement (#24), IceSword (#27), KylinBow (#27), etc.
@@ -150,6 +211,22 @@ pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                 }
             }
             Frame::Death(_) => combat::step_death(state, sink),
+            Frame::Nullify(_) => {
+                if judge::step_nullify(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::Judge(_) => judge::step_judge(state, sink),
+            Frame::Retrial(_) => {
+                if judge::step_retrial(state)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::DelayedTrick(_) => judge::step_delayed_trick(state, sink),
         }
     }
 }
@@ -321,6 +398,31 @@ fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S
                 frame_label: "death".to_owned(),
             });
         }
+        Frame::Nullify(f) => {
+            combat::cleanup_processing_cards_raw(state, f.in_flight_cards.as_slice(), sink);
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "nullify".to_owned(),
+            });
+        }
+        Frame::Judge(f) => {
+            if let Some(c) = f.card_id {
+                combat::cleanup_processing_cards_raw(state, &[c], sink);
+            }
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "judge".to_owned(),
+            });
+        }
+        Frame::Retrial(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "retrial".to_owned(),
+            });
+        }
+        Frame::DelayedTrick(f) => {
+            combat::cleanup_processing_cards_raw(state, &[f.card_id], sink);
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "delayed_trick".to_owned(),
+            });
+        }
     }
 }
 
@@ -346,7 +448,7 @@ pub fn validate_action(
                 as_card,
                 recast,
                 skill_id,
-            } => combat::validate_play_phase_use_card(
+            } => validate_play_phase_use_card(
                 state,
                 prompt.seat,
                 cards,
@@ -814,7 +916,7 @@ pub fn apply_action<S: EventSink>(
         }
         (PendingDecisionKind::PlayPhase, Action::UseCard { cards, targets, .. }) => {
             state.pending = PendingDecision::default();
-            combat::apply_play_phase_use_card(state, actor, cards, targets, sink);
+            apply_play_phase_use_card(state, actor, cards, targets, sink);
         }
         (PendingDecisionKind::RespondSlashJink { target, .. }, Action::Pass) => {
             state.pending = PendingDecision::default();
@@ -834,6 +936,22 @@ pub fn apply_action<S: EventSink>(
         (PendingDecisionKind::RespondDying { .. }, Action::SubmitResponse { cards, .. }) => {
             state.pending = PendingDecision::default();
             combat::apply_dying_response(state, actor, Some(cards), sink);
+        }
+        (PendingDecisionKind::RespondNullify { .. }, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            judge::apply_nullify_response(state, actor, None, sink);
+        }
+        (PendingDecisionKind::RespondNullify { .. }, Action::SubmitResponse { cards, .. }) => {
+            state.pending = PendingDecision::default();
+            judge::apply_nullify_response(state, actor, Some(cards), sink);
+        }
+        (PendingDecisionKind::SelectRetrialCard { .. }, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            judge::apply_retrial_selection(state, actor, None, sink);
+        }
+        (PendingDecisionKind::SelectRetrialCard { .. }, Action::ConfirmCards { cards }) => {
+            state.pending = PendingDecision::default();
+            judge::apply_retrial_selection(state, actor, cards.first().copied(), sink);
         }
         (PendingDecisionKind::DiscardPhase { .. }, Action::ConfirmCards { cards }) => {
             state.pending = PendingDecision::default();

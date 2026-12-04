@@ -4,7 +4,7 @@ use crate::skills::{SkillBucket, SkillId, Timing};
 use crate::types::{
     CARD_COUNT, CardId, CardKind, CardMask, CardPlay, DamageElement, EquipSlot, FixedVec, Gender,
     GeneralId, JudgeCard, Kingdom, MatchConfig, MatchResult, MatchStatus, MoveReason, Phase,
-    PromptId, Role, SEAT_COUNT, Seat, SpecialPileKind, Zone,
+    PromptId, Rank, Role, SEAT_COUNT, Seat, SpecialPileKind, Suit, Zone,
 };
 
 pub const CONTINUATION_STACK_CAP: usize = 64;
@@ -466,6 +466,9 @@ pub struct PhaseFrame {
     pub phase: Phase,
     pub stage: PhaseStage,
     pub draw_count: u8,
+    /// Delayed-trick physical cards already judged during this `Phase::Judge`
+    /// (prevents infinite re-judging if Lightning wraps back to self).
+    pub judged_cards: FixedVec<CardId, 4>,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -656,6 +659,92 @@ pub struct DeathFrame {
     pub stage: DeathStage,
 }
 
+/// Structured outcome delivered by a completed `NullifyFrame` window.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NullifyOutcome {
+    pub was_nullified: bool,
+    pub depth: u8,
+}
+
+/// Explicit continuation frame for arbitrary-depth nested Nullification (reusable across
+/// delayed tricks, single-target tricks, and per-target multi-target tricks).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct NullifyFrame {
+    pub trick_kind: CardKind,
+    pub source_seat: Option<Seat>,
+    pub target_seat: Option<Seat>,
+    pub origin_seat: Seat,
+    pub seat_offset: u8,
+    pub depth: u8,
+    pub currently_effective: bool,
+    pub in_flight_cards: FixedVec<CardId, 16>,
+}
+
+/// Structured outcome delivered by a completed `JudgeFrame` window.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct JudgeResult {
+    pub card_id: CardId,
+    pub suit: Suit,
+    pub rank: Rank,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum JudgeStage {
+    #[default]
+    FlipCard,
+    EmitStartedAndRetrial,
+    Resolve,
+    Cleanup,
+}
+
+/// Explicit continuation frame for generic `Judge` with single-pass once-per-seat `JudgeRetrial`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct JudgeFrame {
+    pub seat: Seat,
+    pub stage: JudgeStage,
+    pub card_id: Option<CardId>,
+    /// Bitmask (`1 << seat.0`) of seats that have already retried this judge window.
+    pub retried_seats: u8,
+    pub result: Option<JudgeResult>,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum RetrialMode {
+    /// Old judge card moves to `DiscardPile` (e.g. Guicai).
+    #[default]
+    ReplaceToDiscard,
+    /// Retrier obtains the old judge card to `Hand` (e.g. Guidao).
+    ReplaceAndObtainOld,
+}
+
+/// Interactive card-selection frame for a single retrial skill invocation.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetrialFrame {
+    pub retrier: Seat,
+    pub mode: RetrialMode,
+    pub black_only: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum DelayedTrickStage {
+    #[default]
+    Nullify,
+    Judge,
+    Resolve,
+    Cleanup,
+}
+
+/// Explicit continuation frame for resolving one delayed trick popped LIFO in `Phase::Judge`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DelayedTrickFrame {
+    pub seat: Seat,
+    pub card_id: CardId,
+    pub virtual_as: CardKind,
+    pub stage: DelayedTrickStage,
+    pub nullified: bool,
+    pub judge_result: Option<JudgeResult>,
+}
+
 /// Explicit continuation stack frame (ADR-0004: pure data, `Copy`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
@@ -672,6 +761,10 @@ pub enum Frame {
     LoseHp(LoseHpFrame),
     Dying(DyingFrame),
     Death(DeathFrame),
+    Nullify(NullifyFrame),
+    Judge(JudgeFrame),
+    Retrial(RetrialFrame),
+    DelayedTrick(DelayedTrickFrame),
 }
 
 impl Default for Frame {
@@ -747,6 +840,10 @@ impl StackEntry {
                 h.write_u8(f.phase as u8);
                 h.write_u8(f.stage as u8);
                 h.write_u8(f.draw_count);
+                h.write_u8(f.judged_cards.len() as u8);
+                for &c in f.judged_cards.iter() {
+                    h.write_u8(c.0);
+                }
             }
             Frame::MoveCards(f) => {
                 h.write_u8(3);
@@ -890,6 +987,77 @@ impl StackEntry {
                 }
                 h.write_u8(f.stage as u8);
             }
+            Frame::Nullify(f) => {
+                h.write_u8(13);
+                h.write_u8(f.trick_kind as u8);
+                match f.source_seat {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                match f.target_seat {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u8(f.origin_seat.0);
+                h.write_u8(f.seat_offset);
+                h.write_u8(f.depth);
+                h.write_bool(f.currently_effective);
+                h.write_u8(f.in_flight_cards.len() as u8);
+                for &c in f.in_flight_cards.iter() {
+                    h.write_u8(c.0);
+                }
+            }
+            Frame::Judge(f) => {
+                h.write_u8(14);
+                h.write_u8(f.seat.0);
+                h.write_u8(f.stage as u8);
+                match f.card_id {
+                    Some(c) => {
+                        h.write_u8(1);
+                        h.write_u8(c.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u8(f.retried_seats);
+                match f.result {
+                    Some(r) => {
+                        h.write_u8(1);
+                        h.write_u8(r.card_id.0);
+                        h.write_u8(r.suit as u8);
+                        h.write_u8(r.rank.0);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+            Frame::Retrial(f) => {
+                h.write_u8(15);
+                h.write_u8(f.retrier.0);
+                h.write_u8(f.mode as u8);
+                h.write_bool(f.black_only);
+            }
+            Frame::DelayedTrick(f) => {
+                h.write_u8(16);
+                h.write_u8(f.seat.0);
+                h.write_u8(f.card_id.0);
+                h.write_u8(f.virtual_as as u8);
+                h.write_u8(f.stage as u8);
+                h.write_bool(f.nullified);
+                match f.judge_result {
+                    Some(r) => {
+                        h.write_u8(1);
+                        h.write_u8(r.card_id.0);
+                        h.write_u8(r.suit as u8);
+                        h.write_u8(r.rank.0);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
         }
     }
 }
@@ -962,6 +1130,16 @@ pub enum PendingDecisionKind {
         dying_seat: Seat,
         allow_alcohol: bool,
         damage_source: Option<Seat>,
+    },
+    RespondNullify {
+        trick_kind: CardKind,
+        source_seat: Option<Seat>,
+        target_seat: Option<Seat>,
+        depth: u8,
+        currently_effective: bool,
+    },
+    SelectRetrialCard {
+        black_only: bool,
     },
 }
 
@@ -1053,6 +1231,36 @@ impl PendingDecision {
                     None => h.write_u8(0),
                 }
             }
+            PendingDecisionKind::RespondNullify {
+                trick_kind,
+                source_seat,
+                target_seat,
+                depth,
+                currently_effective,
+            } => {
+                h.write_u8(10);
+                h.write_u8(trick_kind as u8);
+                match source_seat {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                match target_seat {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u8(depth);
+                h.write_bool(currently_effective);
+            }
+            PendingDecisionKind::SelectRetrialCard { black_only } => {
+                h.write_u8(11);
+                h.write_bool(black_only);
+            }
         }
     }
 }
@@ -1106,6 +1314,10 @@ pub struct GameState {
     pub pending_blind_map: FixedVec<CardId, CARD_COUNT>,
     /// General picks archived in `Seat Order` (populated during two-stage `Drafting`).
     pub draft_picks: [GeneralId; SEAT_COUNT as usize],
+    /// Outcome of the most recently resolved `NullifyFrame` window.
+    pub last_nullify_outcome: Option<NullifyOutcome>,
+    /// Result of the most recently resolved `JudgeFrame` window (`None` on empty-deck skip).
+    pub last_judge_result: Option<JudgeResult>,
 }
 
 impl GameState {
@@ -1220,6 +1432,23 @@ impl GameState {
         }
         for &g in &self.draft_picks {
             h.write_u8(g.0);
+        }
+        match self.last_nullify_outcome {
+            Some(o) => {
+                h.write_u8(1);
+                h.write_bool(o.was_nullified);
+                h.write_u8(o.depth);
+            }
+            None => h.write_u8(0),
+        }
+        match self.last_judge_result {
+            Some(r) => {
+                h.write_u8(1);
+                h.write_u8(r.card_id.0);
+                h.write_u8(r.suit as u8);
+                h.write_u8(r.rank.0);
+            }
+            None => h.write_u8(0),
         }
         h.finish()
     }
