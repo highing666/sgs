@@ -126,6 +126,7 @@ impl ScenarioBuilder {
             draft_picks: core::array::from_fn(|i| GeneralId(i as u8)),
             last_nullify_outcome: None,
             last_judge_result: None,
+            last_pindian_result: None,
         };
 
         Self {
