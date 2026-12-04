@@ -8,7 +8,19 @@ use crate::types::{
 /// Zero-overhead event sink trait (ADR-0004).
 /// Hot paths (ISMCTS / fast simulation) pass `NoopSink`; server, replay, and tests pass `RecordingSink`.
 pub trait EventSink {
+    /// Compile-time toggle erased via monomorphization (`false` on `NoopSink`).
+    /// Callers constructing heap-allocated event payloads (`Vec`/`String`/`format!`)
+    /// guard them with `S::ENABLED` / `sink.emit_with(|| ...)` so `NoopSink` incurs zero allocations.
+    const ENABLED: bool = true;
+
     fn emit(&mut self, event: GameEvent);
+
+    #[inline(always)]
+    fn emit_with<F: FnOnce() -> GameEvent>(&mut self, f: F) {
+        if Self::ENABLED {
+            self.emit(f());
+        }
+    }
 }
 
 /// Zero-sized no-op event sink erased at monomorphization time.
@@ -16,6 +28,8 @@ pub trait EventSink {
 pub struct NoopSink;
 
 impl EventSink for NoopSink {
+    const ENABLED: bool = false;
+
     #[inline(always)]
     fn emit(&mut self, _event: GameEvent) {}
 }

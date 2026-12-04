@@ -3,7 +3,8 @@
 
 use crate::deck::card_def;
 use crate::engine::combat::{
-    push_damage, push_processing_cards_to_discard, push_propagated_damage,
+    push_card_response_to_processing, push_damage, push_processing_cards_to_discard,
+    push_propagated_damage,
 };
 use crate::engine::equip;
 use crate::engine::judge::push_nullify_window;
@@ -265,7 +266,7 @@ pub fn push_multi_trick<S: EventSink>(
         }
     }
 
-    sink.emit(GameEvent::CardUsed {
+    sink.emit_with(|| GameEvent::CardUsed {
         seat: user,
         kind: card_play.kind,
         cards: card_play.cards.as_slice().to_vec(),
@@ -286,12 +287,20 @@ pub fn push_multi_trick<S: EventSink>(
             amazing_grace_pool: FixedVec::new(),
         })));
 
+    let is_virtual = card_play.source_skill.is_some();
     let moves: Vec<(CardId, Zone, Option<CardKind>)> = card_play
         .cards
         .iter()
         .copied()
         .filter(|&c| state.zones.zone_of(c) != Zone::ProcessingZone)
-        .map(|c| (c, Zone::ProcessingZone, None))
+        .map(|c| {
+            let virtual_as = if is_virtual || card_def(c).kind != card_play.kind {
+                Some(card_play.kind)
+            } else {
+                None
+            };
+            (c, Zone::ProcessingZone, virtual_as)
+        })
         .collect();
     if !moves.is_empty() {
         push_move_cards(state, &moves, MoveReason::Use, Some(user));
@@ -626,38 +635,7 @@ pub(crate) fn apply_multi_trick_response<S: EventSink>(
             }
         }
         Some(resp_cards) => {
-            let resp_kind = if skill_id == Some(crate::SkillId::Spear) {
-                sink.emit(GameEvent::SkillTriggered {
-                    seat: target,
-                    skill_id: crate::SkillId::Spear,
-                    timing: Timing::CardUsing,
-                });
-                CardKind::Slash
-            } else {
-                card_def(resp_cards[0]).kind
-            };
-            sink.emit(GameEvent::CardResponded {
-                seat: target,
-                kind: resp_kind,
-                cards: resp_cards.clone(),
-            });
-            let mut f_cards = FixedVec::new();
-            for &c in &resp_cards {
-                f_cards.push(c);
-            }
-            state
-                .stack
-                .push(StackEntry::new(Frame::BasicEffect(BasicEffectFrame {
-                    actor: target,
-                    target,
-                    kind: BasicEffectKind::CleanupOnly,
-                    cards: f_cards,
-                })));
-            let moves: Vec<(CardId, Zone, Option<CardKind>)> = resp_cards
-                .into_iter()
-                .map(|c| (c, Zone::ProcessingZone, None))
-                .collect();
-            push_move_cards(state, &moves, MoveReason::Respond, Some(target));
+            push_card_response_to_processing(state, target, resp_cards, skill_id, sink);
         }
     }
 }

@@ -145,7 +145,7 @@ pub(crate) fn apply_nullify_response<S: EventSink>(
             }
         }
         Some(nullify_cards) => {
-            sink.emit(GameEvent::CardUsed {
+            sink.emit_with(|| GameEvent::CardUsed {
                 seat: asking_seat,
                 kind: CardKind::Nullification,
                 cards: nullify_cards.clone(),
@@ -652,7 +652,7 @@ pub(crate) fn apply_play_phase_delayed_trick<S: EventSink>(
         CardKind::Lightning => actor,
         _ => targets[0],
     };
-    sink.emit(GameEvent::CardUsed {
+    sink.emit_with(|| GameEvent::CardUsed {
         seat: actor,
         kind,
         cards: vec![card_id],

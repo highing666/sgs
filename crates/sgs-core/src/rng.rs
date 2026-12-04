@@ -1,6 +1,30 @@
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 
+/// Unbiased uniform integer in `0..upper` (`upper > 0`) from any `RngCore`.
+pub(crate) fn gen_range_u64(rng: &mut impl RngCore, upper: usize) -> usize {
+    assert!(upper > 0, "gen_range upper bound must be > 0");
+    let bound = upper as u64;
+    let threshold = bound.wrapping_neg() % bound;
+    loop {
+        let sample = rng.next_u64();
+        if sample >= threshold {
+            return (sample % bound) as usize;
+        }
+    }
+}
+
+/// Deterministic Fisher-Yates shuffle driven by any `RngCore`.
+pub(crate) fn shuffle_slice<T>(slice: &mut [T], rng: &mut impl RngCore) {
+    if slice.len() <= 1 {
+        return;
+    }
+    for i in (1..slice.len()).rev() {
+        let j = gen_range_u64(rng, i + 1);
+        slice.swap(i, j);
+    }
+}
+
 /// `Copy` POD wrapper around `rand_chacha::ChaCha8Rng` preserving exact stream determinism.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GameRng {
@@ -63,16 +87,7 @@ impl GameRng {
     /// Unbiased uniform integer in `0..upper` (`upper > 0`).
     pub fn gen_range(&mut self, upper: usize) -> usize {
         assert!(upper > 0, "gen_range upper bound must be > 0");
-        let bound = upper as u64;
-        let threshold = bound.wrapping_neg() % bound;
-        self.with_rng(|rng| {
-            loop {
-                let sample = rng.next_u64();
-                if sample >= threshold {
-                    return (sample % bound) as usize;
-                }
-            }
-        })
+        self.with_rng(|rng| gen_range_u64(rng, upper))
     }
 
     /// Deterministic Fisher-Yates shuffle driven by the embedded `ChaCha8Rng`.
@@ -80,19 +95,7 @@ impl GameRng {
         if slice.len() <= 1 {
             return;
         }
-        self.with_rng(|rng| {
-            for i in (1..slice.len()).rev() {
-                let bound = (i + 1) as u64;
-                let threshold = bound.wrapping_neg() % bound;
-                let j = loop {
-                    let sample = rng.next_u64();
-                    if sample >= threshold {
-                        break (sample % bound) as usize;
-                    }
-                };
-                slice.swap(i, j);
-            }
-        });
+        self.with_rng(|rng| shuffle_slice(slice, rng));
     }
 
     pub const fn seed_bytes(&self) -> [u8; 32] {

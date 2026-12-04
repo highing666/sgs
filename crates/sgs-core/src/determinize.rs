@@ -3,7 +3,8 @@
 use rand_core::RngCore;
 
 use crate::deck::card_def;
-use crate::state::{GameState, PendingDecisionKind};
+use crate::rng::{gen_range_u64, shuffle_slice};
+use crate::state::{Frame, GameState, PendingDecisionKind};
 use crate::types::{
     CARD_COUNT, CardColor, CardId, CardKind, FixedVec, MatchStatus, Role, SEAT_COUNT, Seat,
     SpecialPileKind, Zone,
@@ -129,28 +130,6 @@ impl HandNegEvidence {
         Self {
             seats: [SeatHandEvidence::neutral(); SEAT_COUNT as usize],
         }
-    }
-}
-
-fn gen_range_u64(rng: &mut impl RngCore, upper: usize) -> usize {
-    debug_assert!(upper > 0);
-    let bound = upper as u64;
-    let threshold = bound.wrapping_neg() % bound;
-    loop {
-        let sample = rng.next_u64();
-        if sample >= threshold {
-            return (sample % bound) as usize;
-        }
-    }
-}
-
-fn shuffle_slice<T>(slice: &mut [T], rng: &mut impl RngCore) {
-    if slice.len() <= 1 {
-        return;
-    }
-    for i in (1..slice.len()).rev() {
-        let j = gen_range_u64(rng, i + 1);
-        slice.swap(i, j);
     }
 }
 
@@ -324,6 +303,35 @@ pub fn determinize(
         shuffle_slice(&mut shuffled[..len], sim_rng);
         for &c in &shuffled[..len] {
             out.pending_blind_map.push(c);
+        }
+    }
+
+    // 5b. Remap any hidden in-hand Pindian card choices whose owning hand was redistributed
+    //     so rollouts neither leak the true card rank nor reference a card now in another zone.
+    for entry in out.stack.iter_mut() {
+        if let Frame::Pindian(pf) = &mut entry.frame {
+            if let Some(orig_init) = pf.initiator_card
+                && state.zones.zone_of(orig_init) == Zone::Hand(pf.initiator)
+                && !(pf.initiator == viewer && viewer_alive)
+            {
+                let hand = out.zones.hand(pf.initiator);
+                pf.initiator_card = if hand.is_empty() {
+                    None
+                } else {
+                    Some(hand[gen_range_u64(sim_rng, hand.len())])
+                };
+            }
+            if let Some(orig_tgt) = pf.target_card
+                && state.zones.zone_of(orig_tgt) == Zone::Hand(pf.target)
+                && !(pf.target == viewer && viewer_alive)
+            {
+                let hand = out.zones.hand(pf.target);
+                pf.target_card = if hand.is_empty() {
+                    None
+                } else {
+                    Some(hand[gen_range_u64(sim_rng, hand.len())])
+                };
+            }
         }
     }
 

@@ -117,6 +117,8 @@ pub struct SeatPublicView {
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 pub struct PlayerView {
     #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
+    pub match_id: u64,
+    #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
     pub frame_seq: u64,
     pub turn_count: u16,
     pub round: u16,
@@ -165,6 +167,8 @@ pub struct SeatGodView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 pub struct GodView {
+    #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
+    pub match_id: u64,
     #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
     pub frame_seq: u64,
     #[cfg_attr(feature = "ts-rs", ts(type = "number"))]

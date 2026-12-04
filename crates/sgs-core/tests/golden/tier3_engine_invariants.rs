@@ -1,4 +1,4 @@
-use sgs_core::engine::{interrupt_to_boundary, push_choose_zone_card};
+use sgs_core::engine::{ChooseZoneRequest, interrupt_to_boundary, push_choose_zone_card};
 use sgs_core::scenario::{CardSpec, ScenarioBuilder};
 use sgs_core::state::{CleanupBarrierFrame, Frame, StackEntry};
 use sgs_core::{
@@ -237,13 +237,12 @@ fn t3_06_hidden_hand_slot_blind_pick_resolves_deterministically_without_leaking_
         runner.state_mut().pending = Default::default();
         push_choose_zone_card(
             runner.state_mut(),
-            Seat(0),
-            Seat(2),
-            true,
-            true,
-            true,
-            Zone::Hand(Seat(0)),
-            MoveReason::Obtain,
+            ChooseZoneRequest {
+                allow_hand: true,
+                allow_equip: true,
+                allow_judge: true,
+                ..ChooseZoneRequest::new(Seat(0), Seat(2), Zone::Hand(Seat(0)), MoveReason::Obtain)
+            },
         );
         runner
     };

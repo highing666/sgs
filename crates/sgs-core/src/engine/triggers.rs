@@ -1,18 +1,22 @@
 use crate::deck::card_def;
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::engine::combat::active_death_frame;
 use crate::engine::combat::{
-    active_damage_frame, active_damage_frame_mut, active_death_frame, active_slash_frame,
-    active_slash_frame_mut,
+    active_damage_frame, active_damage_frame_mut, active_slash_frame, active_slash_frame_mut,
 };
 use crate::engine::equip::equip_skill_id;
+#[cfg(any(test, feature = "test-hooks"))]
 use crate::engine::judge::{
     active_judge_frame, can_seat_retrial, eligible_retrial_cards, push_retrial_select,
 };
+#[cfg(any(test, feature = "test-hooks"))]
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::events::{EventSink, GameEvent};
 use crate::skills::{SkillBucket, SkillId, Timing, skill_meta};
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::state::RetrialMode;
 use crate::state::{
-    Frame, GameState, PendingDecision, PendingDecisionKind, RetrialMode, TriggerStage,
-    TriggerWindowFrame,
+    Frame, GameState, PendingDecision, PendingDecisionKind, TriggerStage, TriggerWindowFrame,
 };
 use crate::types::{
     CardId, CardKind, DamageElement, EquipSlot, FixedVec, MoveReason, SEAT_COUNT, Seat, Zone,
@@ -124,8 +128,10 @@ fn skill_condition_met(
                     && crate::engine::equip::seat_has_hand_or_equip(state, dmg.target)
             })
         }
-        (SkillId::KylinBow, Timing::Damaged) => active_damage_frame(state).is_some_and(|dmg| {
-            dmg.source == Some(seat)
+        (SkillId::KylinBow, Timing::DamageTaken) => active_damage_frame(state).is_some_and(|dmg| {
+            !dmg.prevented
+                && dmg.amount > 0
+                && dmg.source == Some(seat)
                 && !dmg.is_chained_propagation
                 && dmg.from_card.is_some_and(|cp| cp.kind.is_slash())
                 && state.players[dmg.target.index()].alive
@@ -170,6 +176,7 @@ fn skill_condition_met(
                         })
                 })
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         (SkillId::HookInterceptBeforeMove, _) => {
             let Some(idx) = move_batch_idx else {
                 return false;
@@ -179,6 +186,7 @@ fn skill_condition_met(
                 e.to != Zone::Hand(seat) && state.zones.zone_of(e.card_id) == e.expected_from
             })
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         (
             SkillId::HookLockedGeneralPrepare
             | SkillId::HookOptionalGeneralPrepare
@@ -187,13 +195,16 @@ fn skill_condition_met(
             | SkillId::HookOptionalRulePrepare,
             _,
         ) => true,
+        #[cfg(any(test, feature = "test-hooks"))]
         (SkillId::HookBeforeDamagePrevent | SkillId::HookDamageModifyPlusOne, _) => {
             active_damage_frame(state)
                 .is_some_and(|dmg| !dmg.prevented && dmg.amount > 0 && dmg.target == seat)
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         (SkillId::HookDamagedDrawOne, _) => {
             active_damage_frame(state).is_some_and(|dmg| dmg.target == seat)
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         (SkillId::HookBeforeDeathCaptureAll, _) => active_death_frame(state).is_some_and(|death| {
             death.dead_seat != seat
                 && (!state.zones.hand(death.dead_seat).is_empty()
@@ -202,9 +213,11 @@ fn skill_condition_met(
                         .any(|&slot| state.zones.equip(death.dead_seat, slot).is_some())
                     || !state.zones.judge_zone(death.dead_seat).is_empty())
         }),
+        #[cfg(any(test, feature = "test-hooks"))]
         (SkillId::HookOptionalRetrialDiscard | SkillId::HookOptionalRetrialSwap, _) => {
             can_seat_retrial(state, seat) && !eligible_retrial_cards(state, seat, false).is_empty()
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         (SkillId::HookOptionalJudgeResolvedCapture, _) => {
             active_judge_frame(state).is_some_and(|j| {
                 j.seat == seat
@@ -225,6 +238,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     move_batch_idx: Option<u8>,
     sink: &mut S,
 ) {
+    let _ = move_batch_idx;
     sink.emit(GameEvent::SkillTriggered {
         seat,
         skill_id,
@@ -233,10 +247,17 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
 
     match skill_id {
         SkillId::Fan => {
+            let mut converted_cards = FixedVec::<CardId, 4>::new();
             if let Some(slash) = active_slash_frame_mut(state)
                 && slash.card_play.kind == CardKind::Slash
             {
                 slash.card_play.kind = CardKind::FireSlash;
+                converted_cards = slash.card_play.cards;
+            }
+            for &c in converted_cards.iter() {
+                state
+                    .zones
+                    .set_processing_virtual_as(c, Some(CardKind::FireSlash));
             }
         }
         SkillId::DoubleSwords => {
@@ -264,17 +285,19 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
                 && state.players[dmg.target.index()].alive
                 && crate::engine::equip::seat_has_horse(state, dmg.target)
             {
-                crate::engine::push_choose_zone_card_ex(
+                crate::engine::push_choose_zone_card(
                     state,
-                    seat,
-                    dmg.target,
-                    false,
-                    true,
-                    false,
-                    crate::state::EQUIP_SLOT_HORSES_MASK,
-                    crate::protocol::ChooseZoneReason::KylinBow,
-                    Zone::DiscardPile,
-                    MoveReason::Discard,
+                    crate::engine::ChooseZoneRequest {
+                        chooser: seat,
+                        target: dmg.target,
+                        allow_hand: false,
+                        allow_equip: true,
+                        allow_judge: false,
+                        equip_slot_mask: crate::state::EQUIP_SLOT_HORSES_MASK,
+                        reason: crate::protocol::ChooseZoneReason::KylinBow,
+                        destination: Zone::DiscardPile,
+                        move_reason: MoveReason::Discard,
+                    },
                 );
             }
         }
@@ -305,6 +328,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             }
             _ => {}
         },
+        #[cfg(any(test, feature = "test-hooks"))]
         SkillId::HookInterceptBeforeMove => {
             if let Some(idx) = move_batch_idx
                 && let Some(first) = state.move_batches[usize::from(idx)]
@@ -318,7 +342,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
                 state
                     .zones
                     .relocate_card_raw(first.card_id, Zone::Hand(seat), None);
-                sink.emit(GameEvent::CardsMoved {
+                sink.emit_with(|| GameEvent::CardsMoved {
                     cards: vec![first.card_id],
                     from: first.expected_from,
                     to: Zone::Hand(seat),
@@ -326,6 +350,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
                 });
             }
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         SkillId::HookLockedGeneralPrepare
         | SkillId::HookOptionalGeneralPrepare
         | SkillId::HookOptionalGeneralPrepareAlt
@@ -334,16 +359,19 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
         | SkillId::HookDamagedDrawOne => {
             push_draw_cards(state, seat, 1, sink);
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         SkillId::HookBeforeDamagePrevent => {
             if let Some(dmg) = active_damage_frame_mut(state) {
                 dmg.prevented = true;
             }
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         SkillId::HookDamageModifyPlusOne => {
             if let Some(dmg) = active_damage_frame_mut(state) {
                 dmg.amount = dmg.amount.saturating_add(1);
             }
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         SkillId::HookBeforeDeathCaptureAll => {
             if let Some(death) = active_death_frame(state) {
                 let dead_seat = death.dead_seat;
@@ -364,12 +392,15 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
                 }
             }
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         SkillId::HookOptionalRetrialDiscard => {
             push_retrial_select(state, seat, RetrialMode::ReplaceToDiscard, false);
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         SkillId::HookOptionalRetrialSwap => {
             push_retrial_select(state, seat, RetrialMode::ReplaceAndObtainOld, false);
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         SkillId::HookOptionalJudgeResolvedCapture => {
             if let Some(j) = active_judge_frame(state)
                 && let Some(c) = j.card_id

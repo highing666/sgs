@@ -939,3 +939,94 @@ fn t1_compound_08_skills_sealed_boundary_seals_optional_general_preserves_locked
         }
     }
 }
+
+#[test]
+fn t1_compound_09_active_turn_seat_dies_chained_as_origin_and_mid_chain_still_conducts() {
+    // Part A: Chained active turn seat Seat(1) killed as origin by Lightning (3 Thunder) in JudgePhase.
+    // Even though Seat(1) dies as active_turn_seat, chain conduction MUST still deal 3 Thunder to
+    // chained Seat(2) and Seat(3), then unwind Seat(1)'s turn cleanly into Seat(2)'s turn.
+    let mut r_origin = ScenarioBuilder::new(2815)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .seat_hp(Seat(1), 2, 4)
+        .seat_hp(Seat(2), 4, 4)
+        .seat_hp(Seat(3), 4, 4)
+        .seat_chained(Seat(1))
+        .seat_chained(Seat(2))
+        .seat_chained(Seat(3))
+        .seat_judge(Seat(1), CardSpec::kind(CardKind::Lightning), None)
+        .draw_pile_top(&[CardSpec::exact(
+            CardKind::ThunderSlash,
+            Suit::Spade,
+            Rank::SEVEN,
+        )])
+        .start_at(Seat(1), Phase::Judge)
+        .build();
+
+    let lightning_id = r_origin.state().zones.judge_zone(Seat(1))[0].card_id;
+    pass_nullify_window(&mut r_origin);
+    // Seat(1) enters Dying from 3 Thunder -> all pass -> Seat(1) dies!
+    r_origin.all_pass_current_window();
+
+    // After chain conduction finishes and Seat(1)'s turn unwinds, Seat(2) enters PlayPhase!
+    let next_prompt = r_origin.expect_prompt(Seat(2));
+    assert!(matches!(next_prompt.kind, PromptKind::PlayPhase { .. }));
+    assert!(!r_origin.state().players[1].alive);
+    assert_eq!(r_origin.state().players[2].hp, 1); // 4 - 3 conducted Thunder!
+    assert_eq!(r_origin.state().players[3].hp, 1); // 4 - 3 conducted Thunder!
+    assert!(!r_origin.state().players[2].chained);
+    assert!(!r_origin.state().players[3].chained);
+    assert_eq!(
+        r_origin.state().zones.zone_of(lightning_id),
+        Zone::DiscardPile
+    );
+    assert!(r_origin.state().zones.processing_zone.is_empty());
+    assert!(r_origin.state().verify_invariants().is_ok());
+
+    // Part B: Active turn seat Seat(1) (1 HP, chained) uses FireSlash on chained Seat(2) (4 HP),
+    // while Seat(3) (4 HP) is also chained.
+    // Conduction starts from active_turn_seat Seat(1) -> Seat(1) takes 1 Fire and DIES mid-chain!
+    // Remaining chained Seat(3) MUST STILL receive 1 Fire conduction, then Seat(1)'s turn unwinds cleanly!
+    let mut r_mid = ScenarioBuilder::new(2816)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .seat_hp(Seat(1), 1, 4)
+        .seat_hp(Seat(2), 4, 4)
+        .seat_hp(Seat(3), 4, 4)
+        .seat_chained(Seat(1))
+        .seat_chained(Seat(2))
+        .seat_chained(Seat(3))
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::FireSlash)])
+        .start_at(Seat(1), Phase::Play)
+        .build();
+
+    let fslash = find_hand_card(&r_mid, Seat(1), CardKind::FireSlash);
+    r_mid.act(Seat(1), use_card(fslash, vec![Seat(2)]));
+    r_mid.act(Seat(2), Action::Pass); // Seat(2) takes 1 Fire -> conducts to Seat(1) first!
+    // Seat(1) enters Dying from conducted 1 Fire -> all pass -> Seat(1) dies mid-chain!
+    r_mid.all_pass_current_window();
+
+    // Seat(3) MUST still have received 1 conducted Fire, then Seat(1)'s turn ends -> Seat(2) PlayPhase!
+    let next_prompt_b = r_mid.expect_prompt(Seat(2));
+    assert!(matches!(next_prompt_b.kind, PromptKind::PlayPhase { .. }));
+    assert!(!r_mid.state().players[1].alive);
+    assert_eq!(r_mid.state().players[2].hp, 3); // 4 - 1 origin Fire
+    assert_eq!(r_mid.state().players[3].hp, 3); // 4 - 1 conducted Fire after Seat(1) died mid-chain!
+    assert!(!r_mid.state().players[2].chained);
+    assert!(!r_mid.state().players[3].chained);
+    assert_eq!(r_mid.state().zones.zone_of(fslash), Zone::DiscardPile);
+    assert!(r_mid.state().zones.processing_zone.is_empty());
+    assert!(r_mid.state().verify_invariants().is_ok());
+}

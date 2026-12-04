@@ -49,18 +49,26 @@ fn game_state_is_copy_compact_and_hash_is_deterministic_and_sensitive() {
 
 #[test]
 fn event_sink_noop_and_recording_work() {
+    const { assert!(!NoopSink::ENABLED) };
+    const { assert!(RecordingSink::ENABLED) };
+
     let mut noop = NoopSink;
     noop.emit(GameEvent::PhaseStarted {
         seat: Seat(0),
         phase: Phase::Prepare,
     });
+    noop.emit_with(|| panic!("NoopSink::emit_with must never evaluate payload closure"));
 
     let mut rec = RecordingSink::default();
     rec.emit(GameEvent::PhaseStarted {
         seat: Seat(0),
         phase: Phase::Prepare,
     });
-    assert_eq!(rec.events().len(), 1);
+    rec.emit_with(|| GameEvent::PhaseEnded {
+        seat: Seat(0),
+        phase: Phase::Prepare,
+    });
+    assert_eq!(rec.events().len(), 2);
 }
 
 #[test]

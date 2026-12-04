@@ -211,7 +211,7 @@ pub(crate) fn apply_play_phase_use_card<S: EventSink>(
             push_slash(state, actor, play, &targets, false, false, 1, sink);
         }
         CardKind::Peach => {
-            sink.emit(GameEvent::CardUsed {
+            sink.emit_with(|| GameEvent::CardUsed {
                 seat: actor,
                 kind: CardKind::Peach,
                 cards: vec![card_id],
@@ -238,7 +238,7 @@ pub(crate) fn apply_play_phase_use_card<S: EventSink>(
             state.players[actor.index()].alcohol_used_in_play = state.players[actor.index()]
                 .alcohol_used_in_play
                 .saturating_add(1);
-            sink.emit(GameEvent::CardUsed {
+            sink.emit_with(|| GameEvent::CardUsed {
                 seat: actor,
                 kind: CardKind::Alcohol,
                 cards: vec![card_id],
@@ -293,7 +293,7 @@ pub fn push_slash<S: EventSink>(
         }
     }
 
-    sink.emit(GameEvent::CardUsed {
+    sink.emit_with(|| GameEvent::CardUsed {
         seat: user,
         kind: card_play.kind,
         cards: card_play.cards.as_slice().to_vec(),
@@ -317,12 +317,20 @@ pub fn push_slash<S: EventSink>(
         offset_checked: false,
     })));
 
+    let is_virtual = card_play.source_skill.is_some();
     let moves: Vec<(CardId, Zone, Option<CardKind>)> = card_play
         .cards
         .iter()
         .copied()
         .filter(|&c| state.zones.zone_of(c) != Zone::ProcessingZone)
-        .map(|c| (c, Zone::ProcessingZone, None))
+        .map(|c| {
+            let virtual_as = if is_virtual || card_def(c).kind != card_play.kind {
+                Some(card_play.kind)
+            } else {
+                None
+            };
+            (c, Zone::ProcessingZone, virtual_as)
+        })
         .collect();
     if !moves.is_empty() {
         push_move_cards(state, &moves, MoveReason::Use, Some(user));
@@ -604,18 +612,39 @@ pub fn check_win_condition(state: &GameState) -> Option<MatchResult> {
     None
 }
 
+fn damage_has_pending_chain_propagation(df: &DamageFrame) -> bool {
+    df.was_chained_origin
+        && !df.is_chained_propagation
+        && !df.prevented
+        && df.amount > 0
+        && matches!(df.element, DamageElement::Fire | DamageElement::Thunder)
+}
+
 /// Mark every frame strictly above `TurnFrame(dead_turn_seat)` as `interrupted = true` for
 /// panic-free LIFO `Cleanup`, and transition `TurnFrame(dead_turn_seat)` directly to `TurnStage::End`
 /// so the turn terminates cleanly and advances to the next alive seat.
+///
+/// Exception (spec 01 §3.2): elemental `IronChain` conduction continues even if the active turn
+/// seat dies as the origin or mid-chain, so an in-flight `DamageFrame` with pending conduction or
+/// an active `ChainPropagateFrame` remains un-interrupted until propagation finishes (unless the
+/// match is already `Finished`).
 pub(crate) fn interrupt_current_turn(state: &mut GameState, dead_turn_seat: Seat) {
     state.pending = PendingDecision::default();
     state.pending_blind_map.clear();
+    let keep_chain = state.status != MatchStatus::Finished;
     for entry in state.stack.iter_mut().rev() {
         if let Frame::Turn(tf) = &mut entry.frame
             && tf.seat == dead_turn_seat
         {
             tf.stage = TurnStage::End;
             break;
+        }
+        if keep_chain {
+            match &entry.frame {
+                Frame::ChainPropagate(_) => continue,
+                Frame::Damage(df) if damage_has_pending_chain_propagation(df) => continue,
+                _ => {}
+            }
         }
         entry.interrupted = true;
     }
@@ -851,7 +880,7 @@ pub(crate) fn apply_dying_response<S: EventSink>(
             // If `dying_seat` still has hp <= 0 after healing 1 HP, `step_dying` re-prompts this same seat.
             // Dying self-Alcohol heals 1 HP without setting `drunk` and without consuming `alcohol_used_in_play`.
             let kind = card_def(rescue_cards[0]).kind;
-            sink.emit(GameEvent::CardUsed {
+            sink.emit_with(|| GameEvent::CardUsed {
                 seat: asking_seat,
                 kind,
                 cards: rescue_cards.clone(),
@@ -1102,7 +1131,7 @@ pub(crate) fn apply_slash_jink_response<S: EventSink>(
             frame.stage = SlashStage::AfterJink;
         }
         Some(jink_cards) => {
-            sink.emit(GameEvent::CardUsed {
+            sink.emit_with(|| GameEvent::CardUsed {
                 seat: target,
                 kind: CardKind::Jink,
                 cards: jink_cards.clone(),
@@ -1298,11 +1327,7 @@ pub(crate) fn step_damage<S: EventSink>(state: &mut GameState, sink: &mut S) {
             }
         }
         DamageStage::ChainPropagate => {
-            let should_propagate = frame.was_chained_origin
-                && !frame.is_chained_propagation
-                && !frame.prevented
-                && frame.amount > 0
-                && matches!(frame.element, DamageElement::Fire | DamageElement::Thunder);
+            let should_propagate = damage_has_pending_chain_propagation(&frame);
             let source = frame.source;
             let amount = frame.amount;
             let element = frame.element;
@@ -1315,6 +1340,56 @@ pub(crate) fn step_damage<S: EventSink>(state: &mut GameState, sink: &mut S) {
             }
         }
     }
+}
+
+/// Shared helper for responding with cards (physical or `Spear` 2-card virtual `Slash`)
+/// into `ProcessingZone` followed by `BasicEffectKind::CleanupOnly`.
+/// Reused by `apply_duel_slash_response` and `apply_multi_trick_response`.
+pub(crate) fn push_card_response_to_processing<S: EventSink>(
+    state: &mut GameState,
+    responder: Seat,
+    resp_cards: Vec<CardId>,
+    skill_id: Option<SkillId>,
+    sink: &mut S,
+) {
+    let is_spear = skill_id == Some(SkillId::Spear);
+    let resp_kind = if is_spear {
+        sink.emit(GameEvent::SkillTriggered {
+            seat: responder,
+            skill_id: SkillId::Spear,
+            timing: Timing::CardUsing,
+        });
+        CardKind::Slash
+    } else {
+        card_def(resp_cards[0]).kind
+    };
+    let virtual_as = if is_spear {
+        Some(CardKind::Slash)
+    } else {
+        None
+    };
+    sink.emit_with(|| GameEvent::CardResponded {
+        seat: responder,
+        kind: resp_kind,
+        cards: resp_cards.clone(),
+    });
+    let mut f_cards = FixedVec::new();
+    for &c in &resp_cards {
+        f_cards.push(c);
+    }
+    state
+        .stack
+        .push(StackEntry::new(Frame::BasicEffect(BasicEffectFrame {
+            actor: responder,
+            target: responder,
+            kind: BasicEffectKind::CleanupOnly,
+            cards: f_cards,
+        })));
+    let moves: Vec<(CardId, Zone, Option<CardKind>)> = resp_cards
+        .into_iter()
+        .map(|c| (c, Zone::ProcessingZone, virtual_as))
+        .collect();
+    push_move_cards(state, &moves, MoveReason::Respond, Some(responder));
 }
 
 /// Move any of `cards` still in `Zone::ProcessingZone` to `Zone::DiscardPile` via `MoveCards`.
@@ -1337,17 +1412,18 @@ pub(crate) fn cleanup_processing_cards_raw<S: EventSink>(
     cards: &[CardId],
     sink: &mut S,
 ) {
-    let to_flush: Vec<CardId> = cards
-        .iter()
-        .copied()
-        .filter(|&c| state.zones.zone_of(c) == Zone::ProcessingZone)
-        .collect();
+    let mut to_flush = FixedVec::<CardId, 32>::new();
+    for &c in cards {
+        if state.zones.zone_of(c) == Zone::ProcessingZone {
+            let _ = to_flush.try_push(c);
+        }
+    }
     if !to_flush.is_empty() {
-        for &c in &to_flush {
+        for &c in to_flush.iter() {
             state.zones.relocate_card_raw(c, Zone::DiscardPile, None);
         }
-        sink.emit(GameEvent::CardsMoved {
-            cards: to_flush,
+        sink.emit_with(|| GameEvent::CardsMoved {
+            cards: to_flush.as_slice().to_vec(),
             from: Zone::ProcessingZone,
             to: Zone::DiscardPile,
             reason: MoveReason::Cleanup,

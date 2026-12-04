@@ -50,7 +50,7 @@ export type Timing = "TurnStart" | "PhasePrepareStart" | "PhaseJudgeStart" | "Ph
 
 export type SkillBucket = "General" | "Equipment" | "Rule";
 
-export type SkillId = "None" | "ZhugeCrossbow" | "DoubleSwords" | "QinggangSword" | "Blade" | "Spear" | "Axe" | "Halberd" | "KylinBow" | "IceSword" | "GudingBlade" | "Fan" | "EightDiagram" | "RenwangShield" | "VineArmor" | "SilverLion" | "HookInterceptBeforeMove" | "HookLockedGeneralPrepare" | "HookOptionalGeneralPrepare" | "HookOptionalGeneralPrepareAlt" | "HookOptionalEquipPrepare" | "HookOptionalRulePrepare" | "HookBeforeDamagePrevent" | "HookDamageModifyPlusOne" | "HookDamagedDrawOne" | "HookBeforeDeathCaptureAll" | "HookOptionalRetrialDiscard" | "HookOptionalRetrialSwap" | "HookOptionalJudgeResolvedCapture";
+export type SkillId = "None" | "ZhugeCrossbow" | "DoubleSwords" | "QinggangSword" | "Blade" | "Spear" | "Axe" | "Halberd" | "KylinBow" | "IceSword" | "GudingBlade" | "Fan" | "EightDiagram" | "RenwangShield" | "VineArmor" | "SilverLion";
 
 export type CardView = { id: CardId, kind: CardKind, suit: Suit, rank: Rank, color: CardColor, };
 
@@ -86,7 +86,7 @@ distance_from_me: number | null,
  */
 in_my_attack_range: boolean, };
 
-export type PlayerView = { frame_seq: number, turn_count: number, round: number, status: MatchStatus, result: MatchResult | null, active_turn_seat: Seat, active_phase: Phase | null, 
+export type PlayerView = { match_id: number, frame_seq: number, turn_count: number, round: number, status: MatchStatus, result: MatchResult | null, active_turn_seat: Seat, active_phase: Phase | null, 
 /**
  * Count only — NEVER exposes draw pile card order.
  */
@@ -102,7 +102,7 @@ my_prompt: Prompt | null, };
 
 export type SeatGodView = { seat: Seat, role: Role, general: GeneralId, kingdom: Kingdom, gender: Gender, hp: number, max_hp: number, alive: boolean, hand: Array<CardView>, equips: EquipSlotsView, judge_zone: Array<JudgeCardView>, special_piles: Array<SpecialPileView>, chained: boolean, turned_over: boolean, drunk: boolean, skills_sealed: boolean, };
 
-export type GodView = { frame_seq: number, state_hash: number, turn_count: number, round: number, status: MatchStatus, result: MatchResult | null, active_turn_seat: Seat, active_phase: Phase | null, draw_pile: Array<CardView>, discard_pile: Array<CardView>, processing_zone: Array<ProcessingCardView>, active_decision: ActiveDecisionView | null, seats: [SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView], };
+export type GodView = { match_id: number, frame_seq: number, state_hash: number, turn_count: number, round: number, status: MatchStatus, result: MatchResult | null, active_turn_seat: Seat, active_phase: Phase | null, draw_pile: Array<CardView>, discard_pile: Array<CardView>, processing_zone: Array<ProcessingCardView>, active_decision: ActiveDecisionView | null, seats: [SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView], };
 
 export type SkillSource = "General" | "Equipment";
 

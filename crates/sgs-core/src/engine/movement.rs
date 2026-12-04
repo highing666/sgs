@@ -125,6 +125,7 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
 
             // Group consecutive moved cards by (from, to) for clean GameEvent emission while
             // strictly re-validating every card's current zone right before relocation.
+            // Guarded by `S::ENABLED` so `NoopSink` monomorphization performs ZERO heap allocations.
             let mut moved_cards: Vec<CardId> = Vec::new();
             let mut last_pair: Option<(Zone, Zone)> = None;
             let mut executed: FixedVec<MoveEntry, MOVE_BATCH_MAX_CARDS> = FixedVec::new();
@@ -149,7 +150,8 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
                     && let Some(old_equip) = state.zones.equip(seat, slot)
                     && old_equip != entry.card_id
                 {
-                    if let Some((prev_from, prev_to)) = last_pair.take()
+                    if S::ENABLED
+                        && let Some((prev_from, prev_to)) = last_pair.take()
                         && !moved_cards.is_empty()
                     {
                         sink.emit(GameEvent::CardsMoved {
@@ -168,7 +170,7 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
                         to: Zone::DiscardPile,
                         judge_virtual_as: None,
                     });
-                    sink.emit(GameEvent::CardsMoved {
+                    sink.emit_with(|| GameEvent::CardsMoved {
                         cards: vec![old_equip],
                         from: Zone::EquipmentZone(seat, slot),
                         to: Zone::DiscardPile,
@@ -181,26 +183,29 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
                     .relocate_card_raw(entry.card_id, entry.to, entry.judge_virtual_as);
                 let _ = executed.try_push(*entry);
 
-                let pair = (entry.expected_from, entry.to);
-                if last_pair == Some(pair) {
-                    moved_cards.push(entry.card_id);
-                } else {
-                    if let Some((prev_from, prev_to)) = last_pair
-                        && !moved_cards.is_empty()
-                    {
-                        sink.emit(GameEvent::CardsMoved {
-                            cards: core::mem::take(&mut moved_cards),
-                            from: prev_from,
-                            to: prev_to,
-                            reason,
-                        });
+                if S::ENABLED {
+                    let pair = (entry.expected_from, entry.to);
+                    if last_pair == Some(pair) {
+                        moved_cards.push(entry.card_id);
+                    } else {
+                        if let Some((prev_from, prev_to)) = last_pair
+                            && !moved_cards.is_empty()
+                        {
+                            sink.emit(GameEvent::CardsMoved {
+                                cards: core::mem::take(&mut moved_cards),
+                                from: prev_from,
+                                to: prev_to,
+                                reason,
+                            });
+                        }
+                        last_pair = Some(pair);
+                        moved_cards.push(entry.card_id);
                     }
-                    last_pair = Some(pair);
-                    moved_cards.push(entry.card_id);
                 }
             }
 
-            if let Some((prev_from, prev_to)) = last_pair
+            if S::ENABLED
+                && let Some((prev_from, prev_to)) = last_pair
                 && !moved_cards.is_empty()
             {
                 sink.emit(GameEvent::CardsMoved {

@@ -21,7 +21,7 @@ use crate::state::{
     PendingDecisionKind, PhaseStage, StackEntry,
 };
 use crate::types::{
-    CardId, CardKind, CardPlay, EquipSlot, MatchResult, MatchStatus, MoveReason, Seat,
+    CardId, CardKind, CardMask, CardPlay, EquipSlot, MatchResult, MatchStatus, MoveReason, Seat,
     SpecialPileKind, Zone,
 };
 use crate::view::{build_blind_hand_slots, current_prompt, resolve_blind_hand_slot};
@@ -51,6 +51,20 @@ pub(crate) fn compute_usable_skills(state: &GameState, seat: Seat) -> Vec<Usable
     equip::compute_usable_equipment_skills(state, seat)
 }
 
+fn ensure_no_unskilled_conversion(
+    actual: CardKind,
+    as_card: Option<CardKind>,
+) -> Result<(), ActionError> {
+    if let Some(k) = as_card
+        && k != actual
+    {
+        return Err(ActionError::InvalidCardSelection(format!(
+            "cannot treat {actual:?} as {k:?} without a conversion skill"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_play_phase_use_card(
     state: &GameState,
     actor: Seat,
@@ -67,14 +81,7 @@ fn validate_play_phase_use_card(
     {
         let def = card_def(cards[0]);
         if !recast && tricks_single::is_single_target_trick(def.kind) {
-            if let Some(k) = as_card
-                && k != def.kind
-            {
-                return Err(ActionError::InvalidCardSelection(format!(
-                    "cannot treat {:?} as {k:?} without a conversion skill",
-                    def.kind
-                )));
-            }
+            ensure_no_unskilled_conversion(def.kind, as_card)?;
             return tricks_single::validate_play_phase_single_trick(
                 state, actor, cards[0], targets,
             );
@@ -85,14 +92,7 @@ fn validate_play_phase_use_card(
                 CardKind::Indulgence | CardKind::SupplyShortage | CardKind::Lightning
             )
         {
-            if let Some(k) = as_card
-                && k != def.kind
-            {
-                return Err(ActionError::InvalidCardSelection(format!(
-                    "cannot treat {:?} as {k:?} without a conversion skill",
-                    def.kind
-                )));
-            }
+            ensure_no_unskilled_conversion(def.kind, as_card)?;
             return judge::validate_play_phase_delayed_trick(state, actor, cards[0], targets);
         }
         if tricks_multi::is_multi_trick_kind(def.kind) {
@@ -101,14 +101,7 @@ fn validate_play_phase_use_card(
             );
         }
         if !recast && def.kind.equip_slot().is_some() {
-            if let Some(k) = as_card
-                && k != def.kind
-            {
-                return Err(ActionError::InvalidCardSelection(format!(
-                    "cannot treat {:?} as {k:?} without a conversion skill",
-                    def.kind
-                )));
-            }
+            ensure_no_unskilled_conversion(def.kind, as_card)?;
             return equip::validate_play_phase_equipment(state, actor, cards[0], targets);
         }
     }
@@ -145,85 +138,56 @@ fn apply_play_phase_use_card<S: EventSink>(
     }
 }
 
-/// Push a zero-leakage blind-pick `ChooseZoneCard` continuation frame onto the stack.
-/// Shared primitive for Snatch (#24), Dismantlement (#24), IceSword (#27), KylinBow (#27), etc.
-#[allow(clippy::too_many_arguments)]
-pub fn push_choose_zone_card(
-    state: &mut GameState,
-    chooser: Seat,
-    target: Seat,
-    allow_hand: bool,
-    allow_equip: bool,
-    allow_judge: bool,
-    destination: Zone,
-    move_reason: MoveReason,
-) {
-    push_choose_zone_card_with_reason(
-        state,
-        chooser,
-        target,
-        allow_hand,
-        allow_equip,
-        allow_judge,
-        destination,
-        move_reason,
-        ChooseZoneReason::SkillPick,
-    );
+/// Request parameters for pushing a zero-leakage blind-pick `ChooseZoneCard` continuation frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ChooseZoneRequest {
+    pub chooser: Seat,
+    pub target: Seat,
+    pub allow_hand: bool,
+    pub allow_equip: bool,
+    pub allow_judge: bool,
+    pub equip_slot_mask: u8,
+    pub reason: ChooseZoneReason,
+    pub destination: Zone,
+    pub move_reason: MoveReason,
 }
 
-/// Push a zero-leakage blind-pick `ChooseZoneCard` continuation frame with an explicit `ChooseZoneReason`.
-#[allow(clippy::too_many_arguments)]
-pub fn push_choose_zone_card_with_reason(
-    state: &mut GameState,
-    chooser: Seat,
-    target: Seat,
-    allow_hand: bool,
-    allow_equip: bool,
-    allow_judge: bool,
-    destination: Zone,
-    move_reason: MoveReason,
-    reason: ChooseZoneReason,
-) {
-    push_choose_zone_card_ex(
-        state,
-        chooser,
-        target,
-        allow_hand,
-        allow_equip,
-        allow_judge,
-        EQUIP_SLOT_ALL_MASK,
-        reason,
-        destination,
-        move_reason,
-    );
-}
-
-/// Push a `ChooseZoneCard` continuation frame with an explicit `equip_slot_mask` and `ChooseZoneReason`
-/// (e.g. `KylinBow` horses-only or `IceSword` Hand/EquipmentZone blind discard).
-#[allow(clippy::too_many_arguments)]
-pub fn push_choose_zone_card_ex(
-    state: &mut GameState,
-    chooser: Seat,
-    target: Seat,
-    allow_hand: bool,
-    allow_equip: bool,
-    allow_judge: bool,
-    equip_slot_mask: u8,
-    reason: ChooseZoneReason,
-    destination: Zone,
-    move_reason: MoveReason,
-) {
-    state.stack.push(StackEntry::new(Frame::ChooseZoneCard(
-        ChooseZoneCardFrame {
+impl ChooseZoneRequest {
+    /// Construct a request with `equip_slot_mask = EQUIP_SLOT_ALL_MASK` and `reason = ChooseZoneReason::SkillPick`.
+    pub const fn new(
+        chooser: Seat,
+        target: Seat,
+        destination: Zone,
+        move_reason: MoveReason,
+    ) -> Self {
+        Self {
             chooser,
             target,
-            allow_hand,
-            allow_equip,
-            allow_judge,
-            equip_slot_mask,
-            reason,
+            allow_hand: false,
+            allow_equip: false,
+            allow_judge: false,
+            equip_slot_mask: EQUIP_SLOT_ALL_MASK,
+            reason: ChooseZoneReason::SkillPick,
             destination,
             move_reason,
+        }
+    }
+}
+
+/// Push a zero-leakage blind-pick `ChooseZoneCard` continuation frame onto the stack.
+/// Shared primitive for Snatch (#24), Dismantlement (#24), IceSword (#27), KylinBow (#27), etc.
+pub fn push_choose_zone_card(state: &mut GameState, req: ChooseZoneRequest) {
+    state.stack.push(StackEntry::new(Frame::ChooseZoneCard(
+        ChooseZoneCardFrame {
+            chooser: req.chooser,
+            target: req.target,
+            allow_hand: req.allow_hand,
+            allow_equip: req.allow_equip,
+            allow_judge: req.allow_judge,
+            equip_slot_mask: req.equip_slot_mask,
+            reason: req.reason,
+            destination: req.destination,
+            move_reason: req.move_reason,
             stage: ChooseZoneStage::Prompt,
             picked_card: None,
         },
@@ -477,161 +441,107 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
 
 /// Panic-free LIFO `Cleanup` executed when unwinding interrupted frames (ADR-0004).
 fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S) {
-    match frame {
-        Frame::Draft(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "draft".to_owned(),
-            });
-        }
+    let label: Option<&'static str> = match frame {
+        Frame::Draft(_) => Some("draft"),
         Frame::MoveCards(f) => {
             state.free_move_batch(f.batch_idx);
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "move_cards".to_owned(),
-            });
+            Some("move_cards")
         }
         Frame::CleanupBarrier(f) => {
             if f.flush_processing && !state.zones.processing_zone.is_empty() {
-                let cards: Vec<CardId> = state.zones.processing_zone.iter().copied().collect();
-                for &c in &cards {
+                let cards = state.zones.processing_zone;
+                for &c in cards.iter() {
                     state.zones.relocate_card_raw(c, Zone::DiscardPile, None);
                 }
-                sink.emit(GameEvent::CardsMoved {
-                    cards,
+                sink.emit_with(|| GameEvent::CardsMoved {
+                    cards: cards.as_slice().to_vec(),
                     from: Zone::ProcessingZone,
                     to: Zone::DiscardPile,
                     reason: MoveReason::Cleanup,
                 });
             }
             if let Some(seat) = f.return_qianxun_seat {
-                let qx_cards: Vec<CardId> = state
+                let mut qx_cards = crate::types::FixedVec::<CardId, { crate::CARD_COUNT }>::new();
+                for c in state
                     .zones
                     .special_pile_iter(seat, SpecialPileKind::Qianxun)
-                    .collect();
+                {
+                    qx_cards.push(c);
+                }
                 if !qx_cards.is_empty() {
-                    for &c in &qx_cards {
+                    for &c in qx_cards.iter() {
                         state.zones.relocate_card_raw(c, Zone::Hand(seat), None);
                     }
-                    sink.emit(GameEvent::CardsMoved {
-                        cards: qx_cards,
+                    sink.emit_with(|| GameEvent::CardsMoved {
+                        cards: qx_cards.as_slice().to_vec(),
                         from: Zone::SpecialPile(seat, SpecialPileKind::Qianxun),
                         to: Zone::Hand(seat),
                         reason: MoveReason::Cleanup,
                     });
                 }
             }
-            sink.emit(GameEvent::CascadeCleanupExecuted {
+            sink.emit_with(|| GameEvent::CascadeCleanupExecuted {
                 frame_label: format!("barrier_{}", f.label_id),
             });
+            None
         }
         Frame::Turn(f) => {
             turn::reset_turn_scoped_flags(state, f.seat);
             state.active_phase = None;
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "turn".to_owned(),
-            });
+            Some("turn")
         }
         Frame::Phase(_) => {
             state.active_phase = None;
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "phase".to_owned(),
-            });
+            Some("phase")
         }
         Frame::ChooseZoneCard(_) => {
             state.pending_blind_map.clear();
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "choose_zone_card".to_owned(),
-            });
+            Some("choose_zone_card")
         }
-        Frame::TriggerWindow(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "trigger_window".to_owned(),
-            });
-        }
+        Frame::TriggerWindow(_) => Some("trigger_window"),
         Frame::Slash(f) => {
             combat::cleanup_processing_cards_raw(state, f.card_play.cards.as_slice(), sink);
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "slash".to_owned(),
-            });
+            Some("slash")
         }
         Frame::BasicEffect(f) => {
             combat::cleanup_processing_cards_raw(state, f.cards.as_slice(), sink);
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "basic_effect".to_owned(),
-            });
+            Some("basic_effect")
         }
-        Frame::Damage(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "damage".to_owned(),
-            });
-        }
-        Frame::LoseHp(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "lose_hp".to_owned(),
-            });
-        }
-        Frame::Dying(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "dying".to_owned(),
-            });
-        }
-        Frame::Death(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "death".to_owned(),
-            });
-        }
+        Frame::Damage(_) => Some("damage"),
+        Frame::LoseHp(_) => Some("lose_hp"),
+        Frame::Dying(_) => Some("dying"),
+        Frame::Death(_) => Some("death"),
         Frame::Nullify(f) => {
             combat::cleanup_processing_cards_raw(state, f.in_flight_cards.as_slice(), sink);
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "nullify".to_owned(),
-            });
+            Some("nullify")
         }
         Frame::Judge(f) => {
             if let Some(c) = f.card_id {
                 combat::cleanup_processing_cards_raw(state, &[c], sink);
             }
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "judge".to_owned(),
-            });
+            Some("judge")
         }
-        Frame::Retrial(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "retrial".to_owned(),
-            });
-        }
+        Frame::Retrial(_) => Some("retrial"),
         Frame::DelayedTrick(f) => {
             combat::cleanup_processing_cards_raw(state, &[f.card_id], sink);
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "delayed_trick".to_owned(),
-            });
+            Some("delayed_trick")
         }
-        Frame::EightDiagram(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "eight_diagram".to_owned(),
-            });
-        }
+        Frame::EightDiagram(_) => Some("eight_diagram"),
         Frame::MultiTrick(f) => {
-            let mut to_flush = Vec::new();
+            let mut to_flush = crate::types::FixedVec::<CardId, 16>::new();
             for &c in f.amazing_grace_pool.iter() {
-                to_flush.push(c);
+                let _ = to_flush.try_push(c);
             }
             for &c in f.card_play.cards.iter() {
-                to_flush.push(c);
+                let _ = to_flush.try_push(c);
             }
-            combat::cleanup_processing_cards_raw(state, &to_flush, sink);
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "multi_trick".to_owned(),
-            });
+            combat::cleanup_processing_cards_raw(state, to_flush.as_slice(), sink);
+            Some("multi_trick")
         }
-        Frame::ChainPropagate(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "chain_propagate".to_owned(),
-            });
-        }
+        Frame::ChainPropagate(_) => Some("chain_propagate"),
         Frame::SingleTrick(f) => {
             combat::cleanup_processing_cards_raw(state, f.card_play.cards.as_slice(), sink);
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "single_trick".to_owned(),
-            });
+            Some("single_trick")
         }
         Frame::Pindian(f) => {
             let mut in_flight = crate::types::FixedVec::<CardId, 2>::new();
@@ -642,35 +552,18 @@ fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S
                 in_flight.push(c);
             }
             combat::cleanup_processing_cards_raw(state, in_flight.as_slice(), sink);
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "pindian".to_owned(),
-            });
+            Some("pindian")
         }
-        Frame::RespondSlash(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "respond_slash".to_owned(),
-            });
-        }
-        Frame::DoubleSwords(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "double_swords".to_owned(),
-            });
-        }
-        Frame::Blade(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "blade".to_owned(),
-            });
-        }
-        Frame::Axe(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "axe".to_owned(),
-            });
-        }
-        Frame::IceSword(_) => {
-            sink.emit(GameEvent::CascadeCleanupExecuted {
-                frame_label: "ice_sword".to_owned(),
-            });
-        }
+        Frame::RespondSlash(_) => Some("respond_slash"),
+        Frame::DoubleSwords(_) => Some("double_swords"),
+        Frame::Blade(_) => Some("blade"),
+        Frame::Axe(_) => Some("axe"),
+        Frame::IceSword(_) => Some("ice_sword"),
+    };
+    if let Some(frame_label) = label {
+        sink.emit_with(|| GameEvent::CascadeCleanupExecuted {
+            frame_label: frame_label.to_owned(),
+        });
     }
 }
 
@@ -961,12 +854,75 @@ pub fn validate_action(
                         "guanxing card count mismatch".into(),
                     ));
                 }
+                let mut seen = CardMask::EMPTY;
+                for &c in top.iter().chain(bottom.iter()) {
+                    if seen.contains(c) {
+                        return Err(ActionError::DuplicateCard(c));
+                    }
+                    if !cards.iter().any(|cv| cv.id == c) {
+                        return Err(ActionError::InvalidCardSelection(format!(
+                            "card {c:?} is not in guanxing pool"
+                        )));
+                    }
+                    seen.insert(c);
+                }
                 Ok(())
             }
             _ => Err(ActionError::WrongActionForPrompt),
         },
-        PromptKind::DistributeCards { .. } => match action {
-            Action::SubmitDistribution { .. } => Ok(()),
+        PromptKind::DistributeCards {
+            cards,
+            eligible_targets,
+            max_targets,
+            min_assign,
+            max_assign,
+        } => match action {
+            Action::SubmitDistribution { assignments } => {
+                let len = assignments.len();
+                if len < usize::from(*min_assign) || len > usize::from(*max_assign) {
+                    return Err(ActionError::CardCountOutOfRange {
+                        min: *min_assign,
+                        max: *max_assign,
+                        actual: len as u8,
+                    });
+                }
+                let mut seen_cards = CardMask::EMPTY;
+                let mut distinct_targets_mask: u8 = 0;
+                for assignment in assignments {
+                    if seen_cards.contains(assignment.card_id) {
+                        return Err(ActionError::DuplicateCard(assignment.card_id));
+                    }
+                    let card_valid = if cards.is_empty() {
+                        state.zones.zone_of(assignment.card_id) == Zone::Hand(prompt.seat)
+                    } else {
+                        cards.iter().any(|cv| cv.id == assignment.card_id)
+                    };
+                    if !card_valid {
+                        return Err(ActionError::InvalidCardSelection(format!(
+                            "card {:?} is not eligible for distribution",
+                            assignment.card_id
+                        )));
+                    }
+                    seen_cards.insert(assignment.card_id);
+                    if !eligible_targets.contains(&assignment.target)
+                        || !state.players[assignment.target.index()].alive
+                    {
+                        return Err(ActionError::InvalidTargetSelection(format!(
+                            "{:?} is not an eligible alive distribution target",
+                            assignment.target
+                        )));
+                    }
+                    distinct_targets_mask |= 1u8 << assignment.target.0;
+                }
+                if *max_targets > 0 && distinct_targets_mask.count_ones() > u32::from(*max_targets)
+                {
+                    return Err(ActionError::InvalidTargetSelection(format!(
+                        "assigned to {} distinct targets, max allowed is {max_targets}",
+                        distinct_targets_mask.count_ones()
+                    )));
+                }
+                Ok(())
+            }
             _ => Err(ActionError::WrongActionForPrompt),
         },
     }
@@ -1250,10 +1206,34 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
                 bottom: Vec::new(),
             });
         }
-        PromptKind::DistributeCards { .. } => {
-            out.push(Action::SubmitDistribution {
-                assignments: Vec::new(),
-            });
+        PromptKind::DistributeCards {
+            cards,
+            eligible_targets,
+            min_assign,
+            ..
+        } => {
+            if *min_assign == 0 {
+                out.push(Action::SubmitDistribution {
+                    assignments: Vec::new(),
+                });
+            } else if let Some(&target) = eligible_targets
+                .iter()
+                .find(|&&t| state.players[t.index()].alive)
+            {
+                let pool: Vec<CardId> = if cards.is_empty() {
+                    state.zones.hand(prompt.seat).to_vec()
+                } else {
+                    cards.iter().map(|c| c.id).collect()
+                };
+                if pool.len() >= usize::from(*min_assign) {
+                    out.push(Action::SubmitDistribution {
+                        assignments: pool[..usize::from(*min_assign)]
+                            .iter()
+                            .map(|&card_id| crate::protocol::CardAssignment { card_id, target })
+                            .collect(),
+                    });
+                }
+            }
         }
     }
 }
@@ -1475,29 +1455,11 @@ pub fn apply_action<S: EventSink>(
         }
         (PendingDecisionKind::ChooseTriggerSkill { .. }, Action::Pass) => {
             state.pending = PendingDecision::default();
-            match state.stack.last().map(|e| &e.frame) {
-                Some(Frame::EightDiagram(_)) => {
-                    equip::apply_eight_diagram_choice(state, None, sink)
-                }
-                Some(Frame::Blade(_)) => equip::apply_blade_trigger_choice(state, None, sink),
-                Some(Frame::Axe(_)) => equip::apply_axe_trigger_choice(state, None, sink),
-                _ => triggers::apply_trigger_choice(state, None, sink),
-            }
+            dispatch_trigger_skill_choice(state, None, sink);
         }
         (PendingDecisionKind::ChooseTriggerSkill { .. }, Action::TriggerSkill { skill_id }) => {
             state.pending = PendingDecision::default();
-            match state.stack.last().map(|e| &e.frame) {
-                Some(Frame::EightDiagram(_)) => {
-                    equip::apply_eight_diagram_choice(state, Some(skill_id), sink);
-                }
-                Some(Frame::Blade(_)) => {
-                    equip::apply_blade_trigger_choice(state, Some(skill_id), sink);
-                }
-                Some(Frame::Axe(_)) => {
-                    equip::apply_axe_trigger_choice(state, Some(skill_id), sink);
-                }
-                _ => triggers::apply_trigger_choice(state, Some(skill_id), sink),
-            }
+            dispatch_trigger_skill_choice(state, Some(skill_id), sink);
         }
         (PendingDecisionKind::BladeSlash { .. }, Action::Pass) => {
             state.pending = PendingDecision::default();
@@ -1557,4 +1519,17 @@ pub fn apply_action<S: EventSink>(
     );
 
     Ok(())
+}
+
+fn dispatch_trigger_skill_choice<S: EventSink>(
+    state: &mut GameState,
+    chosen: Option<SkillId>,
+    sink: &mut S,
+) {
+    match state.stack.last().map(|e| &e.frame) {
+        Some(Frame::EightDiagram(_)) => equip::apply_eight_diagram_choice(state, chosen, sink),
+        Some(Frame::Blade(_)) => equip::apply_blade_trigger_choice(state, chosen, sink),
+        Some(Frame::Axe(_)) => equip::apply_axe_trigger_choice(state, chosen, sink),
+        _ => triggers::apply_trigger_choice(state, chosen, sink),
+    }
 }
