@@ -59,11 +59,14 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const ws = new WebSocket(buildWsUrl());
 
     ws.onopen = () => {
+      if (get().socket !== ws) {
+        return;
+      }
       set({ status: "connected" });
     };
 
     ws.onmessage = (event) => {
-      if (typeof event.data !== "string") {
+      if (get().socket !== ws || typeof event.data !== "string") {
         return;
       }
       try {
@@ -75,13 +78,19 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     };
 
     ws.onerror = () => {
+      if (get().socket !== ws) {
+        return;
+      }
       set({ status: "error" });
     };
 
     ws.onclose = () => {
+      if (get().socket !== ws) {
+        return;
+      }
       set((state) => ({
         status: state.status === "error" ? "error" : "disconnected",
-        socket: state.socket === ws ? null : state.socket,
+        socket: null,
       }));
     };
 

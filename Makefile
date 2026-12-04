@@ -14,5 +14,5 @@ check-deep:
 
 build-release:
 	$(MAKE) gen-ts
-	cd web && npm run build
+	cd web && npm run typecheck && npm run build
 	SGS_REQUIRE_WEB_DIST=1 cargo build --release -p sgs-server

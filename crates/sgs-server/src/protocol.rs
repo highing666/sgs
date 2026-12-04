@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
 use sgs_core::Action;
 
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Monotonic anti-replay identifier for a single active `Prompt`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct PromptId(#[cfg_attr(feature = "ts-rs", ts(type = "number"))] pub u64);
+
 /// Response body for `GET /api/health`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
@@ -23,8 +30,7 @@ pub enum ClientMessage {
         session_token: Option<String>,
     },
     SubmitAction {
-        #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
-        prompt_id: u64,
+        prompt_id: PromptId,
         action: Action,
     },
 }
@@ -42,8 +48,10 @@ pub enum ServerMessage {
         seq: u32,
     },
     ActionRejected {
-        #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
-        prompt_id: u64,
+        prompt_id: PromptId,
+        reason: String,
+    },
+    Error {
         reason: String,
     },
 }
@@ -56,6 +64,7 @@ pub fn render_protocol_ts() -> String {
         sgs_core::Seat::decl(),
         sgs_core::Role::decl(),
         sgs_core::Action::decl(),
+        PromptId::decl(),
         HealthResponse::decl(),
         ClientMessage::decl(),
         ServerMessage::decl(),
@@ -92,6 +101,10 @@ mod ts_export_tests {
         assert!(ts.contains("export type Seat ="), "missing Seat:\n{ts}");
         assert!(ts.contains("export type Role ="), "missing Role:\n{ts}");
         assert!(ts.contains("export type Action ="), "missing Action:\n{ts}");
+        assert!(
+            ts.contains("export type PromptId = number;"),
+            "missing PromptId:\n{ts}"
+        );
         assert!(
             ts.contains("export type HealthResponse ="),
             "missing HealthResponse:\n{ts}"

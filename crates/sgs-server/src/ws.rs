@@ -1,9 +1,8 @@
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
-use sgs_core::PROTOCOL_VERSION;
 use tracing::{debug, warn};
 
-use crate::protocol::{ClientMessage, ServerMessage};
+use crate::protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 
 pub async fn ws_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
     ws.on_upgrade(handle_socket)
@@ -23,8 +22,7 @@ async fn handle_socket(mut socket: WebSocket) {
             Ok(Message::Text(text)) => {
                 let reply = match serde_json::from_str::<ClientMessage>(&text) {
                     Ok(ClientMessage::Ping { seq }) => ServerMessage::Pong { seq },
-                    Ok(ClientMessage::JoinRoom { .. }) => ServerMessage::ActionRejected {
-                        prompt_id: 0,
+                    Ok(ClientMessage::JoinRoom { .. }) => ServerMessage::Error {
                         reason: "room lifecycle not implemented yet (M3)".to_owned(),
                     },
                     Ok(ClientMessage::SubmitAction { prompt_id, .. }) => {
@@ -35,8 +33,7 @@ async fn handle_socket(mut socket: WebSocket) {
                     }
                     Err(err) => {
                         debug!(error = %err, "invalid client ws message");
-                        ServerMessage::ActionRejected {
-                            prompt_id: 0,
+                        ServerMessage::Error {
                             reason: format!("invalid message: {err}"),
                         }
                     }

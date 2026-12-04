@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 pub const SEAT_COUNT: u8 = 8;
-pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Fixed physical seat on the 8-player table (`0..8`, Lord starts at `0`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

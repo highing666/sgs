@@ -7,10 +7,9 @@ use axum::http::Uri;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
-use sgs_core::PROTOCOL_VERSION;
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::protocol::HealthResponse;
+use crate::protocol::{HealthResponse, PROTOCOL_VERSION};
 
 pub mod protocol;
 mod static_assets;
