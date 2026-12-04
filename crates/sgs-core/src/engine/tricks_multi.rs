@@ -591,6 +591,7 @@ pub(crate) fn apply_multi_trick_response<S: EventSink>(
     state: &mut GameState,
     target: Seat,
     cards: Option<Vec<CardId>>,
+    skill_id: Option<crate::SkillId>,
     sink: &mut S,
 ) {
     let Some(&top) = state.stack.last() else {
@@ -625,7 +626,16 @@ pub(crate) fn apply_multi_trick_response<S: EventSink>(
             }
         }
         Some(resp_cards) => {
-            let resp_kind = card_def(resp_cards[0]).kind;
+            let resp_kind = if skill_id == Some(crate::SkillId::Spear) {
+                sink.emit(GameEvent::SkillTriggered {
+                    seat: target,
+                    skill_id: crate::SkillId::Spear,
+                    timing: Timing::CardUsing,
+                });
+                CardKind::Slash
+            } else {
+                card_def(resp_cards[0]).kind
+            };
             sink.emit(GameEvent::CardResponded {
                 seat: target,
                 kind: resp_kind,

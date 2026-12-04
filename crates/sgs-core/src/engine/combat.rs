@@ -41,10 +41,12 @@ pub(crate) fn compute_playable_basic_cards(state: &GameState, seat: Seat) -> Vec
                     .filter(|&t| is_valid_card_target(state, seat, &play, t))
                     .collect();
                 if !valid_targets.is_empty() {
+                    let max_targets = equip::slash_max_targets(state, seat, &[card_id])
+                        .min(valid_targets.len()) as u8;
                     hints.push(PlayableCardHint {
                         card_id,
                         min_targets: 1,
-                        max_targets: 1,
+                        max_targets,
                         valid_targets,
                         secondary_targets: Vec::new(),
                         can_recast: false,
@@ -127,16 +129,24 @@ pub(crate) fn validate_play_phase_use_card(
                     "play-phase slash limit already reached".into(),
                 ));
             }
-            if targets.len() != 1 {
-                return Err(ActionError::InvalidTargetSelection(
-                    "slash requires exactly 1 target".into(),
-                ));
-            }
-            let target = targets[0];
-            if !is_valid_card_target(state, actor, &play, target) {
+            let max_targets = equip::slash_max_targets(state, actor, cards);
+            if targets.is_empty() || targets.len() > max_targets {
                 return Err(ActionError::InvalidTargetSelection(format!(
-                    "{target:?} is not a valid slash target for {actor:?}"
+                    "slash requires 1..={max_targets} target(s), got {}",
+                    targets.len()
                 )));
+            }
+            for (i, &target) in targets.iter().enumerate() {
+                if targets[..i].contains(&target) {
+                    return Err(ActionError::InvalidTargetSelection(format!(
+                        "duplicate slash target {target:?}"
+                    )));
+                }
+                if !is_valid_card_target(state, actor, &play, target) {
+                    return Err(ActionError::InvalidTargetSelection(format!(
+                        "{target:?} is not a valid slash target for {actor:?}"
+                    )));
+                }
             }
             Ok(())
         }
@@ -190,6 +200,13 @@ pub(crate) fn apply_play_phase_use_card<S: EventSink>(
             state.players[actor.index()].slash_used_in_play = state.players[actor.index()]
                 .slash_used_in_play
                 .saturating_add(1);
+            if targets.len() > 1 && equip::active_weapon(state, actor) == Some(CardKind::Halberd) {
+                sink.emit(GameEvent::SkillTriggered {
+                    seat: actor,
+                    skill_id: SkillId::Halberd,
+                    timing: Timing::CardUsing,
+                });
+            }
             let play = CardPlay::from_physical(card_id);
             push_slash(state, actor, play, &targets, false, false, 1, sink);
         }
@@ -297,6 +314,7 @@ pub fn push_slash<S: EventSink>(
         dodged: false,
         cancel_current_target: false,
         eight_diagram_checked: false,
+        offset_checked: false,
     })));
 
     let moves: Vec<(CardId, Zone, Option<CardKind>)> = card_play
@@ -908,6 +926,7 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
             frame.dodged = false;
             frame.cancel_current_target = false;
             frame.eight_diagram_checked = false;
+            frame.offset_checked = false;
             frame.stage = SlashStage::TargetConfirmed;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Slash(frame);
@@ -1010,6 +1029,29 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
         }
         SlashStage::AfterJink => {
             let target = frame.targets.as_slice()[usize::from(frame.target_idx)];
+            if frame.dodged && !frame.offset_checked {
+                frame.offset_checked = true;
+                if let Some(slot) = state.stack.last_mut() {
+                    slot.frame = Frame::Slash(frame);
+                }
+                if state.players[frame.user.index()].alive && state.players[target.index()].alive {
+                    match equip::active_weapon(state, frame.user) {
+                        Some(CardKind::Axe)
+                            if equip::axe_eligible_cards(state, frame.user).len() >= 2 =>
+                        {
+                            equip::push_axe(state, frame.user, target);
+                            return false;
+                        }
+                        Some(CardKind::Blade)
+                            if equip::seat_has_slash_in_hand(state, frame.user) =>
+                        {
+                            equip::push_blade(state, frame.user, target);
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let dodged = frame.dodged;
             frame.target_idx += 1;
             frame.stage = SlashStage::TargetSpecified;

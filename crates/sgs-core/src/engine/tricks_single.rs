@@ -553,6 +553,7 @@ pub(crate) fn apply_duel_slash_response<S: EventSink>(
     state: &mut GameState,
     responder: Seat,
     cards: Option<Vec<CardId>>,
+    skill_id: Option<crate::SkillId>,
     sink: &mut S,
 ) {
     let Some(&top) = state.stack.last() else {
@@ -588,7 +589,16 @@ pub(crate) fn apply_duel_slash_response<S: EventSink>(
             );
         }
         Some(slash_cards) => {
-            let kind = card_def(slash_cards[0]).kind;
+            let kind = if skill_id == Some(crate::SkillId::Spear) {
+                sink.emit(GameEvent::SkillTriggered {
+                    seat: responder,
+                    skill_id: crate::SkillId::Spear,
+                    timing: Timing::CardUsing,
+                });
+                CardKind::Slash
+            } else {
+                card_def(slash_cards[0]).kind
+            };
             sink.emit(GameEvent::CardResponded {
                 seat: responder,
                 kind,
@@ -642,6 +652,7 @@ pub(crate) fn apply_collateral_slash_response<S: EventSink>(
     state: &mut GameState,
     armed_seat: Seat,
     cards: Option<Vec<CardId>>,
+    skill_id: Option<crate::SkillId>,
     sink: &mut S,
 ) {
     let Some(&top) = state.stack.last() else {
@@ -666,7 +677,20 @@ pub(crate) fn apply_collateral_slash_response<S: EventSink>(
         }
         Some(slash_cards) => {
             if let Some(victim) = frame.secondary_target {
-                let play = CardPlay::from_physical(slash_cards[0]);
+                let play = if skill_id == Some(crate::SkillId::Spear) {
+                    sink.emit(GameEvent::SkillTriggered {
+                        seat: armed_seat,
+                        skill_id: crate::SkillId::Spear,
+                        timing: Timing::CardUsing,
+                    });
+                    CardPlay::from_virtual(
+                        CardKind::Slash,
+                        &slash_cards,
+                        Some(crate::SkillId::Spear),
+                    )
+                } else {
+                    CardPlay::from_physical(slash_cards[0])
+                };
                 // Does NOT increment `slash_used_in_play` (Collateral-granted Slash).
                 push_slash(state, armed_seat, play, &[victim], false, false, 1, sink);
             }

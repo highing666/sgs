@@ -11,20 +11,26 @@ pub mod turn;
 use crate::deck::card_def;
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, ChooseZoneReason, PlayableCardHint, Prompt, PromptKind, StepOutcome,
-    ZoneCardPick,
+    Action, ActionError, ChooseZoneReason, PlayableCardHint, Prompt, PromptKind, RespondKind,
+    StepOutcome, UsableSkillHint, ZoneCardPick,
 };
+use crate::queries::{alive_seats_in_order, is_valid_card_target};
+use crate::skills::SkillId;
 use crate::state::{
-    ChooseZoneCardFrame, ChooseZoneStage, Frame, GameState, PendingDecision, PendingDecisionKind,
-    PhaseStage, StackEntry,
+    ChooseZoneCardFrame, ChooseZoneStage, EQUIP_SLOT_ALL_MASK, Frame, GameState, PendingDecision,
+    PendingDecisionKind, PhaseStage, StackEntry,
 };
 use crate::types::{
-    CardId, CardKind, EquipSlot, MatchResult, MatchStatus, MoveReason, Seat, SpecialPileKind, Zone,
+    CardId, CardKind, CardPlay, EquipSlot, MatchResult, MatchStatus, MoveReason, Seat,
+    SpecialPileKind, Zone,
 };
 use crate::view::{build_blind_hand_slots, current_prompt, resolve_blind_hand_slot};
 
 pub use combat::{push_damage, push_lose_hp, push_slash};
-pub use equip::{active_armor, armor_blocks_slash, armor_blocks_trick, push_eight_diagram};
+pub use equip::{
+    active_armor, active_weapon, armor_blocks_slash, armor_blocks_trick, push_eight_diagram,
+    push_respond_slash,
+};
 pub use judge::{apply_judge_retrial, push_judge, push_nullify_window};
 pub use movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
 pub use tricks_multi::{apply_iron_chain_recast, push_multi_trick};
@@ -40,6 +46,11 @@ pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<Playa
     hints
 }
 
+/// Pure uncached computation of all usable active/conversion skills for `seat` during `Phase::Play`.
+pub(crate) fn compute_usable_skills(state: &GameState, seat: Seat) -> Vec<UsableSkillHint> {
+    equip::compute_usable_equipment_skills(state, seat)
+}
+
 fn validate_play_phase_use_card(
     state: &GameState,
     actor: Seat,
@@ -47,8 +58,11 @@ fn validate_play_phase_use_card(
     targets: &[Seat],
     as_card: Option<CardKind>,
     recast: bool,
-    skill_id: Option<crate::SkillId>,
+    skill_id: Option<SkillId>,
 ) -> Result<(), ActionError> {
+    if !recast && skill_id == Some(SkillId::Spear) {
+        return equip::validate_spear_play_phase(state, actor, cards, targets, as_card);
+    }
     if skill_id.is_none() && cards.len() == 1 && state.zones.zone_of(cards[0]) == Zone::Hand(actor)
     {
         let def = card_def(cards[0]);
@@ -107,8 +121,13 @@ fn apply_play_phase_use_card<S: EventSink>(
     cards: Vec<CardId>,
     targets: Vec<Seat>,
     recast: bool,
+    skill_id: Option<SkillId>,
     sink: &mut S,
 ) {
+    if skill_id == Some(SkillId::Spear) {
+        equip::apply_spear_play_phase(state, actor, cards, targets, sink);
+        return;
+    }
     let kind = card_def(cards[0]).kind;
     if tricks_single::is_single_target_trick(kind) {
         tricks_single::apply_play_phase_single_trick(state, actor, cards[0], &targets, sink);
@@ -165,6 +184,35 @@ pub fn push_choose_zone_card_with_reason(
     move_reason: MoveReason,
     reason: ChooseZoneReason,
 ) {
+    push_choose_zone_card_ex(
+        state,
+        chooser,
+        target,
+        allow_hand,
+        allow_equip,
+        allow_judge,
+        EQUIP_SLOT_ALL_MASK,
+        reason,
+        destination,
+        move_reason,
+    );
+}
+
+/// Push a `ChooseZoneCard` continuation frame with an explicit `equip_slot_mask` and `ChooseZoneReason`
+/// (e.g. `KylinBow` horses-only or `IceSword` Hand/EquipmentZone blind discard).
+#[allow(clippy::too_many_arguments)]
+pub fn push_choose_zone_card_ex(
+    state: &mut GameState,
+    chooser: Seat,
+    target: Seat,
+    allow_hand: bool,
+    allow_equip: bool,
+    allow_judge: bool,
+    equip_slot_mask: u8,
+    reason: ChooseZoneReason,
+    destination: Zone,
+    move_reason: MoveReason,
+) {
     state.stack.push(StackEntry::new(Frame::ChooseZoneCard(
         ChooseZoneCardFrame {
             chooser,
@@ -172,9 +220,10 @@ pub fn push_choose_zone_card_with_reason(
             allow_hand,
             allow_equip,
             allow_judge,
+            equip_slot_mask,
+            reason,
             destination,
             move_reason,
-            reason,
             stage: ChooseZoneStage::Prompt,
             picked_card: None,
         },
@@ -325,6 +374,35 @@ pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                     return StepOutcome::NeedDecision(prompt);
                 }
             }
+            Frame::RespondSlash(_) => {
+                if equip::step_respond_slash(state)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::DoubleSwords(_) => {
+                if equip::step_double_swords(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::Blade(_) => {
+                if equip::step_blade(state)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::Axe(_) => {
+                if equip::step_axe(state)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::IceSword(_) => equip::step_ice_sword(state),
         }
     }
 }
@@ -341,12 +419,14 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
         ChooseZoneStage::Prompt => {
             let chooser = frame.chooser;
             let target = frame.target;
+            let equip_slot_mask = frame.equip_slot_mask;
             let reason = frame.reason;
             let allow_hand = frame.allow_hand && !state.zones.hand(target).is_empty();
             let allow_equip = frame.allow_equip
-                && EquipSlot::ALL
-                    .iter()
-                    .any(|&slot| state.zones.equip(target, slot).is_some());
+                && EquipSlot::ALL.iter().any(|&slot| {
+                    (equip_slot_mask & (1 << slot.index())) != 0
+                        && state.zones.equip(target, slot).is_some()
+                });
             let allow_judge = frame.allow_judge && !state.zones.judge_zone(target).is_empty();
 
             if !allow_hand && !allow_equip && !allow_judge {
@@ -369,6 +449,7 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
                     allow_hand,
                     allow_equip,
                     allow_judge,
+                    equip_slot_mask,
                     reason,
                 },
             };
@@ -565,6 +646,31 @@ fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S
                 frame_label: "pindian".to_owned(),
             });
         }
+        Frame::RespondSlash(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "respond_slash".to_owned(),
+            });
+        }
+        Frame::DoubleSwords(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "double_swords".to_owned(),
+            });
+        }
+        Frame::Blade(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "blade".to_owned(),
+            });
+        }
+        Frame::Axe(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "axe".to_owned(),
+            });
+        }
+        Frame::IceSword(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "ice_sword".to_owned(),
+            });
+        }
     }
 }
 
@@ -599,8 +705,23 @@ pub fn validate_action(
                 *recast,
                 *skill_id,
             ),
-            Action::UseActiveSkill { skill_id, .. } => {
-                Err(ActionError::InvalidSkillChoice(*skill_id))
+            Action::UseActiveSkill {
+                skill_id,
+                cards,
+                targets,
+                option,
+            } => {
+                if *skill_id == SkillId::Spear && option.is_none() {
+                    equip::validate_spear_play_phase(
+                        state,
+                        prompt.seat,
+                        cards,
+                        targets,
+                        Some(CardKind::Slash),
+                    )
+                } else {
+                    Err(ActionError::InvalidSkillChoice(*skill_id))
+                }
             }
             _ => Err(ActionError::WrongActionForPrompt),
         },
@@ -655,6 +776,7 @@ pub fn validate_action(
         PromptKind::ChooseZoneCard {
             target,
             hand_slots,
+            equips,
             allow_hand,
             allow_equip,
             allow_judge,
@@ -679,9 +801,14 @@ pub fn validate_action(
                             "equip pick not allowed".into(),
                         ));
                     }
-                    if state.zones.equip(*target, *slot).is_none() {
+                    let Some(equip_id) = state.zones.equip(*target, *slot) else {
                         return Err(ActionError::InvalidZonePick(format!(
                             "equip slot {slot:?} is empty"
+                        )));
+                    };
+                    if !equips.iter().any(|cv| cv.id == equip_id) {
+                        return Err(ActionError::InvalidZonePick(format!(
+                            "equip slot {slot:?} is not eligible for this pick"
                         )));
                     }
                     Ok(())
@@ -722,6 +849,7 @@ pub fn validate_action(
             }
         }
         PromptKind::RespondCard {
+            respond_kind,
             required_cards,
             min_count,
             max_count,
@@ -736,8 +864,24 @@ pub fn validate_action(
                 as_card,
                 skill_id,
             } => {
-                if let Some(sid) = skill_id {
-                    return Err(ActionError::InvalidSkillChoice(*sid));
+                if let Some(sid) = *skill_id {
+                    if sid == SkillId::Spear {
+                        if equip::active_weapon(state, prompt.seat) != Some(CardKind::Spear)
+                            || !matches!(respond_kind, RespondKind::Use | RespondKind::Respond)
+                            || !required_cards.contains(&CardKind::Slash)
+                        {
+                            return Err(ActionError::InvalidSkillChoice(SkillId::Spear));
+                        }
+                        if let Some(k) = as_card
+                            && *k != CardKind::Slash
+                        {
+                            return Err(ActionError::InvalidCardSelection(format!(
+                                "Spear only converts into Normal Slash, got {k:?}"
+                            )));
+                        }
+                        return equip::validate_spear_hand_pair(state, prompt.seat, cards);
+                    }
+                    return Err(ActionError::InvalidSkillChoice(sid));
                 }
                 let len = cards.len();
                 if len < usize::from(*min_count) || len > usize::from(*max_count) {
@@ -834,7 +978,10 @@ pub fn validate_action(
 pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) {
     out.clear();
     match &prompt.kind {
-        PromptKind::PlayPhase { playable_cards, .. } => {
+        PromptKind::PlayPhase {
+            playable_cards,
+            usable_skills,
+        } => {
             for hint in playable_cards {
                 if hint.can_recast {
                     out.push(Action::UseCard {
@@ -876,7 +1023,8 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
                         });
                     }
                     if hint.max_targets >= 2 {
-                        for i in 0..hint.valid_targets.len() {
+                        let mut added = 0usize;
+                        'pair_loop: for i in 0..hint.valid_targets.len() {
                             for j in (i + 1)..hint.valid_targets.len() {
                                 out.push(Action::UseCard {
                                     cards: vec![hint.card_id],
@@ -885,6 +1033,61 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
                                     recast: false,
                                     skill_id: None,
                                 });
+                                added += 1;
+                                if added >= 28 {
+                                    break 'pair_loop;
+                                }
+                            }
+                        }
+                    }
+                    if hint.max_targets >= 3 {
+                        let mut added = 0usize;
+                        'triple_loop: for i in 0..hint.valid_targets.len() {
+                            for j in (i + 1)..hint.valid_targets.len() {
+                                for k in (j + 1)..hint.valid_targets.len() {
+                                    out.push(Action::UseCard {
+                                        cards: vec![hint.card_id],
+                                        targets: vec![
+                                            hint.valid_targets[i],
+                                            hint.valid_targets[j],
+                                            hint.valid_targets[k],
+                                        ],
+                                        as_card: None,
+                                        recast: false,
+                                        skill_id: None,
+                                    });
+                                    added += 1;
+                                    if added >= 16 {
+                                        break 'triple_loop;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if usable_skills.iter().any(|s| s.skill_id == SkillId::Spear) {
+                let hand = state.zones.hand(prompt.seat);
+                let dummy = CardPlay::from_virtual(CardKind::Slash, &[], Some(SkillId::Spear));
+                let targets: Vec<Seat> = alive_seats_in_order(state, prompt.seat)
+                    .iter()
+                    .copied()
+                    .filter(|&t| is_valid_card_target(state, prompt.seat, &dummy, t))
+                    .collect();
+                let mut added = 0usize;
+                'spear_loop: for i in 0..hand.len() {
+                    for j in (i + 1)..hand.len() {
+                        for &target in &targets {
+                            out.push(Action::UseCard {
+                                cards: vec![hand[i], hand[j]],
+                                targets: vec![target],
+                                as_card: Some(CardKind::Slash),
+                                recast: false,
+                                skill_id: Some(SkillId::Spear),
+                            });
+                            added += 1;
+                            if added >= 32 {
+                                break 'spear_loop;
                             }
                         }
                     }
@@ -903,6 +1106,7 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
         PromptKind::ChooseZoneCard {
             target,
             hand_slots,
+            equips,
             allow_hand,
             allow_equip,
             allow_judge,
@@ -917,7 +1121,9 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
             }
             if *allow_equip {
                 for slot in EquipSlot::ALL {
-                    if state.zones.equip(*target, slot).is_some() {
+                    if let Some(equip_id) = state.zones.equip(*target, slot)
+                        && equips.iter().any(|cv| cv.id == equip_id)
+                    {
                         out.push(Action::PickZoneCard {
                             pick: ZoneCardPick::Equip { slot },
                         });
@@ -971,6 +1177,7 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
             }
         }
         PromptKind::RespondCard {
+            respond_kind,
             required_cards,
             min_count,
             max_count,
@@ -995,6 +1202,26 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
                         as_card: None,
                         skill_id: None,
                     });
+                }
+            }
+            if matches!(respond_kind, RespondKind::Use | RespondKind::Respond)
+                && required_cards.contains(&CardKind::Slash)
+                && equip::active_weapon(state, prompt.seat) == Some(CardKind::Spear)
+            {
+                let hand = state.zones.hand(prompt.seat);
+                let mut added = 0usize;
+                'spear_resp: for i in 0..hand.len() {
+                    for j in (i + 1)..hand.len() {
+                        out.push(Action::SubmitResponse {
+                            cards: vec![hand[i], hand[j]],
+                            as_card: Some(CardKind::Slash),
+                            skill_id: Some(SkillId::Spear),
+                        });
+                        added += 1;
+                        if added >= 16 {
+                            break 'spear_resp;
+                        }
+                    }
                 }
             }
             if *allow_pass {
@@ -1096,11 +1323,37 @@ pub fn apply_action<S: EventSink>(
                 cards,
                 targets,
                 recast,
+                skill_id,
                 ..
             },
         ) => {
             state.pending = PendingDecision::default();
-            apply_play_phase_use_card(state, actor, cards, targets, recast, sink);
+            apply_play_phase_use_card(state, actor, cards, targets, recast, skill_id, sink);
+        }
+        (
+            PendingDecisionKind::PlayPhase,
+            Action::UseActiveSkill {
+                skill_id: SkillId::Spear,
+                cards,
+                targets,
+                ..
+            },
+        ) => {
+            state.pending = PendingDecision::default();
+            equip::apply_spear_play_phase(state, actor, cards, targets, sink);
+        }
+        (PendingDecisionKind::RespondSlash { .. }, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            equip::apply_respond_slash(state, actor, None, None, sink);
+        }
+        (
+            PendingDecisionKind::RespondSlash { .. },
+            Action::SubmitResponse {
+                cards, skill_id, ..
+            },
+        ) => {
+            state.pending = PendingDecision::default();
+            equip::apply_respond_slash(state, actor, Some(cards), skill_id, sink);
         }
         (PendingDecisionKind::RespondSlashJink { target, .. }, Action::Pass) => {
             state.pending = PendingDecision::default();
@@ -1131,14 +1384,16 @@ pub fn apply_action<S: EventSink>(
         }
         (PendingDecisionKind::RespondMultiTrick { target, .. }, Action::Pass) => {
             state.pending = PendingDecision::default();
-            tricks_multi::apply_multi_trick_response(state, target, None, sink);
+            tricks_multi::apply_multi_trick_response(state, target, None, None, sink);
         }
         (
             PendingDecisionKind::RespondMultiTrick { target, .. },
-            Action::SubmitResponse { cards, .. },
+            Action::SubmitResponse {
+                cards, skill_id, ..
+            },
         ) => {
             state.pending = PendingDecision::default();
-            tricks_multi::apply_multi_trick_response(state, target, Some(cards), sink);
+            tricks_multi::apply_multi_trick_response(state, target, Some(cards), skill_id, sink);
         }
         (PendingDecisionKind::SelectAmazingGraceCard, Action::ConfirmCards { cards }) => {
             state.pending = PendingDecision::default();
@@ -1156,22 +1411,35 @@ pub fn apply_action<S: EventSink>(
         }
         (PendingDecisionKind::RespondDuelSlash { .. }, Action::Pass) => {
             state.pending = PendingDecision::default();
-            tricks_single::apply_duel_slash_response(state, actor, None, sink);
+            tricks_single::apply_duel_slash_response(state, actor, None, None, sink);
         }
-        (PendingDecisionKind::RespondDuelSlash { .. }, Action::SubmitResponse { cards, .. }) => {
+        (
+            PendingDecisionKind::RespondDuelSlash { .. },
+            Action::SubmitResponse {
+                cards, skill_id, ..
+            },
+        ) => {
             state.pending = PendingDecision::default();
-            tricks_single::apply_duel_slash_response(state, actor, Some(cards), sink);
+            tricks_single::apply_duel_slash_response(state, actor, Some(cards), skill_id, sink);
         }
         (PendingDecisionKind::RespondCollateralSlash { .. }, Action::Pass) => {
             state.pending = PendingDecision::default();
-            tricks_single::apply_collateral_slash_response(state, actor, None, sink);
+            tricks_single::apply_collateral_slash_response(state, actor, None, None, sink);
         }
         (
             PendingDecisionKind::RespondCollateralSlash { .. },
-            Action::SubmitResponse { cards, .. },
+            Action::SubmitResponse {
+                cards, skill_id, ..
+            },
         ) => {
             state.pending = PendingDecision::default();
-            tricks_single::apply_collateral_slash_response(state, actor, Some(cards), sink);
+            tricks_single::apply_collateral_slash_response(
+                state,
+                actor,
+                Some(cards),
+                skill_id,
+                sink,
+            );
         }
         (PendingDecisionKind::FireAttackShow { .. }, Action::ConfirmCards { cards }) => {
             state.pending = PendingDecision::default();
@@ -1207,25 +1475,45 @@ pub fn apply_action<S: EventSink>(
         }
         (PendingDecisionKind::ChooseTriggerSkill { .. }, Action::Pass) => {
             state.pending = PendingDecision::default();
-            if matches!(
-                state.stack.last().map(|e| &e.frame),
-                Some(Frame::EightDiagram(_))
-            ) {
-                equip::apply_eight_diagram_choice(state, None, sink);
-            } else {
-                triggers::apply_trigger_choice(state, None, sink);
+            match state.stack.last().map(|e| &e.frame) {
+                Some(Frame::EightDiagram(_)) => {
+                    equip::apply_eight_diagram_choice(state, None, sink)
+                }
+                Some(Frame::Blade(_)) => equip::apply_blade_trigger_choice(state, None, sink),
+                Some(Frame::Axe(_)) => equip::apply_axe_trigger_choice(state, None, sink),
+                _ => triggers::apply_trigger_choice(state, None, sink),
             }
         }
         (PendingDecisionKind::ChooseTriggerSkill { .. }, Action::TriggerSkill { skill_id }) => {
             state.pending = PendingDecision::default();
-            if matches!(
-                state.stack.last().map(|e| &e.frame),
-                Some(Frame::EightDiagram(_))
-            ) {
-                equip::apply_eight_diagram_choice(state, Some(skill_id), sink);
-            } else {
-                triggers::apply_trigger_choice(state, Some(skill_id), sink);
+            match state.stack.last().map(|e| &e.frame) {
+                Some(Frame::EightDiagram(_)) => {
+                    equip::apply_eight_diagram_choice(state, Some(skill_id), sink);
+                }
+                Some(Frame::Blade(_)) => {
+                    equip::apply_blade_trigger_choice(state, Some(skill_id), sink);
+                }
+                Some(Frame::Axe(_)) => {
+                    equip::apply_axe_trigger_choice(state, Some(skill_id), sink);
+                }
+                _ => triggers::apply_trigger_choice(state, Some(skill_id), sink),
             }
+        }
+        (PendingDecisionKind::BladeSlash { .. }, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            equip::apply_blade_slash_response(state, None, sink);
+        }
+        (PendingDecisionKind::BladeSlash { .. }, Action::SubmitResponse { cards, .. }) => {
+            state.pending = PendingDecision::default();
+            equip::apply_blade_slash_response(state, Some(cards), sink);
+        }
+        (PendingDecisionKind::AxeDiscard, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            equip::apply_axe_discard(state, actor, None);
+        }
+        (PendingDecisionKind::AxeDiscard, Action::ConfirmCards { cards }) => {
+            state.pending = PendingDecision::default();
+            equip::apply_axe_discard(state, actor, Some(cards));
         }
         (PendingDecisionKind::ChooseZoneCard { target, .. }, Action::PickZoneCard { pick }) => {
             let resolved_card = match pick {
@@ -1244,6 +1532,16 @@ pub fn apply_action<S: EventSink>(
             {
                 frame.picked_card = resolved_card;
                 frame.stage = ChooseZoneStage::Resolved;
+            }
+        }
+        (PendingDecisionKind::DoubleSwordsChoice, Action::SelectOption { option_index }) => {
+            state.pending = PendingDecision::default();
+            equip::apply_double_swords_choice(state, option_index, sink);
+        }
+        (PendingDecisionKind::DoubleSwordsDiscard, Action::ConfirmCards { cards }) => {
+            state.pending = PendingDecision::default();
+            if let Some(&card_id) = cards.first() {
+                equip::apply_double_swords_discard(state, actor, card_id);
             }
         }
         (PendingDecisionKind::ChooseOption { .. }, Action::SelectOption { .. }) => {

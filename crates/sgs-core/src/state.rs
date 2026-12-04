@@ -510,6 +510,10 @@ pub struct TriggerWindowFrame {
     pub move_batch_idx: Option<u8>,
 }
 
+pub const EQUIP_SLOT_ALL_MASK: u8 = 0b1111;
+pub const EQUIP_SLOT_HORSES_MASK: u8 =
+    (1 << EquipSlot::OffensiveHorse.index()) | (1 << EquipSlot::DefensiveHorse.index());
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum ChooseZoneStage {
     #[default]
@@ -517,19 +521,38 @@ pub enum ChooseZoneStage {
     Resolved,
 }
 
-/// Blind-pick `ChooseZoneCard` continuation frame (reused by Snatch, Dismantlement, IceSword, etc.).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+/// Blind-pick `ChooseZoneCard` continuation frame (reused by Snatch, Dismantlement, IceSword, KylinBow, etc.).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ChooseZoneCardFrame {
     pub chooser: Seat,
     pub target: Seat,
     pub allow_hand: bool,
     pub allow_equip: bool,
     pub allow_judge: bool,
+    pub equip_slot_mask: u8,
     pub destination: Zone,
     pub move_reason: MoveReason,
     pub reason: ChooseZoneReason,
     pub stage: ChooseZoneStage,
     pub picked_card: Option<CardId>,
+}
+
+impl Default for ChooseZoneCardFrame {
+    fn default() -> Self {
+        Self {
+            chooser: Seat(0),
+            target: Seat(0),
+            allow_hand: false,
+            allow_equip: false,
+            allow_judge: false,
+            equip_slot_mask: EQUIP_SLOT_ALL_MASK,
+            reason: ChooseZoneReason::SkillPick,
+            destination: Zone::DiscardPile,
+            move_reason: MoveReason::Discard,
+            stage: ChooseZoneStage::Prompt,
+            picked_card: None,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -568,6 +591,7 @@ pub struct SlashFrame {
     pub dodged: bool,
     pub cancel_current_target: bool,
     pub eight_diagram_checked: bool,
+    pub offset_checked: bool,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -887,6 +911,80 @@ pub struct PindianFrame {
     pub stage: PindianStage,
 }
 
+/// Reusable continuation frame for requesting a `Slash` via `RespondCard` (`Use` / `Respond` / `Discard`),
+/// supporting physical Slash cards as well as `Spear` 2-hand-card conversion on `Use` and `Respond`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RespondSlashFrame {
+    pub responder: Seat,
+    pub respond_kind: RespondKind,
+    pub source_seat: Option<Seat>,
+    pub target_seat: Option<Seat>,
+}
+
+impl Default for RespondSlashFrame {
+    fn default() -> Self {
+        Self {
+            responder: Seat(0),
+            respond_kind: RespondKind::Respond,
+            source_seat: None,
+            target_seat: None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum DoubleSwordsStage {
+    #[default]
+    ChooseOption,
+    SelectDiscard,
+}
+
+/// Continuation frame for `DoubleSwords` opposite-gender choice (discard 1 hand card or attacker draws 1).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DoubleSwordsFrame {
+    pub attacker: Seat,
+    pub target: Seat,
+    pub stage: DoubleSwordsStage,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum BladeStage {
+    #[default]
+    AskTrigger,
+    SelectSlash,
+}
+
+/// Continuation frame for `Blade` (青龙偃月刀) optional follow-up Slash on offset.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BladeFrame {
+    pub user: Seat,
+    pub target: Seat,
+    pub stage: BladeStage,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AxeStage {
+    #[default]
+    AskTrigger,
+    SelectDiscard,
+}
+
+/// Continuation frame for `Axe` (贯石斧) optional discard-2 force-hit on offset.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AxeFrame {
+    pub user: Seat,
+    pub target: Seat,
+    pub stage: AxeStage,
+}
+
+/// Continuation frame for `IceSword` (寒冰剑) sequential discard of up to 2 target Hand/EquipmentZone cards.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IceSwordFrame {
+    pub chooser: Seat,
+    pub target: Seat,
+    pub remaining_discards: u8,
+}
+
 /// Explicit continuation stack frame (ADR-0004: pure data, `Copy`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
@@ -912,6 +1010,11 @@ pub enum Frame {
     ChainPropagate(ChainPropagateFrame),
     SingleTrick(SingleTrickFrame),
     Pindian(PindianFrame),
+    RespondSlash(RespondSlashFrame),
+    DoubleSwords(DoubleSwordsFrame),
+    Blade(BladeFrame),
+    Axe(AxeFrame),
+    IceSword(IceSwordFrame),
 }
 
 impl Default for Frame {
@@ -1020,6 +1123,7 @@ impl StackEntry {
                 h.write_bool(f.allow_hand);
                 h.write_bool(f.allow_equip);
                 h.write_bool(f.allow_judge);
+                h.write_u8(f.equip_slot_mask);
                 hash_zone(f.destination, h);
                 h.write_u8(f.move_reason as u8);
                 h.write_u8(f.reason as u8);
@@ -1062,6 +1166,7 @@ impl StackEntry {
                 h.write_bool(f.dodged);
                 h.write_bool(f.cancel_current_target);
                 h.write_bool(f.eight_diagram_checked);
+                h.write_bool(f.offset_checked);
             }
             Frame::BasicEffect(f) => {
                 h.write_u8(8);
@@ -1326,6 +1431,49 @@ impl StackEntry {
                 }
                 h.write_u8(f.stage as u8);
             }
+            Frame::RespondSlash(f) => {
+                h.write_u8(22);
+                h.write_u8(f.responder.0);
+                h.write_u8(f.respond_kind as u8);
+                match f.source_seat {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                match f.target_seat {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+            Frame::DoubleSwords(f) => {
+                h.write_u8(23);
+                h.write_u8(f.attacker.0);
+                h.write_u8(f.target.0);
+                h.write_u8(f.stage as u8);
+            }
+            Frame::Blade(f) => {
+                h.write_u8(24);
+                h.write_u8(f.user.0);
+                h.write_u8(f.target.0);
+                h.write_u8(f.stage as u8);
+            }
+            Frame::Axe(f) => {
+                h.write_u8(25);
+                h.write_u8(f.user.0);
+                h.write_u8(f.target.0);
+                h.write_u8(f.stage as u8);
+            }
+            Frame::IceSword(f) => {
+                h.write_u8(26);
+                h.write_u8(f.chooser.0);
+                h.write_u8(f.target.0);
+                h.write_u8(f.remaining_discards);
+            }
         }
     }
 }
@@ -1386,6 +1534,7 @@ pub enum PendingDecisionKind {
         allow_hand: bool,
         allow_equip: bool,
         allow_judge: bool,
+        equip_slot_mask: u8,
         reason: ChooseZoneReason,
     },
     ChooseOption {
@@ -1434,6 +1583,17 @@ pub enum PendingDecisionKind {
         opponent: Seat,
         is_initiator: bool,
     },
+    RespondSlash {
+        respond_kind: RespondKind,
+        source_seat: Option<Seat>,
+        target_seat: Option<Seat>,
+    },
+    DoubleSwordsChoice,
+    DoubleSwordsDiscard,
+    BladeSlash {
+        target: Seat,
+    },
+    AxeDiscard,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1492,6 +1652,7 @@ impl PendingDecision {
                 allow_hand,
                 allow_equip,
                 allow_judge,
+                equip_slot_mask,
                 reason,
             } => {
                 h.write_u8(4);
@@ -1499,6 +1660,7 @@ impl PendingDecision {
                 h.write_bool(allow_hand);
                 h.write_bool(allow_equip);
                 h.write_bool(allow_judge);
+                h.write_u8(equip_slot_mask);
                 h.write_u8(reason as u8);
             }
             PendingDecisionKind::ChooseOption { option_count } => {
@@ -1601,6 +1763,35 @@ impl PendingDecision {
                 h.write_u8(opponent.0);
                 h.write_bool(is_initiator);
             }
+            PendingDecisionKind::RespondSlash {
+                respond_kind,
+                source_seat,
+                target_seat,
+            } => {
+                h.write_u8(19);
+                h.write_u8(respond_kind as u8);
+                match source_seat {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                match target_seat {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+            PendingDecisionKind::DoubleSwordsChoice => h.write_u8(20),
+            PendingDecisionKind::DoubleSwordsDiscard => h.write_u8(21),
+            PendingDecisionKind::BladeSlash { target } => {
+                h.write_u8(22);
+                h.write_u8(target.0);
+            }
+            PendingDecisionKind::AxeDiscard => h.write_u8(23),
         }
     }
 }
@@ -1662,6 +1853,8 @@ pub struct GameState {
     pub last_pindian_result: Option<PindianOutcome>,
     /// Outcome of the most recently resolved `EightDiagramFrame` (`Some(true)` = virtual Jink succeeded).
     pub last_eight_diagram_succeeded: Option<bool>,
+    /// Outcome of the most recently resolved `RespondSlashFrame` (`Some(CardPlay)` if responded, `None` if passed).
+    pub last_slash_response: Option<CardPlay>,
 }
 
 impl GameState {
@@ -1811,6 +2004,13 @@ impl GameState {
             Some(v) => {
                 h.write_u8(1);
                 h.write_bool(v);
+            }
+            None => h.write_u8(0),
+        }
+        match &self.last_slash_response {
+            Some(cp) => {
+                h.write_u8(1);
+                hash_card_play(cp, &mut h);
             }
             None => h.write_u8(0),
         }
