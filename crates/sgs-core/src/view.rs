@@ -1,14 +1,15 @@
+use crate::engine::combat::compute_playable_basic_cards;
 use crate::protocol::{
-    ActiveDecisionView, CardView, ChooseOptionReason, ChooseZoneReason, EquipSlotsView, GodView,
-    JudgeCardView, PlayerView, ProcessingCardView, Prompt, PromptKind, PromptOption, SeatGodView,
-    SeatPublicView, SelectCardsReason, SkillSource, SpecialPileView, TriggerSkillOption,
-    ViewerScope,
+    ActiveDecisionView, CardView, ChooseOptionReason, ChooseZoneReason, DyingContext,
+    EquipSlotsView, GodView, JudgeCardView, PlayerView, ProcessingCardView, Prompt, PromptKind,
+    PromptOption, RespondKind, SeatGodView, SeatPublicView, SelectCardsReason, SkillSource,
+    SpecialPileView, TriggerSkillOption, ViewerScope,
 };
 use crate::queries::{distance, in_attack_range};
 use crate::skills::{SkillBucket, skill_meta};
 use crate::state::{GameState, PendingDecisionKind};
 use crate::types::{
-    CardId, EquipSlot, HiddenHandSlot, MatchStatus, SEAT_COUNT, Seat, SpecialPileKind,
+    CardId, CardKind, EquipSlot, HiddenHandSlot, MatchStatus, SEAT_COUNT, Seat, SpecialPileKind,
 };
 
 /// Deterministically shuffle `target`'s hidden hand cards using `state.rng`,
@@ -49,7 +50,7 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
             lord_general,
         },
         PendingDecisionKind::PlayPhase => PromptKind::PlayPhase {
-            playable_cards: Vec::new(),
+            playable_cards: compute_playable_basic_cards(state, pending.seat),
             usable_skills: Vec::new(),
         },
         PendingDecisionKind::DiscardPhase { required_count } => {
@@ -153,6 +154,44 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
             PromptKind::ChooseOption {
                 reason: ChooseOptionReason::GenericChoice,
                 options,
+            }
+        }
+        PendingDecisionKind::RespondSlashJink { slash_user, target } => PromptKind::RespondCard {
+            respond_kind: RespondKind::Use,
+            required_cards: vec![CardKind::Jink],
+            min_count: 1,
+            max_count: 1,
+            allow_pass: true,
+            nullify_ctx: None,
+            dying_ctx: None,
+            source_seat: Some(slash_user),
+            target_seat: Some(target),
+        },
+        PendingDecisionKind::RespondDying {
+            dying_seat,
+            allow_alcohol,
+            damage_source,
+        } => {
+            let peaches_needed = (1 - state.players[dying_seat.index()].hp).max(0) as u8;
+            let required_cards = if allow_alcohol {
+                vec![CardKind::Peach, CardKind::Alcohol]
+            } else {
+                vec![CardKind::Peach]
+            };
+            PromptKind::RespondCard {
+                respond_kind: RespondKind::Use,
+                required_cards,
+                min_count: 1,
+                max_count: 1,
+                allow_pass: true,
+                nullify_ctx: None,
+                dying_ctx: Some(DyingContext {
+                    dying_seat,
+                    peaches_needed,
+                    allow_alcohol,
+                }),
+                source_seat: damage_source,
+                target_seat: Some(dying_seat),
             }
         }
     };

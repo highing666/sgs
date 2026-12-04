@@ -8,6 +8,7 @@ pub mod tricks_single;
 pub mod triggers;
 pub mod turn;
 
+use crate::deck::card_def;
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{Action, ActionError, Prompt, PromptKind, StepOutcome, ZoneCardPick};
 use crate::state::{
@@ -15,10 +16,11 @@ use crate::state::{
     PhaseStage, StackEntry,
 };
 use crate::types::{
-    CardId, EquipSlot, MatchResult, MatchStatus, MoveReason, Seat, SpecialPileKind, Zone,
+    CardId, CardKind, EquipSlot, MatchResult, MatchStatus, MoveReason, Seat, SpecialPileKind, Zone,
 };
 use crate::view::{build_blind_hand_slots, current_prompt, resolve_blind_hand_slot};
 
+pub use combat::{push_damage, push_lose_hp, push_slash};
 pub use movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
 
 /// Push a zero-leakage blind-pick `ChooseZoneCard` continuation frame onto the stack.
@@ -130,6 +132,24 @@ pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                 let entry = state.stack.pop().expect("stack non-empty");
                 cleanup_frame(state, entry.frame, sink);
             }
+            Frame::Slash(_) => {
+                if combat::step_slash(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::BasicEffect(_) => combat::step_basic_effect(state, sink),
+            Frame::Damage(_) => combat::step_damage(state, sink),
+            Frame::LoseHp(_) => combat::step_lose_hp(state, sink),
+            Frame::Dying(_) => {
+                if combat::step_dying(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::Death(_) => combat::step_death(state, sink),
         }
     }
 }
@@ -269,6 +289,38 @@ fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S
                 frame_label: "trigger_window".to_owned(),
             });
         }
+        Frame::Slash(f) => {
+            combat::cleanup_processing_cards_raw(state, f.card_play.cards.as_slice(), sink);
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "slash".to_owned(),
+            });
+        }
+        Frame::BasicEffect(f) => {
+            combat::cleanup_processing_cards_raw(state, f.cards.as_slice(), sink);
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "basic_effect".to_owned(),
+            });
+        }
+        Frame::Damage(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "damage".to_owned(),
+            });
+        }
+        Frame::LoseHp(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "lose_hp".to_owned(),
+            });
+        }
+        Frame::Dying(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "dying".to_owned(),
+            });
+        }
+        Frame::Death(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "death".to_owned(),
+            });
+        }
     }
 }
 
@@ -288,9 +340,24 @@ pub fn validate_action(
     match &prompt.kind {
         PromptKind::PlayPhase { .. } => match action {
             Action::EndPlayPhase => Ok(()),
-            Action::UseCard { .. } | Action::UseActiveSkill { .. } => Err(
-                ActionError::InvalidCardSelection("card/skill play not yet enabled in M1-1".into()),
+            Action::UseCard {
+                cards,
+                targets,
+                as_card,
+                recast,
+                skill_id,
+            } => combat::validate_play_phase_use_card(
+                state,
+                prompt.seat,
+                cards,
+                targets,
+                *as_card,
+                *recast,
+                *skill_id,
             ),
+            Action::UseActiveSkill { skill_id, .. } => {
+                Err(ActionError::InvalidSkillChoice(*skill_id))
+            }
             _ => Err(ActionError::WrongActionForPrompt),
         },
         PromptKind::SelectCards {
@@ -410,10 +477,66 @@ pub fn validate_action(
                 _ => Err(ActionError::WrongActionForPrompt),
             }
         }
-        PromptKind::RespondCard { allow_pass, .. } => match action {
+        PromptKind::RespondCard {
+            required_cards,
+            min_count,
+            max_count,
+            allow_pass,
+            dying_ctx,
+            ..
+        } => match action {
             Action::Pass if *allow_pass => Ok(()),
             Action::Pass => Err(ActionError::PassNotAllowed),
-            Action::SubmitResponse { .. } => Ok(()),
+            Action::SubmitResponse {
+                cards,
+                as_card,
+                skill_id,
+            } => {
+                if let Some(sid) = skill_id {
+                    return Err(ActionError::InvalidSkillChoice(*sid));
+                }
+                let len = cards.len();
+                if len < usize::from(*min_count) || len > usize::from(*max_count) {
+                    return Err(ActionError::CardCountOutOfRange {
+                        min: *min_count,
+                        max: *max_count,
+                        actual: len as u8,
+                    });
+                }
+                for (i, &c) in cards.iter().enumerate() {
+                    if cards[..i].contains(&c) {
+                        return Err(ActionError::DuplicateCard(c));
+                    }
+                    if state.zones.zone_of(c) != Zone::Hand(prompt.seat) {
+                        return Err(ActionError::InvalidCardSelection(format!(
+                            "card {c:?} is not in {:?}'s hand",
+                            prompt.seat
+                        )));
+                    }
+                }
+                let def = card_def(cards[0]);
+                let effective_kind = as_card.unwrap_or(def.kind);
+                if effective_kind != def.kind {
+                    return Err(ActionError::InvalidCardSelection(format!(
+                        "cannot treat {:?} as {effective_kind:?} without a skill",
+                        def.kind
+                    )));
+                }
+                if !required_cards.contains(&effective_kind) {
+                    return Err(ActionError::InvalidCardSelection(format!(
+                        "card {effective_kind:?} does not match required {required_cards:?}"
+                    )));
+                }
+                if let Some(dying) = dying_ctx
+                    && effective_kind == CardKind::Alcohol
+                    && !dying.allow_alcohol
+                {
+                    return Err(ActionError::InvalidCardSelection(
+                        "only the dying seat may use Alcohol".into(),
+                    ));
+                }
+                Ok(())
+            }
             _ => Err(ActionError::WrongActionForPrompt),
         },
         PromptKind::SelectTargets {
@@ -467,7 +590,28 @@ pub fn validate_action(
 pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) {
     out.clear();
     match &prompt.kind {
-        PromptKind::PlayPhase { .. } => {
+        PromptKind::PlayPhase { playable_cards, .. } => {
+            for hint in playable_cards {
+                if hint.min_targets == 0 && hint.max_targets == 0 {
+                    out.push(Action::UseCard {
+                        cards: vec![hint.card_id],
+                        targets: Vec::new(),
+                        as_card: None,
+                        recast: false,
+                        skill_id: None,
+                    });
+                } else if hint.min_targets == 1 && hint.max_targets >= 1 {
+                    for &target in &hint.valid_targets {
+                        out.push(Action::UseCard {
+                            cards: vec![hint.card_id],
+                            targets: vec![target],
+                            as_card: None,
+                            recast: false,
+                            skill_id: None,
+                        });
+                    }
+                }
+            }
             out.push(Action::EndPlayPhase);
         }
         PromptKind::ChooseTriggerSkill { options, .. } => {
@@ -548,7 +692,33 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
                 out.push(Action::PickGeneral { general_id });
             }
         }
-        PromptKind::RespondCard { allow_pass, .. } => {
+        PromptKind::RespondCard {
+            required_cards,
+            min_count,
+            max_count,
+            allow_pass,
+            dying_ctx,
+            ..
+        } => {
+            if *min_count == 1 && *max_count == 1 {
+                for &card_id in state.zones.hand(prompt.seat) {
+                    let kind = card_def(card_id).kind;
+                    if !required_cards.contains(&kind) {
+                        continue;
+                    }
+                    if let Some(dying) = dying_ctx
+                        && kind == CardKind::Alcohol
+                        && !dying.allow_alcohol
+                    {
+                        continue;
+                    }
+                    out.push(Action::SubmitResponse {
+                        cards: vec![card_id],
+                        as_card: None,
+                        skill_id: None,
+                    });
+                }
+            }
             if *allow_pass {
                 out.push(Action::Pass);
             }
@@ -641,6 +811,29 @@ pub fn apply_action<S: EventSink>(
             {
                 frame.stage = PhaseStage::Exit;
             }
+        }
+        (PendingDecisionKind::PlayPhase, Action::UseCard { cards, targets, .. }) => {
+            state.pending = PendingDecision::default();
+            combat::apply_play_phase_use_card(state, actor, cards, targets, sink);
+        }
+        (PendingDecisionKind::RespondSlashJink { target, .. }, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            combat::apply_slash_jink_response(state, target, None, sink);
+        }
+        (
+            PendingDecisionKind::RespondSlashJink { target, .. },
+            Action::SubmitResponse { cards, .. },
+        ) => {
+            state.pending = PendingDecision::default();
+            combat::apply_slash_jink_response(state, target, Some(cards), sink);
+        }
+        (PendingDecisionKind::RespondDying { .. }, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            combat::apply_dying_response(state, actor, None, sink);
+        }
+        (PendingDecisionKind::RespondDying { .. }, Action::SubmitResponse { cards, .. }) => {
+            state.pending = PendingDecision::default();
+            combat::apply_dying_response(state, actor, Some(cards), sink);
         }
         (PendingDecisionKind::DiscardPhase { .. }, Action::ConfirmCards { cards }) => {
             state.pending = PendingDecision::default();

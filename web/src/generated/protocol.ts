@@ -50,7 +50,7 @@ export type Timing = "TurnStart" | "PhasePrepareStart" | "PhaseJudgeStart" | "Ph
 
 export type SkillBucket = "General" | "Equipment" | "Rule";
 
-export type SkillId = "None" | "ZhugeCrossbow" | "DoubleSwords" | "QinggangSword" | "Blade" | "Spear" | "Axe" | "Halberd" | "KylinBow" | "IceSword" | "GudingBlade" | "Fan" | "EightDiagram" | "RenwangShield" | "VineArmor" | "SilverLion" | "HookInterceptBeforeMove" | "HookLockedGeneralPrepare" | "HookOptionalGeneralPrepare" | "HookOptionalGeneralPrepareAlt" | "HookOptionalEquipPrepare" | "HookOptionalRulePrepare";
+export type SkillId = "None" | "ZhugeCrossbow" | "DoubleSwords" | "QinggangSword" | "Blade" | "Spear" | "Axe" | "Halberd" | "KylinBow" | "IceSword" | "GudingBlade" | "Fan" | "EightDiagram" | "RenwangShield" | "VineArmor" | "SilverLion" | "HookInterceptBeforeMove" | "HookLockedGeneralPrepare" | "HookOptionalGeneralPrepare" | "HookOptionalGeneralPrepareAlt" | "HookOptionalEquipPrepare" | "HookOptionalRulePrepare" | "HookBeforeDamagePrevent" | "HookDamageModifyPlusOne" | "HookDamagedDrawOne" | "HookBeforeDeathCaptureAll";
 
 export type CardView = { id: CardId, kind: CardKind, suit: Suit, rank: Rank, color: CardColor, };
 
