@@ -1,0 +1,268 @@
+use crate::engine::movement::push_draw_cards;
+use crate::events::{EventSink, GameEvent};
+use crate::skills::{SkillBucket, SkillId, Timing, skill_meta};
+use crate::state::{
+    Frame, GameState, PendingDecision, PendingDecisionKind, TriggerStage, TriggerWindowFrame,
+};
+use crate::types::{FixedVec, MoveReason, SEAT_COUNT, Seat, Zone};
+
+/// Collect matching active skills for `(seat, timing, bucket)` that have not yet been resolved
+/// in this `(bucket, seat)` scan. Respects `skills_sealed_until_turn_end` (seals non-locked General skills).
+fn collect_matching_skills(
+    state: &GameState,
+    seat: Seat,
+    timing: Timing,
+    bucket: SkillBucket,
+    resolved_mask: u16,
+    move_batch_idx: Option<u8>,
+) -> FixedVec<(usize, SkillId), 8> {
+    let mut out = FixedVec::new();
+    let player = &state.players[seat.index()];
+    if !player.alive {
+        return out;
+    }
+
+    for (slot_idx, &skill_id) in player.extra_skills.iter().enumerate() {
+        if slot_idx >= 16 || (resolved_mask & (1u16 << slot_idx)) != 0 {
+            continue;
+        }
+        let meta = skill_meta(skill_id);
+        if meta.bucket != bucket || !meta.timings.contains(timing) {
+            continue;
+        }
+        if player.skills_sealed_until_turn_end
+            && meta.bucket == SkillBucket::General
+            && !meta.is_locked
+        {
+            continue;
+        }
+        if !skill_condition_met(state, seat, skill_id, move_batch_idx) {
+            continue;
+        }
+        out.push((slot_idx, skill_id));
+    }
+    out
+}
+
+fn skill_condition_met(
+    state: &GameState,
+    seat: Seat,
+    skill_id: SkillId,
+    move_batch_idx: Option<u8>,
+) -> bool {
+    match skill_id {
+        SkillId::HookInterceptBeforeMove => {
+            let Some(idx) = move_batch_idx else {
+                return false;
+            };
+            let batch = &state.move_batches[usize::from(idx)];
+            batch.entries.first().is_some_and(|e| {
+                e.to != Zone::Hand(seat) && state.zones.zone_of(e.card_id) == e.expected_from
+            })
+        }
+        SkillId::HookLockedGeneralPrepare
+        | SkillId::HookOptionalGeneralPrepare
+        | SkillId::HookOptionalGeneralPrepareAlt
+        | SkillId::HookOptionalEquipPrepare
+        | SkillId::HookOptionalRulePrepare => true,
+        _ => false,
+    }
+}
+
+/// Static exhaustive skill effect dispatch (ADR-0004: no trait objects).
+pub(crate) fn execute_trigger_skill<S: EventSink>(
+    state: &mut GameState,
+    seat: Seat,
+    skill_id: SkillId,
+    timing: Timing,
+    move_batch_idx: Option<u8>,
+    sink: &mut S,
+) {
+    sink.emit(GameEvent::SkillTriggered {
+        seat,
+        skill_id,
+        timing,
+    });
+
+    match skill_id {
+        SkillId::HookInterceptBeforeMove => {
+            if let Some(idx) = move_batch_idx
+                && let Some(first) = state.move_batches[usize::from(idx)]
+                    .entries
+                    .first()
+                    .copied()
+                && state.zones.zone_of(first.card_id) == first.expected_from
+            {
+                // Directly relocate the intercepted card to `seat`'s hand so the outer MoveCards
+                // re-validation step detects the changed zone and skips it safely.
+                state
+                    .zones
+                    .relocate_card_raw(first.card_id, Zone::Hand(seat), None);
+                sink.emit(GameEvent::CardsMoved {
+                    cards: vec![first.card_id],
+                    from: first.expected_from,
+                    to: Zone::Hand(seat),
+                    reason: MoveReason::Obtain,
+                });
+            }
+        }
+        SkillId::HookLockedGeneralPrepare
+        | SkillId::HookOptionalGeneralPrepare
+        | SkillId::HookOptionalGeneralPrepareAlt
+        | SkillId::HookOptionalEquipPrepare
+        | SkillId::HookOptionalRulePrepare => {
+            push_draw_cards(state, seat, 1, sink);
+        }
+        _ => {}
+    }
+}
+
+fn advance_cursor(frame: &mut TriggerWindowFrame) {
+    frame.resolved_mask = 0;
+    frame.seat_offset += 1;
+    if frame.seat_offset >= SEAT_COUNT {
+        frame.seat_offset = 0;
+        frame.bucket_idx += 1;
+    }
+}
+
+/// Advance the top `TriggerWindowFrame` through its 3 stages:
+/// 1. PreRefresh -> 2. MainScan (`General > Equipment > Rule` x `Seat Order`) -> 3. PostCleanup.
+///
+/// Returns `true` if execution yielded waiting for a `ChooseTriggerSkill` decision.
+pub(crate) fn step_trigger_window<S: EventSink>(state: &mut GameState, sink: &mut S) -> bool {
+    let Some(&top) = state.stack.last() else {
+        return false;
+    };
+    let Frame::TriggerWindow(mut frame) = top.frame else {
+        return false;
+    };
+
+    match frame.stage {
+        TriggerStage::PreRefresh => {
+            frame.stage = TriggerStage::MainScan;
+            frame.bucket_idx = 0;
+            frame.seat_offset = 0;
+            frame.resolved_mask = 0;
+            if let Some(slot) = state.stack.last_mut() {
+                slot.frame = Frame::TriggerWindow(frame);
+            }
+            false
+        }
+        TriggerStage::MainScan => {
+            loop {
+                if usize::from(frame.bucket_idx) >= SkillBucket::ORDER.len() {
+                    frame.stage = TriggerStage::PostCleanup;
+                    if let Some(slot) = state.stack.last_mut() {
+                        slot.frame = Frame::TriggerWindow(frame);
+                    }
+                    return false;
+                }
+
+                let timing = frame.timing;
+                let bucket = SkillBucket::ORDER[usize::from(frame.bucket_idx)];
+                let seat = Seat((frame.origin_seat.0 + frame.seat_offset) % SEAT_COUNT);
+                let resolved_mask = frame.resolved_mask;
+                let move_batch_idx = frame.move_batch_idx;
+
+                let matching = collect_matching_skills(
+                    state,
+                    seat,
+                    timing,
+                    bucket,
+                    resolved_mask,
+                    move_batch_idx,
+                );
+
+                if matching.is_empty() {
+                    advance_cursor(&mut frame);
+                    continue;
+                }
+
+                // Auto-run Locked Skills first without emitting any Prompt
+                if let Some(&(slot_idx, locked_skill)) =
+                    matching.iter().find(|&&(_, sid)| skill_meta(sid).is_locked)
+                {
+                    frame.resolved_mask |= 1u16 << slot_idx;
+                    if let Some(slot) = state.stack.last_mut() {
+                        slot.frame = Frame::TriggerWindow(frame);
+                    }
+                    execute_trigger_skill(state, seat, locked_skill, timing, move_batch_idx, sink);
+                    return false;
+                }
+
+                // Otherwise present all remaining optional skills in this (seat, bucket) via ChooseTriggerSkill
+                let mut options = FixedVec::new();
+                for &(_, sid) in matching.iter() {
+                    options.push(sid);
+                }
+                let prompt_id = state.alloc_prompt_id();
+                frame.stage = TriggerStage::AwaitChoice;
+                if let Some(slot) = state.stack.last_mut() {
+                    slot.frame = Frame::TriggerWindow(frame);
+                }
+                state.pending = PendingDecision {
+                    prompt_id,
+                    seat,
+                    kind: PendingDecisionKind::ChooseTriggerSkill {
+                        timing,
+                        bucket,
+                        options,
+                    },
+                };
+                return true;
+            }
+        }
+        TriggerStage::AwaitChoice => true,
+        TriggerStage::PostCleanup => {
+            state.stack.pop();
+            false
+        }
+    }
+}
+
+/// Apply `Action::Pass` or `Action::TriggerSkill` to the awaiting `TriggerWindowFrame`.
+pub(crate) fn apply_trigger_choice<S: EventSink>(
+    state: &mut GameState,
+    chosen: Option<SkillId>,
+    sink: &mut S,
+) {
+    let Some(&top) = state.stack.last() else {
+        return;
+    };
+    let Frame::TriggerWindow(mut frame) = top.frame else {
+        return;
+    };
+    let timing = frame.timing;
+    let bucket = SkillBucket::ORDER[usize::from(frame.bucket_idx)];
+    let seat = Seat((frame.origin_seat.0 + frame.seat_offset) % SEAT_COUNT);
+    let move_batch_idx = frame.move_batch_idx;
+
+    match chosen {
+        None => {
+            advance_cursor(&mut frame);
+            frame.stage = TriggerStage::MainScan;
+            if let Some(slot) = state.stack.last_mut() {
+                slot.frame = Frame::TriggerWindow(frame);
+            }
+        }
+        Some(skill_id) => {
+            let matching = collect_matching_skills(
+                state,
+                seat,
+                timing,
+                bucket,
+                frame.resolved_mask,
+                move_batch_idx,
+            );
+            if let Some(&(slot_idx, _)) = matching.iter().find(|&&(_, sid)| sid == skill_id) {
+                frame.resolved_mask |= 1u16 << slot_idx;
+            }
+            frame.stage = TriggerStage::MainScan;
+            if let Some(slot) = state.stack.last_mut() {
+                slot.frame = Frame::TriggerWindow(frame);
+            }
+            execute_trigger_skill(state, seat, skill_id, timing, move_batch_idx, sink);
+        }
+    }
+}

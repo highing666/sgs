@@ -1,0 +1,1011 @@
+use crate::deck::{card_def, general_def};
+use crate::rng::{GameRng, StableHasher};
+use crate::skills::{SkillBucket, SkillId, Timing};
+use crate::types::{
+    CARD_COUNT, CardId, CardKind, CardMask, EquipSlot, FixedVec, Gender, GeneralId, JudgeCard,
+    Kingdom, MatchConfig, MatchResult, MatchStatus, MoveReason, Phase, PromptId, Role, SEAT_COUNT,
+    Seat, SpecialPileKind, Zone,
+};
+
+pub const CONTINUATION_STACK_CAP: usize = 64;
+pub const MOVE_BATCH_POOL_CAP: usize = 4;
+pub const MOVE_BATCH_MAX_CARDS: usize = 32;
+
+/// Per-seat mutable runtime state (zero heap, `Copy`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PlayerState {
+    pub seat: Seat,
+    pub role: Role,
+    pub role_revealed: bool,
+    pub general: GeneralId,
+    pub general_revealed: bool,
+    pub kingdom: Kingdom,
+    pub gender: Gender,
+    pub hp: i8,
+    pub max_hp: i8,
+    pub alive: bool,
+    pub chained: bool,
+    pub turned_over: bool,
+    pub drunk: bool,
+    pub alcohol_used_in_play: u8,
+    pub slash_used_in_play: u8,
+    pub skills_sealed_until_turn_end: bool,
+    pub limited_used_mask: u32,
+    pub phase_skill_used_mask: u32,
+    pub turn_skill_used_mask: u32,
+    pub hand_limit_turn_delta: i8,
+    pub exempt_from_hand_limit: CardMask,
+    pub skip_phases_mask: u8,
+    /// Optional declarative skills attached directly (used for rule hooks & test seams).
+    pub extra_skills: FixedVec<SkillId, 4>,
+}
+
+impl Default for PlayerState {
+    fn default() -> Self {
+        Self::new(Seat(0), Role::Lord, GeneralId(0))
+    }
+}
+
+impl PlayerState {
+    pub fn new(seat: Seat, role: Role, general: GeneralId) -> Self {
+        let def = general_def(general);
+        let lord_bonus = if role == Role::Lord { 1 } else { 0 };
+        let max_hp = def.max_hp + lord_bonus;
+        Self {
+            seat,
+            role,
+            role_revealed: role == Role::Lord,
+            general,
+            general_revealed: true,
+            kingdom: def.kingdom,
+            gender: def.gender,
+            hp: max_hp,
+            max_hp,
+            alive: true,
+            chained: false,
+            turned_over: false,
+            drunk: false,
+            alcohol_used_in_play: 0,
+            slash_used_in_play: 0,
+            skills_sealed_until_turn_end: false,
+            limited_used_mask: 0,
+            phase_skill_used_mask: 0,
+            turn_skill_used_mask: 0,
+            hand_limit_turn_delta: 0,
+            exempt_from_hand_limit: CardMask::EMPTY,
+            skip_phases_mask: 0,
+            extra_skills: FixedVec::new(),
+        }
+    }
+
+    pub fn hash_into(&self, h: &mut StableHasher) {
+        h.write_u8(self.seat.0);
+        h.write_u8(self.role as u8);
+        h.write_bool(self.role_revealed);
+        h.write_u8(self.general.0);
+        h.write_bool(self.general_revealed);
+        h.write_u8(self.kingdom as u8);
+        h.write_u8(self.gender as u8);
+        h.write_i8(self.hp);
+        h.write_i8(self.max_hp);
+        h.write_bool(self.alive);
+        h.write_bool(self.chained);
+        h.write_bool(self.turned_over);
+        h.write_bool(self.drunk);
+        h.write_u8(self.alcohol_used_in_play);
+        h.write_u8(self.slash_used_in_play);
+        h.write_bool(self.skills_sealed_until_turn_end);
+        h.write_u32(self.limited_used_mask);
+        h.write_u32(self.phase_skill_used_mask);
+        h.write_u32(self.turn_skill_used_mask);
+        h.write_i8(self.hand_limit_turn_delta);
+        for w in self.exempt_from_hand_limit.words() {
+            h.write_u64(w);
+        }
+        h.write_u8(self.skip_phases_mask);
+        h.write_u8(self.extra_skills.len() as u8);
+        for &s in self.extra_skills.iter() {
+            h.write_u16(s as u16);
+        }
+    }
+}
+
+/// 7 mutually exclusive card zones backed by a single source-of-truth location table `card_zone[160]`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CardZones {
+    pub card_zone: [Zone; CARD_COUNT],
+    /// Ordered draw pile: index 0 is the TOP of the draw pile (next card drawn).
+    pub draw_pile: FixedVec<CardId, CARD_COUNT>,
+    /// Ordered discard pile: last element is the most recently discarded card.
+    pub discard_pile: FixedVec<CardId, CARD_COUNT>,
+    pub processing_zone: FixedVec<CardId, 32>,
+    pub hands: [FixedVec<CardId, CARD_COUNT>; SEAT_COUNT as usize],
+    pub equips: [[Option<CardId>; 4]; SEAT_COUNT as usize],
+    /// LIFO judge zones: last element is judged first.
+    pub judge_zones: [FixedVec<JudgeCard, 4>; SEAT_COUNT as usize],
+    /// Ordered physical cards currently residing in any `SpecialPile(seat, kind)`.
+    pub special_pile_cards: FixedVec<CardId, CARD_COUNT>,
+}
+
+impl Default for CardZones {
+    fn default() -> Self {
+        Self::new_all_in_draw_pile()
+    }
+}
+
+impl CardZones {
+    pub fn new_all_in_draw_pile() -> Self {
+        let mut draw_pile = FixedVec::new();
+        for id in 0..CARD_COUNT {
+            draw_pile.push(CardId(id as u8));
+        }
+        Self {
+            card_zone: [Zone::DrawPile; CARD_COUNT],
+            draw_pile,
+            discard_pile: FixedVec::new(),
+            processing_zone: FixedVec::new(),
+            hands: [FixedVec::new(); SEAT_COUNT as usize],
+            equips: [[None; 4]; SEAT_COUNT as usize],
+            judge_zones: [FixedVec::new(); SEAT_COUNT as usize],
+            special_pile_cards: FixedVec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn zone_of(&self, card_id: CardId) -> Zone {
+        self.card_zone[card_id.index()]
+    }
+
+    pub fn hand(&self, seat: Seat) -> &[CardId] {
+        self.hands[seat.index()].as_slice()
+    }
+
+    pub fn equip(&self, seat: Seat, slot: EquipSlot) -> Option<CardId> {
+        self.equips[seat.index()][slot.index()]
+    }
+
+    pub fn judge_zone(&self, seat: Seat) -> &[JudgeCard] {
+        self.judge_zones[seat.index()].as_slice()
+    }
+
+    pub fn special_pile_iter(
+        &self,
+        seat: Seat,
+        kind: SpecialPileKind,
+    ) -> impl Iterator<Item = CardId> + '_ {
+        self.special_pile_cards
+            .iter()
+            .copied()
+            .filter(move |&id| self.card_zone[id.index()] == Zone::SpecialPile(seat, kind))
+    }
+
+    pub fn special_pile_count(&self, seat: Seat, kind: SpecialPileKind) -> usize {
+        self.special_pile_iter(seat, kind).count()
+    }
+
+    /// Low-level atomic relocation of a single card from its current zone to `to`.
+    /// Updates both the source container, destination container, and `card_zone[card_id]`.
+    pub(crate) fn relocate_card_raw(
+        &mut self,
+        card_id: CardId,
+        to: Zone,
+        judge_virtual_as: Option<CardKind>,
+    ) {
+        let from = self.card_zone[card_id.index()];
+        if from == to {
+            return;
+        }
+        self.remove_from_zone(card_id, from);
+        self.insert_into_zone(card_id, to, judge_virtual_as);
+        self.card_zone[card_id.index()] = to;
+    }
+
+    fn remove_from_zone(&mut self, card_id: CardId, zone: Zone) {
+        let removed = match zone {
+            Zone::DrawPile => self.draw_pile.remove_first(&card_id),
+            Zone::DiscardPile => self.discard_pile.remove_first(&card_id),
+            Zone::ProcessingZone => self.processing_zone.remove_first(&card_id),
+            Zone::Hand(s) => self.hands[s.index()].remove_first(&card_id),
+            Zone::EquipmentZone(s, slot) => {
+                if self.equips[s.index()][slot.index()] == Some(card_id) {
+                    self.equips[s.index()][slot.index()] = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            Zone::JudgeZone(s) => {
+                if let Some(pos) = self.judge_zones[s.index()]
+                    .iter()
+                    .position(|jc| jc.card_id == card_id)
+                {
+                    self.judge_zones[s.index()].remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            Zone::SpecialPile(_, _) => self.special_pile_cards.remove_first(&card_id),
+        };
+        debug_assert!(
+            removed,
+            "card {:?} missing from expected zone {:?}",
+            card_id, zone
+        );
+    }
+
+    fn insert_into_zone(
+        &mut self,
+        card_id: CardId,
+        zone: Zone,
+        judge_virtual_as: Option<CardKind>,
+    ) {
+        match zone {
+            Zone::DrawPile => self.draw_pile.push(card_id),
+            Zone::DiscardPile => self.discard_pile.push(card_id),
+            Zone::ProcessingZone => self.processing_zone.push(card_id),
+            Zone::Hand(s) => self.hands[s.index()].push(card_id),
+            Zone::EquipmentZone(s, slot) => {
+                debug_assert!(
+                    self.equips[s.index()][slot.index()].is_none(),
+                    "equip slot {:?} on {:?} already occupied",
+                    slot,
+                    s
+                );
+                self.equips[s.index()][slot.index()] = Some(card_id);
+            }
+            Zone::JudgeZone(s) => {
+                let virtual_as = judge_virtual_as.unwrap_or_else(|| card_def(card_id).kind);
+                self.judge_zones[s.index()].push(JudgeCard {
+                    card_id,
+                    virtual_as,
+                });
+            }
+            Zone::SpecialPile(_, _) => self.special_pile_cards.push(card_id),
+        }
+    }
+
+    pub(crate) fn pin_to_draw_pile_top(&mut self, card_id: CardId) {
+        let from = self.card_zone[card_id.index()];
+        self.remove_from_zone(card_id, from);
+        self.draw_pile.insert(0, card_id);
+        self.card_zone[card_id.index()] = Zone::DrawPile;
+    }
+
+    pub fn hash_into(&self, h: &mut StableHasher) {
+        h.write_u16(self.draw_pile.len() as u16);
+        for &c in self.draw_pile.iter() {
+            h.write_u8(c.0);
+        }
+        h.write_u16(self.discard_pile.len() as u16);
+        for &c in self.discard_pile.iter() {
+            h.write_u8(c.0);
+        }
+        h.write_u16(self.processing_zone.len() as u16);
+        for &c in self.processing_zone.iter() {
+            h.write_u8(c.0);
+        }
+        for seat in 0..usize::from(SEAT_COUNT) {
+            h.write_u16(self.hands[seat].len() as u16);
+            for &c in self.hands[seat].iter() {
+                h.write_u8(c.0);
+            }
+            for equip in &self.equips[seat] {
+                match equip {
+                    Some(c) => {
+                        h.write_u8(1);
+                        h.write_u8(c.0);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+            h.write_u8(self.judge_zones[seat].len() as u8);
+            for jc in self.judge_zones[seat].iter() {
+                h.write_u8(jc.card_id.0);
+                h.write_u8(jc.virtual_as as u8);
+            }
+        }
+        h.write_u16(self.special_pile_cards.len() as u16);
+        for &c in self.special_pile_cards.iter() {
+            h.write_u8(c.0);
+            hash_zone(self.card_zone[c.index()], h);
+        }
+    }
+}
+
+pub(crate) fn hash_zone(zone: Zone, h: &mut StableHasher) {
+    match zone {
+        Zone::DrawPile => h.write_u8(0),
+        Zone::DiscardPile => h.write_u8(1),
+        Zone::ProcessingZone => h.write_u8(2),
+        Zone::Hand(s) => {
+            h.write_u8(3);
+            h.write_u8(s.0);
+        }
+        Zone::EquipmentZone(s, slot) => {
+            h.write_u8(4);
+            h.write_u8(s.0);
+            h.write_u8(slot as u8);
+        }
+        Zone::JudgeZone(s) => {
+            h.write_u8(5);
+            h.write_u8(s.0);
+        }
+        Zone::SpecialPile(s, kind) => {
+            h.write_u8(6);
+            h.write_u8(s.0);
+            h.write_u8(kind as u8);
+        }
+    }
+}
+
+/// Entry in a unified `MoveCards` batch.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MoveEntry {
+    pub card_id: CardId,
+    pub expected_from: Zone,
+    pub to: Zone,
+    pub judge_virtual_as: Option<CardKind>,
+}
+
+/// Pooled `MoveBatch` stored on `GameState` so `MoveCardsFrame` stays compact.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MoveBatch {
+    pub in_use: bool,
+    pub reason: MoveReason,
+    pub actor: Option<Seat>,
+    pub entries: FixedVec<MoveEntry, MOVE_BATCH_MAX_CARDS>,
+}
+
+impl MoveBatch {
+    pub fn hash_into(&self, h: &mut StableHasher) {
+        h.write_bool(self.in_use);
+        if !self.in_use {
+            return;
+        }
+        h.write_u8(self.reason as u8);
+        match self.actor {
+            Some(s) => {
+                h.write_u8(1);
+                h.write_u8(s.0);
+            }
+            None => h.write_u8(0),
+        }
+        h.write_u8(self.entries.len() as u8);
+        for e in self.entries.iter() {
+            h.write_u8(e.card_id.0);
+            hash_zone(e.expected_from, h);
+            hash_zone(e.to, h);
+            match e.judge_virtual_as {
+                Some(k) => {
+                    h.write_u8(1);
+                    h.write_u8(k as u8);
+                }
+                None => h.write_u8(0),
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TurnStage {
+    #[default]
+    Start,
+    RunPhase(Phase),
+    End,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnFrame {
+    pub seat: Seat,
+    pub stage: TurnStage,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PhaseStage {
+    #[default]
+    Enter,
+    Execute,
+    AwaitAction,
+    Exit,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhaseFrame {
+    pub seat: Seat,
+    pub phase: Phase,
+    pub stage: PhaseStage,
+    pub draw_count: u8,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MoveStage {
+    #[default]
+    BeforeTrigger,
+    ExecuteMove,
+    AfterTrigger,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MoveCardsFrame {
+    pub batch_idx: u8,
+    pub stage: MoveStage,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TriggerStage {
+    #[default]
+    PreRefresh,
+    MainScan,
+    AwaitChoice,
+    PostCleanup,
+}
+
+/// 3-stage `TriggerWindow` continuation frame (`General > Equipment > Rule` x `Seat Order`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TriggerWindowFrame {
+    pub timing: Timing,
+    pub origin_seat: Seat,
+    pub stage: TriggerStage,
+    pub bucket_idx: u8,
+    pub seat_offset: u8,
+    /// Bitmask of skills already resolved or declined for the current `(bucket, seat)` scan.
+    pub resolved_mask: u16,
+    /// Optional index into `move_batches` when `timing == BeforeCardsMove` or `AfterCardsMove`.
+    pub move_batch_idx: Option<u8>,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ChooseZoneStage {
+    #[default]
+    Prompt,
+    Resolved,
+}
+
+/// Blind-pick `ChooseZoneCard` continuation frame (reused by Snatch, Dismantlement, IceSword, etc.).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChooseZoneCardFrame {
+    pub chooser: Seat,
+    pub target: Seat,
+    pub allow_hand: bool,
+    pub allow_equip: bool,
+    pub allow_judge: bool,
+    pub destination: Zone,
+    pub move_reason: MoveReason,
+    pub stage: ChooseZoneStage,
+    pub picked_card: Option<CardId>,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CleanupBarrierFrame {
+    pub label_id: u8,
+    pub flush_processing: bool,
+    pub return_qianxun_seat: Option<Seat>,
+}
+
+/// Explicit continuation stack frame (ADR-0004: pure data, `Copy`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Frame {
+    Turn(TurnFrame),
+    Phase(PhaseFrame),
+    MoveCards(MoveCardsFrame),
+    TriggerWindow(TriggerWindowFrame),
+    ChooseZoneCard(ChooseZoneCardFrame),
+    CleanupBarrier(CleanupBarrierFrame),
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self::Turn(TurnFrame::default())
+    }
+}
+
+/// Stack entry wrapping a `Frame` with uniform LIFO interruption and boundary flags.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StackEntry {
+    pub frame: Frame,
+    pub interrupted: bool,
+    pub is_boundary: bool,
+}
+
+impl StackEntry {
+    pub const fn new(frame: Frame) -> Self {
+        Self {
+            frame,
+            interrupted: false,
+            is_boundary: false,
+        }
+    }
+
+    pub const fn boundary(frame: Frame) -> Self {
+        Self {
+            frame,
+            interrupted: false,
+            is_boundary: true,
+        }
+    }
+
+    pub fn hash_into(&self, h: &mut StableHasher) {
+        h.write_bool(self.interrupted);
+        h.write_bool(self.is_boundary);
+        match self.frame {
+            Frame::Turn(f) => {
+                h.write_u8(1);
+                h.write_u8(f.seat.0);
+                match f.stage {
+                    TurnStage::Start => h.write_u8(0),
+                    TurnStage::RunPhase(p) => {
+                        h.write_u8(1);
+                        h.write_u8(p as u8);
+                    }
+                    TurnStage::End => h.write_u8(2),
+                }
+            }
+            Frame::Phase(f) => {
+                h.write_u8(2);
+                h.write_u8(f.seat.0);
+                h.write_u8(f.phase as u8);
+                h.write_u8(f.stage as u8);
+                h.write_u8(f.draw_count);
+            }
+            Frame::MoveCards(f) => {
+                h.write_u8(3);
+                h.write_u8(f.batch_idx);
+                h.write_u8(f.stage as u8);
+            }
+            Frame::TriggerWindow(f) => {
+                h.write_u8(4);
+                h.write_u8(f.timing as u8);
+                h.write_u8(f.origin_seat.0);
+                h.write_u8(f.stage as u8);
+                h.write_u8(f.bucket_idx);
+                h.write_u8(f.seat_offset);
+                h.write_u16(f.resolved_mask);
+                match f.move_batch_idx {
+                    Some(idx) => {
+                        h.write_u8(1);
+                        h.write_u8(idx);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+            Frame::ChooseZoneCard(f) => {
+                h.write_u8(5);
+                h.write_u8(f.chooser.0);
+                h.write_u8(f.target.0);
+                h.write_bool(f.allow_hand);
+                h.write_bool(f.allow_equip);
+                h.write_bool(f.allow_judge);
+                hash_zone(f.destination, h);
+                h.write_u8(f.move_reason as u8);
+                h.write_u8(f.stage as u8);
+                match f.picked_card {
+                    Some(c) => {
+                        h.write_u8(1);
+                        h.write_u8(c.0);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+            Frame::CleanupBarrier(f) => {
+                h.write_u8(6);
+                h.write_u8(f.label_id);
+                h.write_bool(f.flush_processing);
+                match f.return_qianxun_seat {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+        }
+    }
+}
+
+/// Compact `Copy` record of the currently active pending decision (if any).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PendingDecisionKind {
+    #[default]
+    None,
+    PlayPhase,
+    DiscardPhase {
+        required_count: u8,
+    },
+    ChooseTriggerSkill {
+        timing: Timing,
+        bucket: SkillBucket,
+        options: FixedVec<SkillId, 8>,
+    },
+    ChooseZoneCard {
+        target: Seat,
+        allow_hand: bool,
+        allow_equip: bool,
+        allow_judge: bool,
+    },
+    ChooseOption {
+        option_count: u8,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingDecision {
+    pub prompt_id: PromptId,
+    pub seat: Seat,
+    pub kind: PendingDecisionKind,
+}
+
+impl PendingDecision {
+    pub fn is_active(&self) -> bool {
+        !matches!(self.kind, PendingDecisionKind::None)
+    }
+
+    pub fn hash_into(&self, h: &mut StableHasher) {
+        h.write_u64(self.prompt_id.0);
+        h.write_u8(self.seat.0);
+        match self.kind {
+            PendingDecisionKind::None => h.write_u8(0),
+            PendingDecisionKind::PlayPhase => h.write_u8(1),
+            PendingDecisionKind::DiscardPhase { required_count } => {
+                h.write_u8(2);
+                h.write_u8(required_count);
+            }
+            PendingDecisionKind::ChooseTriggerSkill {
+                timing,
+                bucket,
+                options,
+            } => {
+                h.write_u8(3);
+                h.write_u8(timing as u8);
+                h.write_u8(bucket as u8);
+                h.write_u8(options.len() as u8);
+                for &s in options.iter() {
+                    h.write_u16(s as u16);
+                }
+            }
+            PendingDecisionKind::ChooseZoneCard {
+                target,
+                allow_hand,
+                allow_equip,
+                allow_judge,
+            } => {
+                h.write_u8(4);
+                h.write_u8(target.0);
+                h.write_bool(allow_hand);
+                h.write_bool(allow_equip);
+                h.write_bool(allow_judge);
+            }
+            PendingDecisionKind::ChooseOption { option_count } => {
+                h.write_u8(5);
+                h.write_u8(option_count);
+            }
+        }
+    }
+}
+
+/// Structured invariant violation error reported by `GameState::verify_invariants`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InvariantError {
+    CardCountMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    DuplicateCard(CardId),
+    MissingCard(CardId),
+    ZoneMismatch {
+        card_id: CardId,
+        table: Zone,
+        container: Zone,
+    },
+    EquipSlotInvalid {
+        seat: Seat,
+        slot: EquipSlot,
+        card_id: CardId,
+    },
+    StackEmptyWhilePlaying,
+    MoveBatchLeak {
+        batch_idx: usize,
+    },
+    InvalidSeatCount(u8),
+}
+
+/// Complete, zero-heap, `Copy` POD game state (ADR-0004).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GameState {
+    pub config: MatchConfig,
+    pub status: MatchStatus,
+    pub result: Option<MatchResult>,
+    pub frame_seq: u64,
+    pub next_prompt_id: u64,
+    pub turn_count: u16,
+    pub round: u16,
+    pub active_turn_seat: Seat,
+    pub active_phase: Option<Phase>,
+    pub rng: GameRng,
+    pub players: [PlayerState; SEAT_COUNT as usize],
+    pub zones: CardZones,
+    pub stack: FixedVec<StackEntry, CONTINUATION_STACK_CAP>,
+    pub move_batches: [MoveBatch; MOVE_BATCH_POOL_CAP],
+    pub pending: PendingDecision,
+    /// Deterministic blind-pick permutation table for the active `ChooseZoneCard` prompt:
+    /// `HiddenHandSlot(i)` maps to `pending_blind_map[i]`.
+    pub pending_blind_map: FixedVec<CardId, CARD_COUNT>,
+}
+
+impl GameState {
+    /// Construct a deterministic 8-player match initialized with shuffled roles (Lord at Seat 0),
+    /// 8 placeholder generals, shuffled 160-card deck, 4 starting hand cards per seat,
+    /// and the Lord's first `TurnFrame` queued on the continuation stack.
+    pub fn new_match(config: MatchConfig, seed: u64) -> Self {
+        let mut rng = GameRng::from_u64_seed(seed);
+
+        // Assign 7 non-Lord roles randomly: 2 Loyalists, 4 Rebels, 1 Renegade
+        let mut other_roles = [
+            Role::Loyalist,
+            Role::Loyalist,
+            Role::Rebel,
+            Role::Rebel,
+            Role::Rebel,
+            Role::Rebel,
+            Role::Renegade,
+        ];
+        rng.shuffle(&mut other_roles);
+
+        // Assign 8 distinct placeholder generals (Lord general at Seat 0)
+        let mut players = [PlayerState::default(); SEAT_COUNT as usize];
+        players[0] = PlayerState::new(Seat(0), Role::Lord, GeneralId(0));
+        for i in 1..usize::from(SEAT_COUNT) {
+            players[i] = PlayerState::new(Seat(i as u8), other_roles[i - 1], GeneralId(i as u8));
+        }
+
+        let mut zones = CardZones::new_all_in_draw_pile();
+        rng.shuffle(zones.draw_pile.as_mut_slice());
+
+        // Deal 4 initial hand cards to each seat from top of draw pile
+        for s in 0..SEAT_COUNT {
+            for _ in 0..4 {
+                let top = zones.draw_pile.as_slice()[0];
+                zones.relocate_card_raw(top, Zone::Hand(Seat(s)), None);
+            }
+        }
+
+        let mut stack = FixedVec::new();
+        stack.push(StackEntry::boundary(Frame::Turn(TurnFrame {
+            seat: Seat::LORD,
+            stage: TurnStage::Start,
+        })));
+
+        Self {
+            config,
+            status: MatchStatus::Playing,
+            result: None,
+            frame_seq: 0,
+            next_prompt_id: 1,
+            turn_count: 0,
+            round: 1,
+            active_turn_seat: Seat::LORD,
+            active_phase: None,
+            rng,
+            players,
+            zones,
+            stack,
+            move_batches: [MoveBatch::default(); MOVE_BATCH_POOL_CAP],
+            pending: PendingDecision::default(),
+            pending_blind_map: FixedVec::new(),
+        }
+    }
+
+    /// Setup helper for tests and `ScenarioBuilder`: places a specific physical card into `to`
+    /// while preserving exact 160-card conservation.
+    pub fn force_place_card_for_setup(&mut self, card_id: CardId, to: Zone) {
+        if let Zone::EquipmentZone(seat, slot) = to
+            && let Some(existing) = self.zones.equip(seat, slot)
+            && existing != card_id
+        {
+            self.zones
+                .relocate_card_raw(existing, Zone::DiscardPile, None);
+        }
+        self.zones.relocate_card_raw(card_id, to, None);
+    }
+
+    pub fn force_place_judge_card_for_setup(
+        &mut self,
+        card_id: CardId,
+        seat: Seat,
+        virtual_as: CardKind,
+    ) {
+        self.zones
+            .relocate_card_raw(card_id, Zone::JudgeZone(seat), Some(virtual_as));
+    }
+
+    pub fn pin_draw_pile_top_for_setup(&mut self, cards_top_first: &[CardId]) {
+        for &c in cards_top_first.iter().rev() {
+            self.zones.pin_to_draw_pile_top(c);
+        }
+    }
+
+    pub fn alloc_prompt_id(&mut self) -> PromptId {
+        let id = PromptId(self.next_prompt_id);
+        self.next_prompt_id += 1;
+        id
+    }
+
+    pub(crate) fn alloc_move_batch(&mut self, reason: MoveReason, actor: Option<Seat>) -> u8 {
+        for (idx, slot) in self.move_batches.iter_mut().enumerate() {
+            if !slot.in_use {
+                *slot = MoveBatch {
+                    in_use: true,
+                    reason,
+                    actor,
+                    entries: FixedVec::new(),
+                };
+                return idx as u8;
+            }
+        }
+        panic!("MoveBatch pool capacity ({MOVE_BATCH_POOL_CAP}) exceeded");
+    }
+
+    pub(crate) fn free_move_batch(&mut self, batch_idx: u8) {
+        self.move_batches[usize::from(batch_idx)] = MoveBatch::default();
+    }
+
+    /// Cross-platform deterministic 64-bit state hash covering all rules-relevant fields
+    /// AND the embedded `ChaCha8Rng` `(seed, stream, word_pos)` cursor.
+    pub fn state_hash(&self) -> u64 {
+        let mut h = StableHasher::new();
+        h.write_u8(self.config.seat_count);
+        h.write_u16(self.config.turn_limit);
+        h.write_u8(self.status as u8);
+        match self.result {
+            Some(r) => {
+                h.write_u8(1);
+                h.write_u8(r as u8);
+            }
+            None => h.write_u8(0),
+        }
+        h.write_u64(self.frame_seq);
+        h.write_u64(self.next_prompt_id);
+        h.write_u16(self.turn_count);
+        h.write_u16(self.round);
+        h.write_u8(self.active_turn_seat.0);
+        match self.active_phase {
+            Some(p) => {
+                h.write_u8(1);
+                h.write_u8(p as u8);
+            }
+            None => h.write_u8(0),
+        }
+        // Embedded ChaCha8Rng state & cursor
+        h.write_bytes(&self.rng.seed_bytes());
+        h.write_u64(self.rng.stream());
+        h.write_u128(self.rng.word_pos());
+
+        for player in &self.players {
+            player.hash_into(&mut h);
+        }
+        self.zones.hash_into(&mut h);
+
+        h.write_u16(self.stack.len() as u16);
+        for entry in self.stack.iter() {
+            entry.hash_into(&mut h);
+        }
+        for batch in &self.move_batches {
+            batch.hash_into(&mut h);
+        }
+        self.pending.hash_into(&mut h);
+        h.write_u16(self.pending_blind_map.len() as u16);
+        for &c in self.pending_blind_map.iter() {
+            h.write_u8(c.0);
+        }
+        h.finish()
+    }
+
+    /// Enforce global structural invariants:
+    /// 1. Exact 160-card conservation across the 7 mutually exclusive zones (no duplicates, no missing, exact sync with `card_zone[160]`).
+    /// 2. Valid equipment slot matches.
+    /// 3. Continuation stack and move-batch pool consistency.
+    pub fn verify_invariants(&self) -> Result<(), InvariantError> {
+        if self.config.seat_count != SEAT_COUNT {
+            return Err(InvariantError::InvalidSeatCount(self.config.seat_count));
+        }
+
+        let mut seen = [false; CARD_COUNT];
+        let mut total = 0usize;
+
+        let mut visit = |card_id: CardId, container_zone: Zone| -> Result<(), InvariantError> {
+            let idx = card_id.index();
+            if idx >= CARD_COUNT {
+                return Err(InvariantError::MissingCard(card_id));
+            }
+            if seen[idx] {
+                return Err(InvariantError::DuplicateCard(card_id));
+            }
+            let table_zone = self.zones.card_zone[idx];
+            if table_zone != container_zone {
+                return Err(InvariantError::ZoneMismatch {
+                    card_id,
+                    table: table_zone,
+                    container: container_zone,
+                });
+            }
+            seen[idx] = true;
+            total += 1;
+            Ok(())
+        };
+
+        for &c in self.zones.draw_pile.iter() {
+            visit(c, Zone::DrawPile)?;
+        }
+        for &c in self.zones.discard_pile.iter() {
+            visit(c, Zone::DiscardPile)?;
+        }
+        for &c in self.zones.processing_zone.iter() {
+            visit(c, Zone::ProcessingZone)?;
+        }
+        for s in 0..SEAT_COUNT {
+            let seat = Seat(s);
+            for &c in self.zones.hands[seat.index()].iter() {
+                visit(c, Zone::Hand(seat))?;
+            }
+            for slot in EquipSlot::ALL {
+                if let Some(c) = self.zones.equips[seat.index()][slot.index()] {
+                    if card_def(c).kind.equip_slot() != Some(slot) {
+                        return Err(InvariantError::EquipSlotInvalid {
+                            seat,
+                            slot,
+                            card_id: c,
+                        });
+                    }
+                    visit(c, Zone::EquipmentZone(seat, slot))?;
+                }
+            }
+            for jc in self.zones.judge_zones[seat.index()].iter() {
+                visit(jc.card_id, Zone::JudgeZone(seat))?;
+            }
+        }
+        for &c in self.zones.special_pile_cards.iter() {
+            let z = self.zones.card_zone[c.index()];
+            if !matches!(z, Zone::SpecialPile(_, _)) {
+                return Err(InvariantError::ZoneMismatch {
+                    card_id: c,
+                    table: z,
+                    container: Zone::SpecialPile(Seat(0), SpecialPileKind::Qianxun),
+                });
+            }
+            visit(c, z)?;
+        }
+
+        if total != CARD_COUNT {
+            return Err(InvariantError::CardCountMismatch {
+                expected: CARD_COUNT,
+                actual: total,
+            });
+        }
+        for (idx, was_seen) in seen.iter().enumerate() {
+            if !was_seen {
+                return Err(InvariantError::MissingCard(CardId(idx as u8)));
+            }
+        }
+
+        if self.status == MatchStatus::Playing && self.stack.is_empty() {
+            return Err(InvariantError::StackEmptyWhilePlaying);
+        }
+
+        // Verify every in-use move batch is referenced by an active MoveCardsFrame on the stack
+        for (idx, batch) in self.move_batches.iter().enumerate() {
+            if batch.in_use {
+                let referenced = self.stack.iter().any(|entry| {
+                    matches!(
+                        entry.frame,
+                        Frame::MoveCards(MoveCardsFrame { batch_idx, .. }) if usize::from(batch_idx) == idx
+                    )
+                });
+                if !referenced {
+                    return Err(InvariantError::MoveBatchLeak { batch_idx: idx });
+                }
+            }
+        }
+
+        Ok(())
+    }
+}

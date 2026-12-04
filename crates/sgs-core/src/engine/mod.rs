@@ -1,0 +1,679 @@
+pub mod combat;
+pub mod draft;
+pub mod equip;
+pub mod judge;
+pub mod movement;
+pub mod tricks_multi;
+pub mod tricks_single;
+pub mod triggers;
+pub mod turn;
+
+use crate::events::{EventSink, GameEvent};
+use crate::protocol::{Action, ActionError, Prompt, PromptKind, StepOutcome, ZoneCardPick};
+use crate::state::{
+    ChooseZoneCardFrame, ChooseZoneStage, Frame, GameState, PendingDecision, PendingDecisionKind,
+    PhaseStage, StackEntry,
+};
+use crate::types::{
+    CardId, EquipSlot, MatchResult, MatchStatus, MoveReason, Seat, SpecialPileKind, Zone,
+};
+use crate::view::{build_blind_hand_slots, current_prompt, resolve_blind_hand_slot};
+
+pub use movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
+
+/// Push a zero-leakage blind-pick `ChooseZoneCard` continuation frame onto the stack.
+/// Shared primitive for Snatch (#24), Dismantlement (#24), IceSword (#27), KylinBow (#27), etc.
+#[allow(clippy::too_many_arguments)]
+pub fn push_choose_zone_card(
+    state: &mut GameState,
+    chooser: Seat,
+    target: Seat,
+    allow_hand: bool,
+    allow_equip: bool,
+    allow_judge: bool,
+    destination: Zone,
+    move_reason: MoveReason,
+) {
+    state.stack.push(StackEntry::new(Frame::ChooseZoneCard(
+        ChooseZoneCardFrame {
+            chooser,
+            target,
+            allow_hand,
+            allow_equip,
+            allow_judge,
+            destination,
+            move_reason,
+            stage: ChooseZoneStage::Prompt,
+            picked_card: None,
+        },
+    )));
+}
+
+/// Mark frames from stack top down to (and including) the nearest boundary frame as `interrupted`
+/// so `step_until_decision` unwinds them strictly LIFO executing each frame's `Cleanup` without panic.
+pub fn interrupt_to_boundary(state: &mut GameState) {
+    state.pending = PendingDecision::default();
+    state.pending_blind_map.clear();
+    for entry in state.stack.iter_mut().rev() {
+        entry.interrupted = true;
+        if entry.is_boundary {
+            break;
+        }
+    }
+}
+
+/// Synchronous stepping loop (ADR-0004): advances the explicit continuation stack until
+/// either a unique active decision `Prompt` is needed or the match terminates.
+pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) -> StepOutcome {
+    loop {
+        if state.status == MatchStatus::Finished {
+            // Drain any remaining interrupted cleanup frames strictly LIFO before returning Finished.
+            while let Some(top) = state.stack.pop() {
+                if top.interrupted {
+                    cleanup_frame(state, top.frame, sink);
+                }
+            }
+            return StepOutcome::Finished(state.result.unwrap_or(MatchResult::DrawByTurnLimit));
+        }
+
+        if let Some(prompt) = current_prompt(state) {
+            return StepOutcome::NeedDecision(prompt);
+        }
+
+        let Some(&top) = state.stack.last() else {
+            // Safety fallback if stack emptied while playing
+            state.status = MatchStatus::Finished;
+            let result = state.result.unwrap_or(MatchResult::DrawByTurnLimit);
+            state.result = Some(result);
+            return StepOutcome::Finished(result);
+        };
+
+        if top.interrupted {
+            let entry = state.stack.pop().expect("stack non-empty");
+            cleanup_frame(state, entry.frame, sink);
+            continue;
+        }
+
+        match top.frame {
+            Frame::Turn(_) => turn::step_turn(state, sink),
+            Frame::Phase(_) => {
+                if turn::step_phase(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::MoveCards(_) => movement::step_move_cards(state, sink),
+            Frame::TriggerWindow(_) => {
+                if triggers::step_trigger_window(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::ChooseZoneCard(_) => {
+                if step_choose_zone_card(state)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::CleanupBarrier(_) => {
+                // Normal (non-interrupted) completion executes the same barrier cleanup LIFO.
+                let entry = state.stack.pop().expect("stack non-empty");
+                cleanup_frame(state, entry.frame, sink);
+            }
+        }
+    }
+}
+
+fn step_choose_zone_card(state: &mut GameState) -> bool {
+    let Some(top) = state.stack.last_mut() else {
+        return false;
+    };
+    let Frame::ChooseZoneCard(frame) = &mut top.frame else {
+        return false;
+    };
+
+    match frame.stage {
+        ChooseZoneStage::Prompt => {
+            let chooser = frame.chooser;
+            let target = frame.target;
+            let allow_hand = frame.allow_hand && !state.zones.hand(target).is_empty();
+            let allow_equip = frame.allow_equip
+                && EquipSlot::ALL
+                    .iter()
+                    .any(|&slot| state.zones.equip(target, slot).is_some());
+            let allow_judge = frame.allow_judge && !state.zones.judge_zone(target).is_empty();
+
+            if !allow_hand && !allow_equip && !allow_judge {
+                state.stack.pop();
+                return false;
+            }
+
+            if allow_hand {
+                let _ = build_blind_hand_slots(state, target);
+            } else {
+                state.pending_blind_map.clear();
+            }
+
+            let prompt_id = state.alloc_prompt_id();
+            state.pending = PendingDecision {
+                prompt_id,
+                seat: chooser,
+                kind: PendingDecisionKind::ChooseZoneCard {
+                    target,
+                    allow_hand,
+                    allow_equip,
+                    allow_judge,
+                },
+            };
+            true
+        }
+        ChooseZoneStage::Resolved => {
+            let picked = frame.picked_card;
+            let destination = frame.destination;
+            let reason = frame.move_reason;
+            let chooser = frame.chooser;
+            state.stack.pop();
+            state.pending_blind_map.clear();
+            if let Some(card_id) = picked {
+                push_move_cards(
+                    state,
+                    &[(card_id, destination, None)],
+                    reason,
+                    Some(chooser),
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Panic-free LIFO `Cleanup` executed when unwinding interrupted frames (ADR-0004).
+fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S) {
+    match frame {
+        Frame::MoveCards(f) => {
+            state.free_move_batch(f.batch_idx);
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "move_cards".to_owned(),
+            });
+        }
+        Frame::CleanupBarrier(f) => {
+            if f.flush_processing && !state.zones.processing_zone.is_empty() {
+                let cards: Vec<CardId> = state.zones.processing_zone.iter().copied().collect();
+                for &c in &cards {
+                    state.zones.relocate_card_raw(c, Zone::DiscardPile, None);
+                }
+                sink.emit(GameEvent::CardsMoved {
+                    cards,
+                    from: Zone::ProcessingZone,
+                    to: Zone::DiscardPile,
+                    reason: MoveReason::Cleanup,
+                });
+            }
+            if let Some(seat) = f.return_qianxun_seat {
+                let qx_cards: Vec<CardId> = state
+                    .zones
+                    .special_pile_iter(seat, SpecialPileKind::Qianxun)
+                    .collect();
+                if !qx_cards.is_empty() {
+                    for &c in &qx_cards {
+                        state.zones.relocate_card_raw(c, Zone::Hand(seat), None);
+                    }
+                    sink.emit(GameEvent::CardsMoved {
+                        cards: qx_cards,
+                        from: Zone::SpecialPile(seat, SpecialPileKind::Qianxun),
+                        to: Zone::Hand(seat),
+                        reason: MoveReason::Cleanup,
+                    });
+                }
+            }
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: format!("barrier_{}", f.label_id),
+            });
+        }
+        Frame::Turn(f) => {
+            turn::reset_turn_scoped_flags(state, f.seat);
+            state.active_phase = None;
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "turn".to_owned(),
+            });
+        }
+        Frame::Phase(_) => {
+            state.active_phase = None;
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "phase".to_owned(),
+            });
+        }
+        Frame::ChooseZoneCard(_) => {
+            state.pending_blind_map.clear();
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "choose_zone_card".to_owned(),
+            });
+        }
+        Frame::TriggerWindow(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "trigger_window".to_owned(),
+            });
+        }
+    }
+}
+
+/// Exact rules validation for ANY `Prompt` (including combinatorial windows, ADR-0005).
+pub fn validate_action(
+    state: &GameState,
+    prompt: &Prompt,
+    action: &Action,
+) -> Result<(), ActionError> {
+    if state.status == MatchStatus::Finished {
+        return Err(ActionError::MatchAlreadyFinished);
+    }
+    if !state.pending.is_active() || state.pending.prompt_id != prompt.id {
+        return Err(ActionError::NoActivePrompt);
+    }
+
+    match &prompt.kind {
+        PromptKind::PlayPhase { .. } => match action {
+            Action::EndPlayPhase => Ok(()),
+            Action::UseCard { .. } | Action::UseActiveSkill { .. } => Err(
+                ActionError::InvalidCardSelection("card/skill play not yet enabled in M1-1".into()),
+            ),
+            _ => Err(ActionError::WrongActionForPrompt),
+        },
+        PromptKind::SelectCards {
+            min_count,
+            max_count,
+            allow_pass,
+            selectable_cards,
+            ..
+        } => match action {
+            Action::Pass => {
+                if *allow_pass {
+                    Ok(())
+                } else {
+                    Err(ActionError::PassNotAllowed)
+                }
+            }
+            Action::ConfirmCards { cards } => {
+                let len = cards.len();
+                if len < usize::from(*min_count) || len > usize::from(*max_count) {
+                    return Err(ActionError::CardCountOutOfRange {
+                        min: *min_count,
+                        max: *max_count,
+                        actual: len as u8,
+                    });
+                }
+                for (i, &c) in cards.iter().enumerate() {
+                    if cards[..i].contains(&c) {
+                        return Err(ActionError::DuplicateCard(c));
+                    }
+                    if !selectable_cards.contains(&c) {
+                        return Err(ActionError::InvalidCardSelection(format!(
+                            "card {c:?} is not selectable"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(ActionError::WrongActionForPrompt),
+        },
+        PromptKind::ChooseTriggerSkill { options, .. } => match action {
+            Action::Pass => Ok(()),
+            Action::TriggerSkill { skill_id } => {
+                if options.iter().any(|o| o.skill_id == *skill_id) {
+                    Ok(())
+                } else {
+                    Err(ActionError::InvalidSkillChoice(*skill_id))
+                }
+            }
+            _ => Err(ActionError::WrongActionForPrompt),
+        },
+        PromptKind::ChooseZoneCard {
+            target,
+            hand_slots,
+            allow_hand,
+            allow_equip,
+            allow_judge,
+            ..
+        } => match action {
+            Action::PickZoneCard { pick } => match pick {
+                ZoneCardPick::Hand { slot } => {
+                    if !*allow_hand {
+                        return Err(ActionError::InvalidZonePick("hand pick not allowed".into()));
+                    }
+                    if !hand_slots.contains(slot) || resolve_blind_hand_slot(state, *slot).is_none()
+                    {
+                        return Err(ActionError::InvalidZonePick(format!(
+                            "invalid hidden hand slot {slot:?}"
+                        )));
+                    }
+                    Ok(())
+                }
+                ZoneCardPick::Equip { slot } => {
+                    if !*allow_equip {
+                        return Err(ActionError::InvalidZonePick(
+                            "equip pick not allowed".into(),
+                        ));
+                    }
+                    if state.zones.equip(*target, *slot).is_none() {
+                        return Err(ActionError::InvalidZonePick(format!(
+                            "equip slot {slot:?} is empty"
+                        )));
+                    }
+                    Ok(())
+                }
+                ZoneCardPick::Judge { index } => {
+                    if !*allow_judge {
+                        return Err(ActionError::InvalidZonePick(
+                            "judge pick not allowed".into(),
+                        ));
+                    }
+                    if usize::from(*index) >= state.zones.judge_zone(*target).len() {
+                        return Err(ActionError::InvalidZonePick(format!(
+                            "judge index {index} out of bounds"
+                        )));
+                    }
+                    Ok(())
+                }
+            },
+            _ => Err(ActionError::WrongActionForPrompt),
+        },
+        PromptKind::ChooseOption { options, .. } => match action {
+            Action::SelectOption { option_index } => {
+                if options.iter().any(|o| o.index == *option_index) {
+                    Ok(())
+                } else {
+                    Err(ActionError::InvalidOptionIndex(*option_index))
+                }
+            }
+            _ => Err(ActionError::WrongActionForPrompt),
+        },
+        PromptKind::DraftLord { candidates } | PromptKind::DraftOther { candidates, .. } => {
+            match action {
+                Action::PickGeneral { general_id } if candidates.contains(general_id) => Ok(()),
+                Action::PickGeneral { .. } => Err(ActionError::InvalidCardSelection(
+                    "general not in pool".into(),
+                )),
+                _ => Err(ActionError::WrongActionForPrompt),
+            }
+        }
+        PromptKind::RespondCard { allow_pass, .. } => match action {
+            Action::Pass if *allow_pass => Ok(()),
+            Action::Pass => Err(ActionError::PassNotAllowed),
+            Action::SubmitResponse { .. } => Ok(()),
+            _ => Err(ActionError::WrongActionForPrompt),
+        },
+        PromptKind::SelectTargets {
+            min_count,
+            max_count,
+            allow_pass,
+            eligible_targets,
+            ..
+        } => match action {
+            Action::Pass if *allow_pass => Ok(()),
+            Action::Pass => Err(ActionError::PassNotAllowed),
+            Action::ConfirmTargets { targets } => {
+                let len = targets.len();
+                if len < usize::from(*min_count) || len > usize::from(*max_count) {
+                    return Err(ActionError::InvalidTargetSelection(
+                        "count out of range".into(),
+                    ));
+                }
+                for (i, &t) in targets.iter().enumerate() {
+                    if targets[..i].contains(&t) || !eligible_targets.contains(&t) {
+                        return Err(ActionError::InvalidTargetSelection(format!(
+                            "invalid target {t:?}"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(ActionError::WrongActionForPrompt),
+        },
+        PromptKind::GuanxingArrange { cards } => match action {
+            Action::SubmitGuanxing { top, bottom } => {
+                if top.len() + bottom.len() != cards.len() {
+                    return Err(ActionError::InvalidCardSelection(
+                        "guanxing card count mismatch".into(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(ActionError::WrongActionForPrompt),
+        },
+        PromptKind::DistributeCards { .. } => match action {
+            Action::SubmitDistribution { .. } => Ok(()),
+            _ => Err(ActionError::WrongActionForPrompt),
+        },
+    }
+}
+
+/// Enumerate legal actions for bounded decision windows (ADR-0005).
+/// Combinatorial windows (e.g. large discard combinations) populate a deterministic subset or
+/// rely on `validate_action` for arbitrary legal submissions.
+pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) {
+    out.clear();
+    match &prompt.kind {
+        PromptKind::PlayPhase { .. } => {
+            out.push(Action::EndPlayPhase);
+        }
+        PromptKind::ChooseTriggerSkill { options, .. } => {
+            for opt in options {
+                out.push(Action::TriggerSkill {
+                    skill_id: opt.skill_id,
+                });
+            }
+            out.push(Action::Pass);
+        }
+        PromptKind::ChooseZoneCard {
+            target,
+            hand_slots,
+            allow_hand,
+            allow_equip,
+            allow_judge,
+            ..
+        } => {
+            if *allow_hand {
+                for &slot in hand_slots {
+                    out.push(Action::PickZoneCard {
+                        pick: ZoneCardPick::Hand { slot },
+                    });
+                }
+            }
+            if *allow_equip {
+                for slot in EquipSlot::ALL {
+                    if state.zones.equip(*target, slot).is_some() {
+                        out.push(Action::PickZoneCard {
+                            pick: ZoneCardPick::Equip { slot },
+                        });
+                    }
+                }
+            }
+            if *allow_judge {
+                for idx in 0..state.zones.judge_zone(*target).len() {
+                    out.push(Action::PickZoneCard {
+                        pick: ZoneCardPick::Judge { index: idx as u8 },
+                    });
+                }
+            }
+        }
+        PromptKind::ChooseOption { options, .. } => {
+            for opt in options {
+                out.push(Action::SelectOption {
+                    option_index: opt.index,
+                });
+            }
+        }
+        PromptKind::SelectCards {
+            min_count,
+            max_count,
+            allow_pass,
+            selectable_cards,
+            is_combinatorial,
+            ..
+        } => {
+            if *allow_pass {
+                out.push(Action::Pass);
+            }
+            let min = usize::from(*min_count);
+            let max = usize::from(*max_count);
+            if *is_combinatorial {
+                // Emit one canonical deterministic fallback for smoke/default callers;
+                // sgs-ai generates Top-K structured candidates validated by `validate_action`.
+                if selectable_cards.len() >= min {
+                    out.push(Action::ConfirmCards {
+                        cards: selectable_cards[..min].to_vec(),
+                    });
+                }
+            } else {
+                let mut cur = Vec::new();
+                enumerate_combinations(selectable_cards, 0, min, max, &mut cur, out, 64);
+            }
+        }
+        PromptKind::DraftLord { candidates } | PromptKind::DraftOther { candidates, .. } => {
+            for &general_id in candidates {
+                out.push(Action::PickGeneral { general_id });
+            }
+        }
+        PromptKind::RespondCard { allow_pass, .. } => {
+            if *allow_pass {
+                out.push(Action::Pass);
+            }
+        }
+        PromptKind::SelectTargets {
+            min_count,
+            max_count,
+            allow_pass,
+            eligible_targets,
+            ..
+        } => {
+            if *allow_pass {
+                out.push(Action::Pass);
+            }
+            if *min_count == 1 && *max_count == 1 {
+                for &t in eligible_targets {
+                    out.push(Action::ConfirmTargets { targets: vec![t] });
+                }
+            }
+        }
+        PromptKind::GuanxingArrange { cards } => {
+            out.push(Action::SubmitGuanxing {
+                top: cards.iter().map(|c| c.id).collect(),
+                bottom: Vec::new(),
+            });
+        }
+        PromptKind::DistributeCards { .. } => {
+            out.push(Action::SubmitDistribution {
+                assignments: Vec::new(),
+            });
+        }
+    }
+}
+
+fn enumerate_combinations(
+    pool: &[CardId],
+    start: usize,
+    min: usize,
+    max: usize,
+    cur: &mut Vec<CardId>,
+    out: &mut Vec<Action>,
+    cap: usize,
+) {
+    if out.len() >= cap {
+        return;
+    }
+    if cur.len() >= min && cur.len() <= max {
+        out.push(Action::ConfirmCards { cards: cur.clone() });
+        if out.len() >= cap {
+            return;
+        }
+    }
+    if cur.len() == max {
+        return;
+    }
+    for i in start..pool.len() {
+        cur.push(pool[i]);
+        enumerate_combinations(pool, i + 1, min, max, cur, out, cap);
+        cur.pop();
+        if out.len() >= cap {
+            return;
+        }
+    }
+}
+
+/// Validate and apply a semantic atomic `Action` to the currently active `Prompt`.
+pub fn apply_action<S: EventSink>(
+    state: &mut GameState,
+    action: Action,
+    sink: &mut S,
+) -> Result<(), ActionError> {
+    let prompt = current_prompt(state).ok_or(ActionError::NoActivePrompt)?;
+    validate_action(state, &prompt, &action)?;
+
+    let actor = prompt.seat;
+    state.frame_seq += 1;
+
+    match (state.pending.kind, action) {
+        (PendingDecisionKind::PlayPhase, Action::EndPlayPhase) => {
+            state.pending = PendingDecision::default();
+            if let Some(top) = state.stack.last_mut()
+                && let Frame::Phase(frame) = &mut top.frame
+            {
+                frame.stage = PhaseStage::Exit;
+            }
+        }
+        (PendingDecisionKind::DiscardPhase { .. }, Action::ConfirmCards { cards }) => {
+            state.pending = PendingDecision::default();
+            if let Some(top) = state.stack.last_mut()
+                && let Frame::Phase(frame) = &mut top.frame
+            {
+                frame.stage = PhaseStage::Exit;
+            }
+            let moves: Vec<(CardId, Zone, Option<crate::CardKind>)> = cards
+                .into_iter()
+                .map(|c| (c, Zone::DiscardPile, None))
+                .collect();
+            push_move_cards(state, &moves, MoveReason::Discard, Some(actor));
+        }
+        (PendingDecisionKind::ChooseTriggerSkill { .. }, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            triggers::apply_trigger_choice(state, None, sink);
+        }
+        (PendingDecisionKind::ChooseTriggerSkill { .. }, Action::TriggerSkill { skill_id }) => {
+            state.pending = PendingDecision::default();
+            triggers::apply_trigger_choice(state, Some(skill_id), sink);
+        }
+        (PendingDecisionKind::ChooseZoneCard { target, .. }, Action::PickZoneCard { pick }) => {
+            let resolved_card = match pick {
+                ZoneCardPick::Hand { slot } => resolve_blind_hand_slot(state, slot),
+                ZoneCardPick::Equip { slot } => state.zones.equip(target, slot),
+                ZoneCardPick::Judge { index } => state
+                    .zones
+                    .judge_zone(target)
+                    .get(usize::from(index))
+                    .map(|jc| jc.card_id),
+            };
+            state.pending = PendingDecision::default();
+            state.pending_blind_map.clear();
+            if let Some(top) = state.stack.last_mut()
+                && let Frame::ChooseZoneCard(frame) = &mut top.frame
+            {
+                frame.picked_card = resolved_card;
+                frame.stage = ChooseZoneStage::Resolved;
+            }
+        }
+        (PendingDecisionKind::ChooseOption { .. }, Action::SelectOption { .. }) => {
+            state.pending = PendingDecision::default();
+        }
+        _ => return Err(ActionError::WrongActionForPrompt),
+    }
+
+    debug_assert!(
+        state.verify_invariants().is_ok(),
+        "invariant violated after apply_action: {:?}",
+        state.verify_invariants()
+    );
+
+    Ok(())
+}
