@@ -446,9 +446,16 @@ fn deliver_judge_result(state: &mut GameState, result: Option<JudgeResult>) {
         if entry.interrupted {
             continue;
         }
-        if let Frame::DelayedTrick(frame) = &mut entry.frame {
-            frame.judge_result = result;
-            return;
+        match &mut entry.frame {
+            Frame::DelayedTrick(frame) => {
+                frame.judge_result = result;
+                return;
+            }
+            Frame::EightDiagram(frame) => {
+                frame.judge_result = result;
+                return;
+            }
+            _ => {}
         }
     }
 }

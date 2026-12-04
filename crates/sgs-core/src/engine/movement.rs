@@ -4,7 +4,7 @@ use crate::state::{
     Frame, GameState, MOVE_BATCH_MAX_CARDS, MoveCardsFrame, MoveEntry, MoveStage, StackEntry,
     TriggerStage, TriggerWindowFrame,
 };
-use crate::types::{CardId, CardKind, MoveReason, Seat, Zone};
+use crate::types::{CardId, CardKind, FixedVec, MoveReason, Seat, Zone};
 
 /// Push a unified `MoveCards` continuation frame onto the stack.
 /// Every card's `expected_from` is snapshotted now, `BeforeCardsMove` runs before execution,
@@ -127,6 +127,7 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
             // strictly re-validating every card's current zone right before relocation.
             let mut moved_cards: Vec<CardId> = Vec::new();
             let mut last_pair: Option<(Zone, Zone)> = None;
+            let mut executed: FixedVec<MoveEntry, MOVE_BATCH_MAX_CARDS> = FixedVec::new();
 
             for entry in batch.entries.iter() {
                 let actual_zone = state.zones.zone_of(entry.card_id);
@@ -148,9 +149,25 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
                     && let Some(old_equip) = state.zones.equip(seat, slot)
                     && old_equip != entry.card_id
                 {
+                    if let Some((prev_from, prev_to)) = last_pair.take()
+                        && !moved_cards.is_empty()
+                    {
+                        sink.emit(GameEvent::CardsMoved {
+                            cards: core::mem::take(&mut moved_cards),
+                            from: prev_from,
+                            to: prev_to,
+                            reason,
+                        });
+                    }
                     state
                         .zones
                         .relocate_card_raw(old_equip, Zone::DiscardPile, None);
+                    let _ = executed.try_push(MoveEntry {
+                        card_id: old_equip,
+                        expected_from: Zone::EquipmentZone(seat, slot),
+                        to: Zone::DiscardPile,
+                        judge_virtual_as: None,
+                    });
                     sink.emit(GameEvent::CardsMoved {
                         cards: vec![old_equip],
                         from: Zone::EquipmentZone(seat, slot),
@@ -162,6 +179,7 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
                 state
                     .zones
                     .relocate_card_raw(entry.card_id, entry.to, entry.judge_virtual_as);
+                let _ = executed.try_push(*entry);
 
                 let pair = (entry.expected_from, entry.to);
                 if last_pair == Some(pair) {
@@ -192,11 +210,20 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
                     reason,
                 });
             }
+
+            state.move_batches[usize::from(batch_idx)].entries = executed;
         }
         MoveStage::AfterTrigger => {
+            if state.move_batches[usize::from(batch_idx)]
+                .entries
+                .is_empty()
+            {
+                state.stack.pop();
+                state.free_move_batch(batch_idx);
+                return;
+            }
+            frame.stage = MoveStage::Cleanup;
             let origin = state.active_turn_seat;
-            state.stack.pop();
-            state.free_move_batch(batch_idx);
             state
                 .stack
                 .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
@@ -206,8 +233,12 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
                     bucket_idx: 0,
                     seat_offset: 0,
                     resolved_mask: 0,
-                    move_batch_idx: None,
+                    move_batch_idx: Some(batch_idx),
                 })));
+        }
+        MoveStage::Cleanup => {
+            state.stack.pop();
+            state.free_move_batch(batch_idx);
         }
     }
 }
