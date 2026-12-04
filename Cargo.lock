@@ -899,6 +899,8 @@ name = "sgs-sim"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "rand_chacha",
+ "rand_core",
  "sgs-ai",
  "sgs-core",
 ]
