@@ -1,0 +1,10 @@
+[package]
+name = "sgs-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+sgs-ai = { path = "../sgs-ai" }
+sgs-core = { path = "../sgs-core" }

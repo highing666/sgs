@@ -1,0 +1,30 @@
+[package]
+name = "sgs-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+ts-rs = ["dep:ts-rs", "sgs-core/ts-rs"]
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+mime_guess.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sgs-core = { path = "../sgs-core" }
+socket2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ts-rs = { workspace = true, optional = true }
+
+[dev-dependencies]
+futures-util = "0.3"
+http-body-util = "0.1"
+tempfile = "3"
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }
