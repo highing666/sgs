@@ -1,4 +1,5 @@
 use crate::engine::judge::eligible_retrial_cards;
+use crate::engine::tricks_multi::remaining_amazing_grace_cards;
 use crate::engine::{compute_playable_cards, compute_usable_skills};
 use crate::protocol::{
     ActiveDecisionView, CardView, ChooseOptionReason, DyingContext, EquipSlotsView, GodView,
@@ -228,6 +229,63 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
             reason: SelectCardsReason::SkillDiscard,
             is_combinatorial: false,
         },
+        PendingDecisionKind::RespondMultiTrick {
+            trick_kind,
+            user,
+            target,
+        } => {
+            let required_cards = match trick_kind {
+                CardKind::SavageAssault => {
+                    vec![CardKind::Slash, CardKind::FireSlash, CardKind::ThunderSlash]
+                }
+                CardKind::ArcheryAttack => vec![CardKind::Jink],
+                _ => Vec::new(),
+            };
+            PromptKind::RespondCard {
+                respond_kind: RespondKind::Respond,
+                required_cards,
+                min_count: 1,
+                max_count: 1,
+                allow_pass: true,
+                nullify_ctx: None,
+                dying_ctx: None,
+                source_seat: Some(user),
+                target_seat: Some(target),
+            }
+        }
+        PendingDecisionKind::SelectAmazingGraceCard => PromptKind::SelectCards {
+            min_count: 1,
+            max_count: 1,
+            allow_pass: false,
+            selectable_cards: remaining_amazing_grace_cards(state),
+            reason: SelectCardsReason::AmazingGrace,
+            is_combinatorial: false,
+        },
+        PendingDecisionKind::RespondDuelSlash { opponent } => PromptKind::RespondCard {
+            respond_kind: RespondKind::Respond,
+            required_cards: vec![CardKind::Slash, CardKind::FireSlash, CardKind::ThunderSlash],
+            min_count: 1,
+            max_count: 1,
+            allow_pass: true,
+            nullify_ctx: None,
+            dying_ctx: None,
+            source_seat: Some(opponent),
+            target_seat: Some(pending.seat),
+        },
+        PendingDecisionKind::RespondCollateralSlash {
+            trick_user,
+            victim_seat,
+        } => PromptKind::RespondCard {
+            respond_kind: RespondKind::Use,
+            required_cards: vec![CardKind::Slash, CardKind::FireSlash, CardKind::ThunderSlash],
+            min_count: 1,
+            max_count: 1,
+            allow_pass: true,
+            nullify_ctx: None,
+            dying_ctx: None,
+            source_seat: Some(trick_user),
+            target_seat: Some(victim_seat),
+        },
         PendingDecisionKind::RespondSlash {
             respond_kind,
             source_seat,
@@ -287,6 +345,39 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
                 is_combinatorial,
             }
         }
+        PendingDecisionKind::FireAttackShow { .. } => PromptKind::SelectCards {
+            min_count: 1,
+            max_count: 1,
+            allow_pass: false,
+            selectable_cards: state.zones.hand(pending.seat).to_vec(),
+            reason: SelectCardsReason::FireAttackShow,
+            is_combinatorial: false,
+        },
+        PendingDecisionKind::FireAttackDiscard { required_suit, .. } => {
+            let selectable_cards: Vec<CardId> = state
+                .zones
+                .hand(pending.seat)
+                .iter()
+                .copied()
+                .filter(|&c| crate::deck::card_def(c).suit == required_suit)
+                .collect();
+            PromptKind::SelectCards {
+                min_count: 1,
+                max_count: 1,
+                allow_pass: true,
+                selectable_cards,
+                reason: SelectCardsReason::FireAttackDiscard,
+                is_combinatorial: false,
+            }
+        }
+        PendingDecisionKind::SelectPindianCard { .. } => PromptKind::SelectCards {
+            min_count: 1,
+            max_count: 1,
+            allow_pass: false,
+            selectable_cards: state.zones.hand(pending.seat).to_vec(),
+            reason: SelectCardsReason::Pindian,
+            is_combinatorial: false,
+        },
     };
 
     Some(Prompt {

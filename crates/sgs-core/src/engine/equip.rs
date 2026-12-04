@@ -13,8 +13,8 @@ use crate::skills::{SkillBucket, SkillId, Timing};
 use crate::state::{
     AxeFrame, AxeStage, BasicEffectFrame, BasicEffectKind, BladeFrame, BladeStage,
     DoubleSwordsFrame, DoubleSwordsStage, EQUIP_SLOT_ALL_MASK, EightDiagramFrame,
-    EightDiagramStage, Frame, GameState, IceSwordFrame, PendingDecision, PendingDecisionKind,
-    RespondSlashFrame, SlashStage, StackEntry,
+    EightDiagramStage, Frame, GameState, IceSwordFrame, MultiTrickStage, PendingDecision,
+    PendingDecisionKind, RespondSlashFrame, SlashStage, StackEntry,
 };
 use crate::types::{
     CardColor, CardId, CardKind, CardPlay, EquipSlot, FixedVec, MoveReason, Seat, Zone,
@@ -577,14 +577,22 @@ fn deliver_eight_diagram_outcome(state: &mut GameState, succeeded: bool) {
         if entry.interrupted {
             continue;
         }
-        if let Frame::Slash(slash) = &mut entry.frame {
-            slash.jinks_used = slash.jinks_used.saturating_add(1);
-            slash.eight_diagram_checked = false;
-            if slash.jinks_used >= slash.jink_required {
-                slash.dodged = true;
-                slash.stage = SlashStage::AfterJink;
+        match &mut entry.frame {
+            Frame::Slash(slash) => {
+                slash.jinks_used = slash.jinks_used.saturating_add(1);
+                slash.eight_diagram_checked = false;
+                if slash.jinks_used >= slash.jink_required {
+                    slash.dodged = true;
+                    slash.stage = SlashStage::AfterJink;
+                }
+                return;
             }
-            return;
+            Frame::MultiTrick(mt) => {
+                mt.target_idx = mt.target_idx.saturating_add(1);
+                mt.stage = MultiTrickStage::TargetConfirmed;
+                return;
+            }
+            _ => {}
         }
     }
 }

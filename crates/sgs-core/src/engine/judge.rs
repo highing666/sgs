@@ -105,9 +105,20 @@ fn deliver_nullify_outcome(state: &mut GameState, outcome: NullifyOutcome) {
         if entry.interrupted {
             continue;
         }
-        if let Frame::DelayedTrick(frame) = &mut entry.frame {
-            frame.nullified = outcome.was_nullified;
-            return;
+        match &mut entry.frame {
+            Frame::DelayedTrick(frame) => {
+                frame.nullified = outcome.was_nullified;
+                return;
+            }
+            Frame::MultiTrick(frame) => {
+                frame.current_target_nullified = outcome.was_nullified;
+                return;
+            }
+            Frame::SingleTrick(frame) => {
+                frame.nullified = outcome.was_nullified;
+                return;
+            }
+            _ => {}
         }
     }
 }

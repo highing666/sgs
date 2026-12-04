@@ -2249,3 +2249,156 @@ fn t1_weapons_12_state_hash_sensitivity_and_copy_compactness_with_weapon_frames(
     let hash_at_blade_select = runner_a.state().state_hash();
     assert_ne!(hash_at_blade_trigger, hash_at_blade_select);
 }
+
+#[test]
+fn t1_weapons_13_cross_feature_ice_sword_blocks_chain_and_spear_works_in_savage_duel_collateral() {
+    // A. IceSword prevents FireSlash damage on Chained Seat 1 -> Seat 1 & Seat 2 stay Chained, 0 DamageDealt!
+    let mut runner = ScenarioBuilder::new(27131)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hp(Seat(2), 4, 4)
+        .seat_chained(Seat(1))
+        .seat_chained(Seat(2))
+        .seat_equip(Seat(0), CardKind::IceSword.into())
+        .seat_hand(Seat(0), &[CardKind::FireSlash.into()])
+        .seat_hand(Seat(1), &[CardKind::Peach.into()])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let fire_slash = runner.state().zones.hand(Seat(0))[0];
+    runner.take_events();
+    runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![fire_slash],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    runner.act(Seat(1), Action::Pass);
+    runner.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::IceSword,
+        },
+    );
+    runner.act(
+        Seat(0),
+        Action::PickZoneCard {
+            pick: ZoneCardPick::Hand {
+                slot: HiddenHandSlot(0),
+            },
+        },
+    );
+    let _ = runner.expect_prompt(Seat(0));
+    assert_eq!(runner.state().players[1].hp, 4);
+    assert_eq!(runner.state().players[2].hp, 4);
+    assert!(runner.state().players[1].chained);
+    assert!(runner.state().players[2].chained);
+    assert!(
+        !runner
+            .events()
+            .iter()
+            .any(|e| matches!(e, GameEvent::DamageDealt { .. }))
+    );
+
+    // B. Spear responds inside real Collateral (Use, colorless penetrates RenwangShield!) and Duel (Respond)!
+    let mut runner = ScenarioBuilder::new(27132)
+        .seat_hp(Seat(2), 4, 4)
+        .seat_equip(Seat(1), CardKind::Spear.into())
+        .seat_equip(Seat(2), CardKind::RenwangShield.into())
+        .seat_hand(
+            Seat(0),
+            &[CardKind::Collateral.into(), CardKind::Duel.into()],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                (CardKind::Peach, Suit::Heart).into(),
+                (CardKind::Alcohol, Suit::Spade).into(),
+                (CardKind::Jink, Suit::Diamond).into(),
+                (CardKind::ExNihilo, Suit::Heart).into(),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let collateral = runner.state().zones.hand(Seat(0))[0];
+    let duel = runner.state().zones.hand(Seat(0))[1];
+    let r1 = runner.state().zones.hand(Seat(1))[0];
+    let b1 = runner.state().zones.hand(Seat(1))[1];
+    let r2 = runner.state().zones.hand(Seat(1))[2];
+    let r3 = runner.state().zones.hand(Seat(1))[3];
+
+    // Collateral forces Seat 1 (holding Spear) to Use Slash on Seat 2 (wearing RenwangShield):
+    // Seat 1 uses Spear (Red + Black = Colorless) -> penetrates RenwangShield -> Seat 2 takes 1 damage!
+    runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![collateral],
+            targets: vec![Seat(1), Seat(2)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let _ = runner.pass_until(|p| {
+        matches!(
+            &p.kind,
+            PromptKind::RespondCard {
+                nullify_ctx: None,
+                ..
+            }
+        )
+    });
+    runner.act(
+        Seat(1),
+        Action::SubmitResponse {
+            cards: vec![r1, b1],
+            as_card: Some(CardKind::Slash),
+            skill_id: Some(SkillId::Spear),
+        },
+    );
+    runner.act(Seat(2), Action::Pass); // Jink window (RenwangShield bypassed by Colorless Spear Slash!)
+    let _ = runner.expect_prompt(Seat(0));
+    assert_eq!(runner.state().players[2].hp, 3);
+    assert!(
+        runner
+            .state()
+            .zones
+            .equip(Seat(1), EquipSlot::Weapon)
+            .is_some()
+    );
+
+    // Duel on Seat 1: Seat 1 responds via Spear (2 hand cards) -> bounces back to Seat 0 -> Seat 0 passes -> Seat 0 takes 1 damage!
+    runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![duel],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let _ = runner.pass_until(|p| {
+        matches!(
+            &p.kind,
+            PromptKind::RespondCard {
+                nullify_ctx: None,
+                ..
+            }
+        )
+    });
+    runner.act(
+        Seat(1),
+        Action::SubmitResponse {
+            cards: vec![r2, r3],
+            as_card: Some(CardKind::Slash),
+            skill_id: Some(SkillId::Spear),
+        },
+    );
+    let hp0_before = runner.state().players[0].hp;
+    runner.act(Seat(0), Action::Pass);
+    let _ = runner.expect_prompt(Seat(0));
+    assert_eq!(runner.state().players[0].hp, hp0_before - 1);
+}

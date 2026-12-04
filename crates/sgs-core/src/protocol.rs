@@ -251,13 +251,14 @@ pub struct DyingContext {
     pub allow_alcohol: bool,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 pub enum ChooseZoneReason {
     Snatch,
     Dismantlement,
     IceSword,
     KylinBow,
+    #[default]
     SkillPick,
 }
 
@@ -270,6 +271,7 @@ pub enum SelectCardsReason {
     FireAttackDiscard,
     AxeForceHit,
     DoubleSwordsDiscard,
+    AmazingGrace,
     SkillDiscard,
 }
 
