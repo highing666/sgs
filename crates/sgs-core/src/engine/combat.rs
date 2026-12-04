@@ -336,6 +336,33 @@ pub fn push_damage(
     })));
 }
 
+/// Push a chain-propagated elemental `DamageFrame` (`is_chained_propagation = true`,
+/// `ignore_armor = false`, so each propagated target runs its own independent armor/damage modifiers).
+pub(crate) fn push_propagated_damage(
+    state: &mut GameState,
+    source: Option<Seat>,
+    target: Seat,
+    amount: u8,
+    element: DamageElement,
+    from_card: Option<CardPlay>,
+) {
+    if amount == 0 || !state.players[target.index()].alive {
+        return;
+    }
+    state.stack.push(StackEntry::new(Frame::Damage(DamageFrame {
+        source,
+        target,
+        amount,
+        element,
+        stage: DamageStage::BeforeDamage,
+        prevented: false,
+        ignore_armor: false,
+        is_chained_propagation: true,
+        was_chained_origin: false,
+        from_card,
+    })));
+}
+
 /// Push a `LoseHpFrame` onto the continuation stack (strictly bypasses all Damage modifiers,
 /// prevention, hurt triggers, and elemental chain conduction).
 pub fn push_lose_hp(state: &mut GameState, target: Seat, amount: u8) {
@@ -1038,6 +1065,11 @@ pub(crate) fn step_basic_effect<S: EventSink>(state: &mut GameState, sink: &mut 
                 state.players[frame.actor.index()].drunk = true;
             }
         }
+        BasicEffectKind::Draw { count } => {
+            if state.players[frame.target.index()].alive {
+                push_draw_cards(state, frame.target, count, sink);
+            }
+        }
     }
 
     push_processing_cards_to_discard(state, frame.cards.as_slice());
@@ -1118,6 +1150,20 @@ pub(crate) fn step_damage<S: EventSink>(state: &mut GameState, sink: &mut S) {
                 })));
         }
         DamageStage::ApplyHp => {
+            // Elemental (Fire/Thunder) damage hitting a Chained seat immediately unchains it
+            // at the exact moment HP is deducted (before DamageDealt / Dying / AfterDamaged).
+            let is_elemental =
+                matches!(frame.element, DamageElement::Fire | DamageElement::Thunder);
+            if is_elemental && state.players[target.index()].chained {
+                state.players[target.index()].chained = false;
+                sink.emit(GameEvent::PlayerChainedChanged {
+                    seat: target,
+                    chained: false,
+                });
+                if !frame.is_chained_propagation {
+                    frame.was_chained_origin = true;
+                }
+            }
             state.players[target.index()].hp -= frame.amount as i8;
             sink.emit(GameEvent::DamageDealt {
                 source: frame.source,
@@ -1153,9 +1199,21 @@ pub(crate) fn step_damage<S: EventSink>(state: &mut GameState, sink: &mut S) {
             }
         }
         DamageStage::ChainPropagate => {
-            // M1-5 iron-chain conduction plugs in here using `frame.was_chained_origin`,
-            // `frame.amount`, `frame.element`, and `frame.source`.
+            let should_propagate = frame.was_chained_origin
+                && !frame.is_chained_propagation
+                && !frame.prevented
+                && frame.amount > 0
+                && matches!(frame.element, DamageElement::Fire | DamageElement::Thunder);
+            let source = frame.source;
+            let amount = frame.amount;
+            let element = frame.element;
+            let from_card = frame.from_card;
             state.stack.pop();
+            if should_propagate {
+                crate::engine::tricks_multi::push_chain_propagate(
+                    state, source, amount, element, from_card,
+                );
+            }
         }
     }
 }

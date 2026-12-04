@@ -270,6 +270,7 @@ pub enum SelectCardsReason {
     FireAttackDiscard,
     AxeForceHit,
     DoubleSwordsDiscard,
+    AmazingGrace,
     SkillDiscard,
 }
 

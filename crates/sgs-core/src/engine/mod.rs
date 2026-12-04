@@ -25,11 +25,13 @@ use crate::view::{build_blind_hand_slots, current_prompt, resolve_blind_hand_slo
 pub use combat::{push_damage, push_lose_hp, push_slash};
 pub use judge::{apply_judge_retrial, push_judge, push_nullify_window};
 pub use movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
+pub use tricks_multi::{apply_iron_chain_recast, push_multi_trick};
 
 /// Pure uncached computation of all playable cards for `seat` during `Phase::Play`.
 pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<PlayableCardHint> {
     let mut hints = combat::compute_playable_basic_cards(state, seat);
     hints.extend(judge::compute_playable_delayed_tricks(state, seat));
+    hints.extend(tricks_multi::compute_playable_multi_tricks(state, seat));
     hints
 }
 
@@ -42,16 +44,15 @@ fn validate_play_phase_use_card(
     recast: bool,
     skill_id: Option<crate::SkillId>,
 ) -> Result<(), ActionError> {
-    if !recast
-        && skill_id.is_none()
-        && cards.len() == 1
-        && state.zones.zone_of(cards[0]) == Zone::Hand(actor)
+    if skill_id.is_none() && cards.len() == 1 && state.zones.zone_of(cards[0]) == Zone::Hand(actor)
     {
         let def = card_def(cards[0]);
-        if matches!(
-            def.kind,
-            CardKind::Indulgence | CardKind::SupplyShortage | CardKind::Lightning
-        ) {
+        if !recast
+            && matches!(
+                def.kind,
+                CardKind::Indulgence | CardKind::SupplyShortage | CardKind::Lightning
+            )
+        {
             if let Some(k) = as_card
                 && k != def.kind
             {
@@ -62,6 +63,11 @@ fn validate_play_phase_use_card(
             }
             return judge::validate_play_phase_delayed_trick(state, actor, cards[0], targets);
         }
+        if tricks_multi::is_multi_trick_kind(def.kind) {
+            return tricks_multi::validate_play_phase_multi_trick(
+                state, actor, cards[0], targets, as_card, recast,
+            );
+        }
     }
     combat::validate_play_phase_use_card(state, actor, cards, targets, as_card, recast, skill_id)
 }
@@ -71,6 +77,7 @@ fn apply_play_phase_use_card<S: EventSink>(
     actor: Seat,
     cards: Vec<CardId>,
     targets: Vec<Seat>,
+    recast: bool,
     sink: &mut S,
 ) {
     let kind = card_def(cards[0]).kind;
@@ -79,6 +86,8 @@ fn apply_play_phase_use_card<S: EventSink>(
         CardKind::Indulgence | CardKind::SupplyShortage | CardKind::Lightning
     ) {
         judge::apply_play_phase_delayed_trick(state, actor, cards[0], &targets, sink);
+    } else if tricks_multi::is_multi_trick_kind(kind) {
+        tricks_multi::apply_play_phase_multi_trick(state, actor, cards[0], &targets, recast, sink);
     } else {
         combat::apply_play_phase_use_card(state, actor, cards, targets, sink);
     }
@@ -227,6 +236,14 @@ pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                 }
             }
             Frame::DelayedTrick(_) => judge::step_delayed_trick(state, sink),
+            Frame::MultiTrick(_) => {
+                if tricks_multi::step_multi_trick(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::ChainPropagate(_) => tricks_multi::step_chain_propagate(state),
         }
     }
 }
@@ -421,6 +438,24 @@ fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S
             combat::cleanup_processing_cards_raw(state, &[f.card_id], sink);
             sink.emit(GameEvent::CascadeCleanupExecuted {
                 frame_label: "delayed_trick".to_owned(),
+            });
+        }
+        Frame::MultiTrick(f) => {
+            let mut to_flush = Vec::new();
+            for &c in f.amazing_grace_pool.iter() {
+                to_flush.push(c);
+            }
+            for &c in f.card_play.cards.iter() {
+                to_flush.push(c);
+            }
+            combat::cleanup_processing_cards_raw(state, &to_flush, sink);
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "multi_trick".to_owned(),
+            });
+        }
+        Frame::ChainPropagate(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "chain_propagate".to_owned(),
             });
         }
     }
@@ -694,6 +729,15 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
     match &prompt.kind {
         PromptKind::PlayPhase { playable_cards, .. } => {
             for hint in playable_cards {
+                if hint.can_recast {
+                    out.push(Action::UseCard {
+                        cards: vec![hint.card_id],
+                        targets: Vec::new(),
+                        as_card: None,
+                        recast: true,
+                        skill_id: None,
+                    });
+                }
                 if hint.min_targets == 0 && hint.max_targets == 0 {
                     out.push(Action::UseCard {
                         cards: vec![hint.card_id],
@@ -711,6 +755,19 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
                             recast: false,
                             skill_id: None,
                         });
+                    }
+                    if hint.max_targets >= 2 {
+                        for i in 0..hint.valid_targets.len() {
+                            for j in (i + 1)..hint.valid_targets.len() {
+                                out.push(Action::UseCard {
+                                    cards: vec![hint.card_id],
+                                    targets: vec![hint.valid_targets[i], hint.valid_targets[j]],
+                                    as_card: None,
+                                    recast: false,
+                                    skill_id: None,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -914,9 +971,17 @@ pub fn apply_action<S: EventSink>(
                 frame.stage = PhaseStage::Exit;
             }
         }
-        (PendingDecisionKind::PlayPhase, Action::UseCard { cards, targets, .. }) => {
+        (
+            PendingDecisionKind::PlayPhase,
+            Action::UseCard {
+                cards,
+                targets,
+                recast,
+                ..
+            },
+        ) => {
             state.pending = PendingDecision::default();
-            apply_play_phase_use_card(state, actor, cards, targets, sink);
+            apply_play_phase_use_card(state, actor, cards, targets, recast, sink);
         }
         (PendingDecisionKind::RespondSlashJink { target, .. }, Action::Pass) => {
             state.pending = PendingDecision::default();
@@ -944,6 +1009,23 @@ pub fn apply_action<S: EventSink>(
         (PendingDecisionKind::RespondNullify { .. }, Action::SubmitResponse { cards, .. }) => {
             state.pending = PendingDecision::default();
             judge::apply_nullify_response(state, actor, Some(cards), sink);
+        }
+        (PendingDecisionKind::RespondMultiTrick { target, .. }, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            tricks_multi::apply_multi_trick_response(state, target, None, sink);
+        }
+        (
+            PendingDecisionKind::RespondMultiTrick { target, .. },
+            Action::SubmitResponse { cards, .. },
+        ) => {
+            state.pending = PendingDecision::default();
+            tricks_multi::apply_multi_trick_response(state, target, Some(cards), sink);
+        }
+        (PendingDecisionKind::SelectAmazingGraceCard, Action::ConfirmCards { cards }) => {
+            state.pending = PendingDecision::default();
+            if let Some(&chosen) = cards.first() {
+                tricks_multi::apply_amazing_grace_pick(state, actor, chosen);
+            }
         }
         (PendingDecisionKind::SelectRetrialCard { .. }, Action::Pass) => {
             state.pending = PendingDecision::default();
