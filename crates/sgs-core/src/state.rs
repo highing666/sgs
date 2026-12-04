@@ -1,5 +1,5 @@
 use crate::deck::{card_def, general_def};
-use crate::protocol::ChooseZoneReason;
+use crate::protocol::{ChooseZoneReason, RespondKind};
 use crate::rng::{GameRng, StableHasher};
 use crate::skills::{SkillBucket, SkillId, Timing};
 use crate::types::{
@@ -478,6 +478,7 @@ pub enum MoveStage {
     BeforeTrigger,
     ExecuteMove,
     AfterTrigger,
+    Cleanup,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -566,6 +567,7 @@ pub struct SlashFrame {
     pub jinks_used: u8,
     pub dodged: bool,
     pub cancel_current_target: bool,
+    pub eight_diagram_checked: bool,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -748,6 +750,33 @@ pub struct DelayedTrickFrame {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum EightDiagramStage {
+    #[default]
+    AskTrigger,
+    Resolve,
+}
+
+/// Reusable continuation frame for optional `EightDiagram` armor trigger (`Use` or `Respond` Jink).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EightDiagramFrame {
+    pub seat: Seat,
+    pub respond_kind: RespondKind,
+    pub stage: EightDiagramStage,
+    pub judge_result: Option<JudgeResult>,
+}
+
+impl Default for EightDiagramFrame {
+    fn default() -> Self {
+        Self {
+            seat: Seat(0),
+            respond_kind: RespondKind::Use,
+            stage: EightDiagramStage::AskTrigger,
+            judge_result: None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum SingleTrickStage {
     #[default]
     CardUsing,
@@ -836,6 +865,7 @@ pub enum Frame {
     Judge(JudgeFrame),
     Retrial(RetrialFrame),
     DelayedTrick(DelayedTrickFrame),
+    EightDiagram(EightDiagramFrame),
     SingleTrick(SingleTrickFrame),
     Pindian(PindianFrame),
 }
@@ -987,6 +1017,7 @@ impl StackEntry {
                 h.write_u8(f.jinks_used);
                 h.write_bool(f.dodged);
                 h.write_bool(f.cancel_current_target);
+                h.write_bool(f.eight_diagram_checked);
             }
             Frame::BasicEffect(f) => {
                 h.write_u8(8);
@@ -1132,8 +1163,23 @@ impl StackEntry {
                     None => h.write_u8(0),
                 }
             }
-            Frame::SingleTrick(f) => {
+            Frame::EightDiagram(f) => {
                 h.write_u8(17);
+                h.write_u8(f.seat.0);
+                h.write_u8(f.respond_kind as u8);
+                h.write_u8(f.stage as u8);
+                match f.judge_result {
+                    Some(r) => {
+                        h.write_u8(1);
+                        h.write_u8(r.card_id.0);
+                        h.write_u8(r.suit as u8);
+                        h.write_u8(r.rank.0);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+            Frame::SingleTrick(f) => {
+                h.write_u8(18);
                 h.write_u8(f.user.0);
                 h.write_u8(f.target.0);
                 match f.secondary_target {
@@ -1174,7 +1220,7 @@ impl StackEntry {
                 h.write_u8(f.duel_slashes_required_by_user);
             }
             Frame::Pindian(f) => {
-                h.write_u8(18);
+                h.write_u8(19);
                 h.write_u8(f.initiator.0);
                 h.write_u8(f.target.0);
                 match f.initiator_card {
@@ -1508,6 +1554,8 @@ pub struct GameState {
     pub last_judge_result: Option<JudgeResult>,
     /// Outcome of the most recently resolved `PindianFrame` window.
     pub last_pindian_result: Option<PindianOutcome>,
+    /// Outcome of the most recently resolved `EightDiagramFrame` (`Some(true)` = virtual Jink succeeded).
+    pub last_eight_diagram_succeeded: Option<bool>,
 }
 
 impl GameState {
@@ -1650,6 +1698,13 @@ impl GameState {
                 h.write_u8(p.target_card.0);
                 h.write_u8(p.target_rank.0);
                 h.write_bool(p.initiator_won);
+            }
+            None => h.write_u8(0),
+        }
+        match self.last_eight_diagram_succeeded {
+            Some(v) => {
+                h.write_u8(1);
+                h.write_bool(v);
             }
             None => h.write_u8(0),
         }

@@ -127,6 +127,7 @@ impl ScenarioBuilder {
             last_nullify_outcome: None,
             last_judge_result: None,
             last_pindian_result: None,
+            last_eight_diagram_succeeded: None,
         };
 
         Self {
