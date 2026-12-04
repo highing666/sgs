@@ -13,7 +13,7 @@ pub mod types;
 pub mod view;
 
 pub use deck::{CardDef, DECK_CARDS, GENERALS, GeneralDef, card_def, general_def};
-pub use determinize::{HandNegEvidence, determinize};
+pub use determinize::{HandNegEvidence, MIN_NEG_EVIDENCE_WEIGHT, SeatHandEvidence, determinize};
 pub use engine::{
     apply_action, interrupt_to_boundary, legal_actions, push_choose_zone_card, push_draw_cards,
     push_move_cards, reshuffle_discard_into_draw_pile, step_until_decision, validate_action,
@@ -28,7 +28,8 @@ pub use protocol::{
     ZoneCardPick,
 };
 pub use replay::{
-    CheckpointHash, ENGINE_VERSION, RULESET_ID, RecordedAction, Replay, ReplayError, ReplayTrace,
+    CheckpointHash, ENGINE_VERSION, RULESET_ID, RecordedAction, Replay, ReplayError,
+    ReplayRecorder, ReplayTrace,
 };
 pub use rng::{GameRng, StableHasher};
 pub use scenario::{CardSpec, ScenarioBuilder, ScenarioRunner};

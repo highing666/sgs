@@ -12,4 +12,5 @@ ts-rs = ["dep:ts-rs"]
 rand_chacha.workspace = true
 rand_core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 ts-rs = { workspace = true, optional = true }

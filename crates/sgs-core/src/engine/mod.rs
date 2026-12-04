@@ -95,6 +95,13 @@ pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) ->
         }
 
         match top.frame {
+            Frame::Draft(_) => {
+                if draft::step_draft(state)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
             Frame::Turn(_) => turn::step_turn(state, sink),
             Frame::Phase(_) => {
                 if turn::step_phase(state, sink)
@@ -193,6 +200,11 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
 /// Panic-free LIFO `Cleanup` executed when unwinding interrupted frames (ADR-0004).
 fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S) {
     match frame {
+        Frame::Draft(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "draft".to_owned(),
+            });
+        }
         Frame::MoveCards(f) => {
             state.free_move_batch(f.batch_idx);
             sink.emit(GameEvent::CascadeCleanupExecuted {
@@ -615,6 +627,13 @@ pub fn apply_action<S: EventSink>(
     state.frame_seq += 1;
 
     match (state.pending.kind, action) {
+        (
+            PendingDecisionKind::DraftLord { .. } | PendingDecisionKind::DraftOther { .. },
+            Action::PickGeneral { general_id },
+        ) => {
+            state.pending = PendingDecision::default();
+            draft::apply_draft_pick(state, actor, general_id, sink);
+        }
         (PendingDecisionKind::PlayPhase, Action::EndPlayPhase) => {
             state.pending = PendingDecision::default();
             if let Some(top) = state.stack.last_mut()

@@ -5,13 +5,33 @@ use sgs_core::engine::{
 use sgs_core::state::{CleanupBarrierFrame, Frame, StackEntry};
 use sgs_core::{
     Action, ActionError, CardId, GameEvent, GameState, HiddenHandSlot, MatchConfig, MatchResult,
-    MoveReason, NoopSink, Phase, PromptKind, RecordingSink, Seat, SkillId, SpecialPileKind,
-    StepOutcome, Timing, Zone, ZoneCardPick, verify_zero_leakage,
+    MatchStatus, MoveReason, NoopSink, Phase, PromptKind, RecordingSink, Seat, SkillId,
+    SpecialPileKind, StepOutcome, Timing, Zone, ZoneCardPick, verify_zero_leakage,
 };
+
+fn new_post_draft_match(seed: u64) -> GameState {
+    let mut state = GameState::new_match(MatchConfig::standard_eight_player(), seed);
+    let mut sink = NoopSink;
+    while state.status == MatchStatus::Drafting {
+        let prompt = match step_until_decision(&mut state, &mut sink) {
+            StepOutcome::NeedDecision(p) => p,
+            other => panic!("expected draft prompt, got {other:?}"),
+        };
+        let general_id = match prompt.kind {
+            PromptKind::DraftLord { candidates } | PromptKind::DraftOther { candidates, .. } => {
+                candidates[0]
+            }
+            other => panic!("unexpected prompt during draft: {other:?}"),
+        };
+        apply_action(&mut state, Action::PickGeneral { general_id }, &mut sink)
+            .expect("draft pick");
+    }
+    state
+}
 
 #[test]
 fn six_phase_turn_loop_draws_two_and_enforces_atomic_discard_validation() {
-    let mut state = GameState::new_match(MatchConfig::standard_eight_player(), 101);
+    let mut state = new_post_draft_match(101);
     // Give seat 0 hp = 3 so after starting with 4 cards + drawing 2 = 6 cards, must discard 3.
     state.players[0].hp = 3;
     state.players[0].max_hp = 3;
@@ -132,7 +152,7 @@ fn six_phase_turn_loop_draws_two_and_enforces_atomic_discard_validation() {
 
 #[test]
 fn turned_over_seat_skips_entire_turn_and_flips_face_up() {
-    let mut state = GameState::new_match(MatchConfig::standard_eight_player(), 202);
+    let mut state = new_post_draft_match(202);
     state.players[0].turned_over = true;
     let initial_hand_0 = state.zones.hand(Seat(0)).len();
 
@@ -168,6 +188,17 @@ fn safety_valve_ends_match_as_draw_by_turn_limit_at_200_turns() {
                 break;
             }
             StepOutcome::NeedDecision(prompt) => match prompt.kind {
+                PromptKind::DraftLord { candidates }
+                | PromptKind::DraftOther { candidates, .. } => {
+                    apply_action(
+                        &mut state,
+                        Action::PickGeneral {
+                            general_id: candidates[0],
+                        },
+                        &mut noop,
+                    )
+                    .unwrap();
+                }
                 PromptKind::PlayPhase { .. } => {
                     apply_action(&mut state, Action::EndPlayPhase, &mut noop).unwrap();
                 }
@@ -190,7 +221,7 @@ fn safety_valve_ends_match_as_draw_by_turn_limit_at_200_turns() {
 
 #[test]
 fn before_cards_move_interception_revalidates_each_card_without_duplication() {
-    let mut state = GameState::new_match(MatchConfig::standard_eight_player(), 404);
+    let mut state = new_post_draft_match(404);
     // Attach locked BeforeCardsMove interceptor on Seat 1
     state.players[1]
         .extra_skills
@@ -222,7 +253,7 @@ fn before_cards_move_interception_revalidates_each_card_without_duplication() {
 
 #[test]
 fn draw_reshuffles_discard_pile_deterministically_and_skips_when_both_empty() {
-    let mut state_a = GameState::new_match(MatchConfig::standard_eight_player(), 505);
+    let mut state_a = new_post_draft_match(505);
     // Move all but 1 card from draw pile: 4 to discard pile, rest to Seat 7 hand
     let all_draw: Vec<CardId> = state_a.zones.draw_pile.iter().copied().collect();
     let keep_top = all_draw[0];
@@ -256,7 +287,7 @@ fn draw_reshuffles_discard_pile_deterministically_and_skips_when_both_empty() {
     assert!(state_a.verify_invariants().is_ok());
 
     // Now test both draw_pile and discard_pile empty: safe skip without panic
-    let mut empty_state = GameState::new_match(MatchConfig::standard_eight_player(), 506);
+    let mut empty_state = new_post_draft_match(506);
     let draw_cards: Vec<CardId> = empty_state.zones.draw_pile.iter().copied().collect();
     for c in draw_cards {
         empty_state.force_place_card_for_setup(c, Zone::Hand(Seat(7)));
@@ -282,7 +313,7 @@ fn draw_reshuffles_discard_pile_deterministically_and_skips_when_both_empty() {
 
 #[test]
 fn three_stage_trigger_window_orders_buckets_and_seat_order_and_reevaluates_optional_skills() {
-    let mut state = GameState::new_match(MatchConfig::standard_eight_player(), 606);
+    let mut state = new_post_draft_match(606);
     // Seat 0: Locked General + 2 Optional General + Optional Rule
     state.players[0]
         .extra_skills
@@ -390,7 +421,7 @@ fn three_stage_trigger_window_orders_buckets_and_seat_order_and_reevaluates_opti
 
 #[test]
 fn choose_zone_card_blind_pick_resolves_hidden_slot_and_moves_card() {
-    let mut state = GameState::new_match(MatchConfig::standard_eight_player(), 707);
+    let mut state = new_post_draft_match(707);
     let mut sink = RecordingSink::new();
     // Advance to Seat 0 PlayPhase
     let _ = step_until_decision(&mut state, &mut sink);
@@ -445,7 +476,7 @@ fn choose_zone_card_blind_pick_resolves_hidden_slot_and_moves_card() {
 
 #[test]
 fn lifo_cleanup_cascade_interruption_flushes_processing_and_special_pile_without_panic() {
-    let mut state = GameState::new_match(MatchConfig::standard_eight_player(), 808);
+    let mut state = new_post_draft_match(808);
     let proc_card = state.zones.draw_pile.as_slice()[0];
     let qx_card = state.zones.draw_pile.as_slice()[1];
     state.force_place_card_for_setup(proc_card, Zone::ProcessingZone);

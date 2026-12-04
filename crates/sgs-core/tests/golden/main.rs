@@ -1,1 +1,2 @@
+mod tier3_draft_determinize_replay;
 mod tier3_engine_invariants;
