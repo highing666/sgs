@@ -107,6 +107,14 @@ pub enum SkillId {
     HookOptionalEquipPrepare = 104,
     /// Optional Rule-bucket hook on `PhasePrepareStart`: draws 1 card when chosen.
     HookOptionalRulePrepare = 105,
+    /// Locked General-bucket hook on `BeforeDamage`: prevents incoming Damage to this seat.
+    HookBeforeDamagePrevent = 106,
+    /// Locked General-bucket hook on `DamageModify`: increases incoming Damage to this seat by +1.
+    HookDamageModifyPlusOne = 107,
+    /// Locked General-bucket hook on `Damaged`: draws 1 card after this seat takes Damage.
+    HookDamagedDrawOne = 108,
+    /// Locked General-bucket hook on `BeforeDeath`: captures dead seat's cards before DeathDiscard.
+    HookBeforeDeathCaptureAll = 109,
 }
 
 /// Declarative metadata for a static `SkillId`.
@@ -316,6 +324,38 @@ pub const fn skill_meta(id: SkillId) -> SkillMeta {
             TimingMask::EMPTY.with(Timing::PhasePrepareStart),
             SkillBucket::Rule,
             false,
+            false,
+            false,
+        ),
+        SkillId::HookBeforeDamagePrevent => meta(
+            id,
+            TimingMask::EMPTY.with(Timing::BeforeDamage),
+            SkillBucket::General,
+            true,
+            false,
+            false,
+        ),
+        SkillId::HookDamageModifyPlusOne => meta(
+            id,
+            TimingMask::EMPTY.with(Timing::DamageModify),
+            SkillBucket::General,
+            true,
+            false,
+            false,
+        ),
+        SkillId::HookDamagedDrawOne => meta(
+            id,
+            TimingMask::EMPTY.with(Timing::Damaged),
+            SkillBucket::General,
+            true,
+            false,
+            false,
+        ),
+        SkillId::HookBeforeDeathCaptureAll => meta(
+            id,
+            TimingMask::EMPTY.with(Timing::BeforeDeath),
+            SkillBucket::General,
+            true,
             false,
             false,
         ),

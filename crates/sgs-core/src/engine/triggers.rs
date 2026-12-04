@@ -1,10 +1,11 @@
-use crate::engine::movement::push_draw_cards;
+use crate::engine::combat::{active_damage_frame, active_damage_frame_mut, active_death_frame};
+use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::events::{EventSink, GameEvent};
 use crate::skills::{SkillBucket, SkillId, Timing, skill_meta};
 use crate::state::{
     Frame, GameState, PendingDecision, PendingDecisionKind, TriggerStage, TriggerWindowFrame,
 };
-use crate::types::{FixedVec, MoveReason, SEAT_COUNT, Seat, Zone};
+use crate::types::{CardId, CardKind, EquipSlot, FixedVec, MoveReason, SEAT_COUNT, Seat, Zone};
 
 /// Collect matching active skills for `(seat, timing, bucket)` that have not yet been resolved
 /// in this `(bucket, seat)` scan. Respects `skills_sealed_until_turn_end` (seals non-locked General skills).
@@ -65,6 +66,21 @@ fn skill_condition_met(
         | SkillId::HookOptionalGeneralPrepareAlt
         | SkillId::HookOptionalEquipPrepare
         | SkillId::HookOptionalRulePrepare => true,
+        SkillId::HookBeforeDamagePrevent | SkillId::HookDamageModifyPlusOne => {
+            active_damage_frame(state)
+                .is_some_and(|dmg| !dmg.prevented && dmg.amount > 0 && dmg.target == seat)
+        }
+        SkillId::HookDamagedDrawOne => {
+            active_damage_frame(state).is_some_and(|dmg| dmg.target == seat)
+        }
+        SkillId::HookBeforeDeathCaptureAll => active_death_frame(state).is_some_and(|death| {
+            death.dead_seat != seat
+                && (!state.zones.hand(death.dead_seat).is_empty()
+                    || EquipSlot::ALL
+                        .iter()
+                        .any(|&slot| state.zones.equip(death.dead_seat, slot).is_some())
+                    || !state.zones.judge_zone(death.dead_seat).is_empty())
+        }),
         _ => false,
     }
 }
@@ -110,8 +126,39 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
         | SkillId::HookOptionalGeneralPrepare
         | SkillId::HookOptionalGeneralPrepareAlt
         | SkillId::HookOptionalEquipPrepare
-        | SkillId::HookOptionalRulePrepare => {
+        | SkillId::HookOptionalRulePrepare
+        | SkillId::HookDamagedDrawOne => {
             push_draw_cards(state, seat, 1, sink);
+        }
+        SkillId::HookBeforeDamagePrevent => {
+            if let Some(dmg) = active_damage_frame_mut(state) {
+                dmg.prevented = true;
+            }
+        }
+        SkillId::HookDamageModifyPlusOne => {
+            if let Some(dmg) = active_damage_frame_mut(state) {
+                dmg.amount = dmg.amount.saturating_add(1);
+            }
+        }
+        SkillId::HookBeforeDeathCaptureAll => {
+            if let Some(death) = active_death_frame(state) {
+                let dead_seat = death.dead_seat;
+                let mut moves: Vec<(CardId, Zone, Option<CardKind>)> = Vec::new();
+                for &c in state.zones.hand(dead_seat) {
+                    moves.push((c, Zone::Hand(seat), None));
+                }
+                for slot in EquipSlot::ALL {
+                    if let Some(c) = state.zones.equip(dead_seat, slot) {
+                        moves.push((c, Zone::Hand(seat), None));
+                    }
+                }
+                for jc in state.zones.judge_zone(dead_seat) {
+                    moves.push((jc.card_id, Zone::Hand(seat), None));
+                }
+                if !moves.is_empty() {
+                    push_move_cards(state, &moves, MoveReason::Obtain, Some(seat));
+                }
+            }
         }
         _ => {}
     }

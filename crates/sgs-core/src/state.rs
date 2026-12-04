@@ -2,9 +2,9 @@ use crate::deck::{card_def, general_def};
 use crate::rng::{GameRng, StableHasher};
 use crate::skills::{SkillBucket, SkillId, Timing};
 use crate::types::{
-    CARD_COUNT, CardId, CardKind, CardMask, EquipSlot, FixedVec, Gender, GeneralId, JudgeCard,
-    Kingdom, MatchConfig, MatchResult, MatchStatus, MoveReason, Phase, PromptId, Role, SEAT_COUNT,
-    Seat, SpecialPileKind, Zone,
+    CARD_COUNT, CardId, CardKind, CardMask, CardPlay, DamageElement, EquipSlot, FixedVec, Gender,
+    GeneralId, JudgeCard, Kingdom, MatchConfig, MatchResult, MatchStatus, MoveReason, Phase,
+    PromptId, Role, SEAT_COUNT, Seat, SpecialPileKind, Zone,
 };
 
 pub const CONTINUATION_STACK_CAP: usize = 64;
@@ -483,6 +483,129 @@ pub struct CleanupBarrierFrame {
     pub return_qianxun_seat: Option<Seat>,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SlashStage {
+    #[default]
+    MoveToProcessing,
+    TargetSpecified,
+    TargetConfirmed,
+    AwaitJink,
+    AfterJink,
+    Cleanup,
+}
+
+/// Explicit continuation frame for Normal / Fire / Thunder Slash resolution.
+/// Pre-wired with `drunk_bonus`, `ignore_armor`, `is_followup`, `jink_required`, and multi-target
+/// fields so M1-6/M1-7 weapons & armors and M2 skills plug in cleanly.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlashFrame {
+    pub user: Seat,
+    pub targets: FixedVec<Seat, 8>,
+    pub target_idx: u8,
+    pub card_play: CardPlay,
+    pub stage: SlashStage,
+    pub drunk_bonus: bool,
+    pub ignore_armor: bool,
+    pub is_followup: bool,
+    pub jink_required: u8,
+    pub jinks_used: u8,
+    pub dodged: bool,
+    pub cancel_current_target: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum BasicEffectKind {
+    #[default]
+    CleanupOnly,
+    Heal {
+        amount: u8,
+    },
+    DrinkDrunk,
+}
+
+/// Lightweight continuation frame for resolving Peach, Alcohol, or post-ProcessingZone card cleanup.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BasicEffectFrame {
+    pub actor: Seat,
+    pub target: Seat,
+    pub kind: BasicEffectKind,
+    pub cards: FixedVec<CardId, 4>,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum DamageStage {
+    #[default]
+    BeforeDamage,
+    Modify,
+    Taken,
+    ApplyHp,
+    AfterDamaged,
+    ChainPropagate,
+}
+
+/// Explicit continuation frame for the `Damage` pipeline (distinct from `LoseHp`).
+/// Pre-wired with `prevented`, `ignore_armor`, `is_chained_propagation`, `was_chained_origin`,
+/// and `from_card` hooks for M1-5 iron-chain conduction and M1-6/M1-7 equipment modifiers.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DamageFrame {
+    pub source: Option<Seat>,
+    pub target: Seat,
+    pub amount: u8,
+    pub element: DamageElement,
+    pub stage: DamageStage,
+    pub prevented: bool,
+    pub ignore_armor: bool,
+    pub is_chained_propagation: bool,
+    pub was_chained_origin: bool,
+    pub from_card: Option<CardPlay>,
+}
+
+/// Explicit continuation frame for `LoseHp` (bypasses all `Damage` prevention/modifiers/chain/hurt timings).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoseHpFrame {
+    pub target: Seat,
+    pub amount: u8,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum DyingStage {
+    #[default]
+    Enter,
+    AskNext,
+}
+
+/// Explicit continuation frame for sequential `Seat Order` Dying rescue with single-seat consecutive rescue.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DyingFrame {
+    pub dying_seat: Seat,
+    pub damage_source: Option<Seat>,
+    pub origin_seat: Seat,
+    pub seat_offset: u8,
+    pub stage: DyingStage,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum DeathStage {
+    #[default]
+    RevealAndCheckWin,
+    BeforeDeathHook,
+    DiscardDeadCards,
+    AfterDeathHook,
+    RewardsAndPenalties,
+    LordPenaltyDiscard,
+    Finalize,
+}
+
+/// Explicit continuation frame for Death resolution:
+/// Role reveal -> Win priority check -> BeforeDeath hooks -> Discard all dead seat cards ->
+/// AfterDeath hooks -> Kill rewards / Lord penalty -> Active-turn LIFO cascade interruption.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeathFrame {
+    pub dead_seat: Seat,
+    pub killer: Option<Seat>,
+    pub stage: DeathStage,
+}
+
 /// Explicit continuation stack frame (ADR-0004: pure data, `Copy`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
@@ -492,6 +615,12 @@ pub enum Frame {
     TriggerWindow(TriggerWindowFrame),
     ChooseZoneCard(ChooseZoneCardFrame),
     CleanupBarrier(CleanupBarrierFrame),
+    Slash(SlashFrame),
+    BasicEffect(BasicEffectFrame),
+    Damage(DamageFrame),
+    LoseHp(LoseHpFrame),
+    Dying(DyingFrame),
+    Death(DeathFrame),
 }
 
 impl Default for Frame {
@@ -599,7 +728,128 @@ impl StackEntry {
                     None => h.write_u8(0),
                 }
             }
+            Frame::Slash(f) => {
+                h.write_u8(7);
+                h.write_u8(f.user.0);
+                h.write_u8(f.targets.len() as u8);
+                for &t in f.targets.iter() {
+                    h.write_u8(t.0);
+                }
+                h.write_u8(f.target_idx);
+                hash_card_play(&f.card_play, h);
+                h.write_u8(f.stage as u8);
+                h.write_bool(f.drunk_bonus);
+                h.write_bool(f.ignore_armor);
+                h.write_bool(f.is_followup);
+                h.write_u8(f.jink_required);
+                h.write_u8(f.jinks_used);
+                h.write_bool(f.dodged);
+                h.write_bool(f.cancel_current_target);
+            }
+            Frame::BasicEffect(f) => {
+                h.write_u8(8);
+                h.write_u8(f.actor.0);
+                h.write_u8(f.target.0);
+                match f.kind {
+                    BasicEffectKind::CleanupOnly => h.write_u8(0),
+                    BasicEffectKind::Heal { amount } => {
+                        h.write_u8(1);
+                        h.write_u8(amount);
+                    }
+                    BasicEffectKind::DrinkDrunk => h.write_u8(2),
+                }
+                h.write_u8(f.cards.len() as u8);
+                for &c in f.cards.iter() {
+                    h.write_u8(c.0);
+                }
+            }
+            Frame::Damage(f) => {
+                h.write_u8(9);
+                match f.source {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u8(f.target.0);
+                h.write_u8(f.amount);
+                h.write_u8(f.element as u8);
+                h.write_u8(f.stage as u8);
+                h.write_bool(f.prevented);
+                h.write_bool(f.ignore_armor);
+                h.write_bool(f.is_chained_propagation);
+                h.write_bool(f.was_chained_origin);
+                match &f.from_card {
+                    Some(cp) => {
+                        h.write_u8(1);
+                        hash_card_play(cp, h);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+            Frame::LoseHp(f) => {
+                h.write_u8(10);
+                h.write_u8(f.target.0);
+                h.write_u8(f.amount);
+            }
+            Frame::Dying(f) => {
+                h.write_u8(11);
+                h.write_u8(f.dying_seat.0);
+                match f.damage_source {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u8(f.origin_seat.0);
+                h.write_u8(f.seat_offset);
+                h.write_u8(f.stage as u8);
+            }
+            Frame::Death(f) => {
+                h.write_u8(12);
+                h.write_u8(f.dead_seat.0);
+                match f.killer {
+                    Some(k) => {
+                        h.write_u8(1);
+                        h.write_u8(k.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u8(f.stage as u8);
+            }
         }
+    }
+}
+
+fn hash_card_play(cp: &CardPlay, h: &mut StableHasher) {
+    h.write_u8(cp.kind as u8);
+    match cp.suit {
+        Some(s) => {
+            h.write_u8(1);
+            h.write_u8(s as u8);
+        }
+        None => h.write_u8(0),
+    }
+    h.write_u8(cp.color as u8);
+    match cp.rank {
+        Some(r) => {
+            h.write_u8(1);
+            h.write_u8(r.0);
+        }
+        None => h.write_u8(0),
+    }
+    match cp.source_skill {
+        Some(sk) => {
+            h.write_u8(1);
+            h.write_u16(sk as u16);
+        }
+        None => h.write_u8(0),
+    }
+    h.write_u8(cp.cards.len() as u8);
+    for &c in cp.cards.iter() {
+        h.write_u8(c.0);
     }
 }
 
@@ -625,6 +875,15 @@ pub enum PendingDecisionKind {
     },
     ChooseOption {
         option_count: u8,
+    },
+    RespondSlashJink {
+        slash_user: Seat,
+        target: Seat,
+    },
+    RespondDying {
+        dying_seat: Seat,
+        allow_alcohol: bool,
+        damage_source: Option<Seat>,
     },
 }
 
@@ -678,6 +937,27 @@ impl PendingDecision {
             PendingDecisionKind::ChooseOption { option_count } => {
                 h.write_u8(5);
                 h.write_u8(option_count);
+            }
+            PendingDecisionKind::RespondSlashJink { slash_user, target } => {
+                h.write_u8(6);
+                h.write_u8(slash_user.0);
+                h.write_u8(target.0);
+            }
+            PendingDecisionKind::RespondDying {
+                dying_seat,
+                allow_alcohol,
+                damage_source,
+            } => {
+                h.write_u8(7);
+                h.write_u8(dying_seat.0);
+                h.write_bool(allow_alcohol);
+                match damage_source {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
             }
         }
     }

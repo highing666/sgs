@@ -15,8 +15,9 @@ pub mod view;
 pub use deck::{CardDef, DECK_CARDS, GENERALS, GeneralDef, card_def, general_def};
 pub use determinize::{HandNegEvidence, determinize};
 pub use engine::{
-    apply_action, interrupt_to_boundary, legal_actions, push_choose_zone_card, push_draw_cards,
-    push_move_cards, reshuffle_discard_into_draw_pile, step_until_decision, validate_action,
+    apply_action, interrupt_to_boundary, legal_actions, push_choose_zone_card, push_damage,
+    push_draw_cards, push_lose_hp, push_move_cards, push_slash, reshuffle_discard_into_draw_pile,
+    step_until_decision, validate_action,
 };
 pub use events::{EventSink, GameEvent, NoopSink, RecordingSink};
 pub use protocol::{
