@@ -16,8 +16,9 @@ pub use deck::{CardDef, DECK_CARDS, GENERALS, GeneralDef, card_def, general_def}
 pub use determinize::{HandNegEvidence, MIN_NEG_EVIDENCE_WEIGHT, SeatHandEvidence, determinize};
 pub use engine::{
     active_armor, apply_action, apply_judge_retrial, armor_blocks_slash, armor_blocks_trick,
-    interrupt_to_boundary, legal_actions, push_choose_zone_card, push_damage, push_draw_cards,
-    push_eight_diagram, push_judge, push_lose_hp, push_move_cards, push_nullify_window, push_slash,
+    can_pindian, interrupt_to_boundary, legal_actions, push_choose_zone_card,
+    push_choose_zone_card_with_reason, push_damage, push_draw_cards, push_eight_diagram,
+    push_judge, push_lose_hp, push_move_cards, push_nullify_window, push_pindian, push_slash,
     reshuffle_discard_into_draw_pile, step_until_decision, validate_action,
 };
 pub use events::{EventSink, GameEvent, NoopSink, RecordingSink};
@@ -39,7 +40,7 @@ pub use skills::{SkillBucket, SkillId, SkillMeta, Timing, TimingMask, skill_meta
 pub use state::{
     CONTINUATION_STACK_CAP, CardZones, Frame, GameState, InvariantError, JudgeResult,
     MOVE_BATCH_MAX_CARDS, MOVE_BATCH_POOL_CAP, NullifyOutcome, PendingDecision,
-    PendingDecisionKind, PlayerState, StackEntry,
+    PendingDecisionKind, PindianOutcome, PlayerState, StackEntry,
 };
 pub use types::{
     CARD_COUNT, CardCategory, CardColor, CardId, CardKind, CardMask, CardPlay, CardSet,

@@ -120,6 +120,21 @@ pub enum GameEvent {
         seat: Seat,
         card_id: CardId,
     },
+    CardShown {
+        seat: Seat,
+        card_id: CardId,
+        suit: Suit,
+        rank: Rank,
+    },
+    PindianResult {
+        initiator: Seat,
+        target: Seat,
+        initiator_card: CardId,
+        initiator_rank: Rank,
+        target_card: CardId,
+        target_rank: Rank,
+        initiator_won: bool,
+    },
     NullifyResolved {
         trick_kind: CardKind,
         target_seat: Option<Seat>,

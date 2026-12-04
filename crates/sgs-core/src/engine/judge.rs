@@ -114,6 +114,10 @@ fn deliver_nullify_outcome(state: &mut GameState, outcome: NullifyOutcome) {
                 frame.current_target_nullified = outcome.was_nullified;
                 return;
             }
+            Frame::SingleTrick(frame) => {
+                frame.nullified = outcome.was_nullified;
+                return;
+            }
             _ => {}
         }
     }

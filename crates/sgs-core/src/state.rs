@@ -1,5 +1,5 @@
 use crate::deck::{card_def, general_def};
-use crate::protocol::RespondKind;
+use crate::protocol::{ChooseZoneReason, RespondKind};
 use crate::rng::{GameRng, StableHasher};
 use crate::skills::{SkillBucket, SkillId, Timing};
 use crate::types::{
@@ -527,6 +527,7 @@ pub struct ChooseZoneCardFrame {
     pub allow_judge: bool,
     pub destination: Zone,
     pub move_reason: MoveReason,
+    pub reason: ChooseZoneReason,
     pub stage: ChooseZoneStage,
     pub picked_card: Option<CardId>,
 }
@@ -817,6 +818,75 @@ pub struct ChainPropagateFrame {
     pub seat_offset: u8,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SingleTrickStage {
+    #[default]
+    CardUsing,
+    TargetSpecified,
+    TargetConfirmed,
+    Nullify,
+    Resolve,
+    DuelAwaitSlash {
+        responder: Seat,
+        opponent: Seat,
+        slashes_responded: u8,
+    },
+    CollateralAwaitSlash,
+    FireAttackAwaitShow,
+    FireAttackAwaitDiscard {
+        shown_suit: Suit,
+    },
+    FireAttackApplyDamage,
+    Cleanup,
+}
+
+/// Explicit continuation frame for single-target normal tricks
+/// (ExNihilo, Dismantlement, Snatch, Duel, Collateral, FireAttack).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SingleTrickFrame {
+    pub user: Seat,
+    pub target: Seat,
+    /// Second ordered target for Collateral (`victim_seat`), `None` for other tricks.
+    pub secondary_target: Option<Seat>,
+    pub card_play: CardPlay,
+    pub stage: SingleTrickStage,
+    pub nullified: bool,
+    pub duel_slashes_required_by_target: u8,
+    pub duel_slashes_required_by_user: u8,
+}
+
+/// Structured outcome delivered by a completed `PindianFrame` window.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PindianOutcome {
+    pub initiator: Seat,
+    pub target: Seat,
+    pub initiator_card: CardId,
+    pub initiator_rank: Rank,
+    pub target_card: CardId,
+    pub target_rank: Rank,
+    pub initiator_won: bool,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PindianStage {
+    #[default]
+    PickInitiator,
+    PickTarget,
+    RevealMove,
+    CompareAndResolve,
+    Cleanup,
+}
+
+/// Explicit continuation frame for generic `Pindian` (secret pick -> simultaneous reveal -> compare -> discard).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PindianFrame {
+    pub initiator: Seat,
+    pub target: Seat,
+    pub initiator_card: Option<CardId>,
+    pub target_card: Option<CardId>,
+    pub stage: PindianStage,
+}
+
 /// Explicit continuation stack frame (ADR-0004: pure data, `Copy`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
@@ -840,6 +910,8 @@ pub enum Frame {
     EightDiagram(EightDiagramFrame),
     MultiTrick(MultiTrickFrame),
     ChainPropagate(ChainPropagateFrame),
+    SingleTrick(SingleTrickFrame),
+    Pindian(PindianFrame),
 }
 
 impl Default for Frame {
@@ -950,6 +1022,7 @@ impl StackEntry {
                 h.write_bool(f.allow_judge);
                 hash_zone(f.destination, h);
                 h.write_u8(f.move_reason as u8);
+                h.write_u8(f.reason as u8);
                 h.write_u8(f.stage as u8);
                 match f.picked_card {
                     Some(c) => {
@@ -1192,6 +1265,67 @@ impl StackEntry {
                 h.write_u8(f.origin_seat.0);
                 h.write_u8(f.seat_offset);
             }
+            Frame::SingleTrick(f) => {
+                h.write_u8(20);
+                h.write_u8(f.user.0);
+                h.write_u8(f.target.0);
+                match f.secondary_target {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                hash_card_play(&f.card_play, h);
+                match f.stage {
+                    SingleTrickStage::CardUsing => h.write_u8(0),
+                    SingleTrickStage::TargetSpecified => h.write_u8(1),
+                    SingleTrickStage::TargetConfirmed => h.write_u8(2),
+                    SingleTrickStage::Nullify => h.write_u8(3),
+                    SingleTrickStage::Resolve => h.write_u8(4),
+                    SingleTrickStage::DuelAwaitSlash {
+                        responder,
+                        opponent,
+                        slashes_responded,
+                    } => {
+                        h.write_u8(5);
+                        h.write_u8(responder.0);
+                        h.write_u8(opponent.0);
+                        h.write_u8(slashes_responded);
+                    }
+                    SingleTrickStage::CollateralAwaitSlash => h.write_u8(6),
+                    SingleTrickStage::FireAttackAwaitShow => h.write_u8(7),
+                    SingleTrickStage::FireAttackAwaitDiscard { shown_suit } => {
+                        h.write_u8(8);
+                        h.write_u8(shown_suit as u8);
+                    }
+                    SingleTrickStage::FireAttackApplyDamage => h.write_u8(9),
+                    SingleTrickStage::Cleanup => h.write_u8(10),
+                }
+                h.write_bool(f.nullified);
+                h.write_u8(f.duel_slashes_required_by_target);
+                h.write_u8(f.duel_slashes_required_by_user);
+            }
+            Frame::Pindian(f) => {
+                h.write_u8(21);
+                h.write_u8(f.initiator.0);
+                h.write_u8(f.target.0);
+                match f.initiator_card {
+                    Some(c) => {
+                        h.write_u8(1);
+                        h.write_u8(c.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                match f.target_card {
+                    Some(c) => {
+                        h.write_u8(1);
+                        h.write_u8(c.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u8(f.stage as u8);
+            }
         }
     }
 }
@@ -1252,6 +1386,7 @@ pub enum PendingDecisionKind {
         allow_hand: bool,
         allow_equip: bool,
         allow_judge: bool,
+        reason: ChooseZoneReason,
     },
     ChooseOption {
         option_count: u8,
@@ -1281,6 +1416,24 @@ pub enum PendingDecisionKind {
         target: Seat,
     },
     SelectAmazingGraceCard,
+    RespondDuelSlash {
+        opponent: Seat,
+    },
+    RespondCollateralSlash {
+        trick_user: Seat,
+        victim_seat: Seat,
+    },
+    FireAttackShow {
+        trick_user: Seat,
+    },
+    FireAttackDiscard {
+        target: Seat,
+        required_suit: Suit,
+    },
+    SelectPindianCard {
+        opponent: Seat,
+        is_initiator: bool,
+    },
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1339,12 +1492,14 @@ impl PendingDecision {
                 allow_hand,
                 allow_equip,
                 allow_judge,
+                reason,
             } => {
                 h.write_u8(4);
                 h.write_u8(target.0);
                 h.write_bool(allow_hand);
                 h.write_bool(allow_equip);
                 h.write_bool(allow_judge);
+                h.write_u8(reason as u8);
             }
             PendingDecisionKind::ChooseOption { option_count } => {
                 h.write_u8(5);
@@ -1414,6 +1569,38 @@ impl PendingDecision {
             PendingDecisionKind::SelectAmazingGraceCard => {
                 h.write_u8(13);
             }
+            PendingDecisionKind::RespondDuelSlash { opponent } => {
+                h.write_u8(14);
+                h.write_u8(opponent.0);
+            }
+            PendingDecisionKind::RespondCollateralSlash {
+                trick_user,
+                victim_seat,
+            } => {
+                h.write_u8(15);
+                h.write_u8(trick_user.0);
+                h.write_u8(victim_seat.0);
+            }
+            PendingDecisionKind::FireAttackShow { trick_user } => {
+                h.write_u8(16);
+                h.write_u8(trick_user.0);
+            }
+            PendingDecisionKind::FireAttackDiscard {
+                target,
+                required_suit,
+            } => {
+                h.write_u8(17);
+                h.write_u8(target.0);
+                h.write_u8(required_suit as u8);
+            }
+            PendingDecisionKind::SelectPindianCard {
+                opponent,
+                is_initiator,
+            } => {
+                h.write_u8(18);
+                h.write_u8(opponent.0);
+                h.write_bool(is_initiator);
+            }
         }
     }
 }
@@ -1471,6 +1658,8 @@ pub struct GameState {
     pub last_nullify_outcome: Option<NullifyOutcome>,
     /// Result of the most recently resolved `JudgeFrame` window (`None` on empty-deck skip).
     pub last_judge_result: Option<JudgeResult>,
+    /// Outcome of the most recently resolved `PindianFrame` window.
+    pub last_pindian_result: Option<PindianOutcome>,
     /// Outcome of the most recently resolved `EightDiagramFrame` (`Some(true)` = virtual Jink succeeded).
     pub last_eight_diagram_succeeded: Option<bool>,
 }
@@ -1602,6 +1791,19 @@ impl GameState {
                 h.write_u8(r.card_id.0);
                 h.write_u8(r.suit as u8);
                 h.write_u8(r.rank.0);
+            }
+            None => h.write_u8(0),
+        }
+        match self.last_pindian_result {
+            Some(p) => {
+                h.write_u8(1);
+                h.write_u8(p.initiator.0);
+                h.write_u8(p.target.0);
+                h.write_u8(p.initiator_card.0);
+                h.write_u8(p.initiator_rank.0);
+                h.write_u8(p.target_card.0);
+                h.write_u8(p.target_rank.0);
+                h.write_bool(p.initiator_won);
             }
             None => h.write_u8(0),
         }

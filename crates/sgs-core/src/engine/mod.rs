@@ -11,7 +11,8 @@ pub mod turn;
 use crate::deck::card_def;
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, PlayableCardHint, Prompt, PromptKind, StepOutcome, ZoneCardPick,
+    Action, ActionError, ChooseZoneReason, PlayableCardHint, Prompt, PromptKind, StepOutcome,
+    ZoneCardPick,
 };
 use crate::state::{
     ChooseZoneCardFrame, ChooseZoneStage, Frame, GameState, PendingDecision, PendingDecisionKind,
@@ -27,10 +28,12 @@ pub use equip::{active_armor, armor_blocks_slash, armor_blocks_trick, push_eight
 pub use judge::{apply_judge_retrial, push_judge, push_nullify_window};
 pub use movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
 pub use tricks_multi::{apply_iron_chain_recast, push_multi_trick};
+pub use tricks_single::{can_pindian, push_pindian};
 
 /// Pure uncached computation of all playable cards for `seat` during `Phase::Play`.
 pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<PlayableCardHint> {
     let mut hints = combat::compute_playable_basic_cards(state, seat);
+    hints.extend(tricks_single::compute_playable_single_tricks(state, seat));
     hints.extend(judge::compute_playable_delayed_tricks(state, seat));
     hints.extend(tricks_multi::compute_playable_multi_tricks(state, seat));
     hints.extend(equip::compute_playable_equipment_cards(state, seat));
@@ -49,6 +52,19 @@ fn validate_play_phase_use_card(
     if skill_id.is_none() && cards.len() == 1 && state.zones.zone_of(cards[0]) == Zone::Hand(actor)
     {
         let def = card_def(cards[0]);
+        if !recast && tricks_single::is_single_target_trick(def.kind) {
+            if let Some(k) = as_card
+                && k != def.kind
+            {
+                return Err(ActionError::InvalidCardSelection(format!(
+                    "cannot treat {:?} as {k:?} without a conversion skill",
+                    def.kind
+                )));
+            }
+            return tricks_single::validate_play_phase_single_trick(
+                state, actor, cards[0], targets,
+            );
+        }
         if !recast
             && matches!(
                 def.kind,
@@ -94,7 +110,9 @@ fn apply_play_phase_use_card<S: EventSink>(
     sink: &mut S,
 ) {
     let kind = card_def(cards[0]).kind;
-    if matches!(
+    if tricks_single::is_single_target_trick(kind) {
+        tricks_single::apply_play_phase_single_trick(state, actor, cards[0], &targets, sink);
+    } else if matches!(
         kind,
         CardKind::Indulgence | CardKind::SupplyShortage | CardKind::Lightning
     ) {
@@ -121,6 +139,32 @@ pub fn push_choose_zone_card(
     destination: Zone,
     move_reason: MoveReason,
 ) {
+    push_choose_zone_card_with_reason(
+        state,
+        chooser,
+        target,
+        allow_hand,
+        allow_equip,
+        allow_judge,
+        destination,
+        move_reason,
+        ChooseZoneReason::SkillPick,
+    );
+}
+
+/// Push a zero-leakage blind-pick `ChooseZoneCard` continuation frame with an explicit `ChooseZoneReason`.
+#[allow(clippy::too_many_arguments)]
+pub fn push_choose_zone_card_with_reason(
+    state: &mut GameState,
+    chooser: Seat,
+    target: Seat,
+    allow_hand: bool,
+    allow_equip: bool,
+    allow_judge: bool,
+    destination: Zone,
+    move_reason: MoveReason,
+    reason: ChooseZoneReason,
+) {
     state.stack.push(StackEntry::new(Frame::ChooseZoneCard(
         ChooseZoneCardFrame {
             chooser,
@@ -130,6 +174,7 @@ pub fn push_choose_zone_card(
             allow_judge,
             destination,
             move_reason,
+            reason,
             stage: ChooseZoneStage::Prompt,
             picked_card: None,
         },
@@ -266,6 +311,20 @@ pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                 }
             }
             Frame::ChainPropagate(_) => tricks_multi::step_chain_propagate(state),
+            Frame::SingleTrick(_) => {
+                if tricks_single::step_single_trick(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::Pindian(_) => {
+                if tricks_single::step_pindian(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
         }
     }
 }
@@ -282,6 +341,7 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
         ChooseZoneStage::Prompt => {
             let chooser = frame.chooser;
             let target = frame.target;
+            let reason = frame.reason;
             let allow_hand = frame.allow_hand && !state.zones.hand(target).is_empty();
             let allow_equip = frame.allow_equip
                 && EquipSlot::ALL
@@ -309,6 +369,7 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
                     allow_hand,
                     allow_equip,
                     allow_judge,
+                    reason,
                 },
             };
             true
@@ -483,6 +544,25 @@ fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S
         Frame::ChainPropagate(_) => {
             sink.emit(GameEvent::CascadeCleanupExecuted {
                 frame_label: "chain_propagate".to_owned(),
+            });
+        }
+        Frame::SingleTrick(f) => {
+            combat::cleanup_processing_cards_raw(state, f.card_play.cards.as_slice(), sink);
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "single_trick".to_owned(),
+            });
+        }
+        Frame::Pindian(f) => {
+            let mut in_flight = crate::types::FixedVec::<CardId, 2>::new();
+            if let Some(c) = f.initiator_card {
+                in_flight.push(c);
+            }
+            if let Some(c) = f.target_card {
+                in_flight.push(c);
+            }
+            combat::cleanup_processing_cards_raw(state, in_flight.as_slice(), sink);
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "pindian".to_owned(),
             });
         }
     }
@@ -773,6 +853,18 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
                         recast: false,
                         skill_id: None,
                     });
+                } else if !hint.secondary_targets.is_empty() {
+                    for col in &hint.secondary_targets {
+                        for &victim in &col.valid_slash_targets {
+                            out.push(Action::UseCard {
+                                cards: vec![hint.card_id],
+                                targets: vec![col.weapon_holder, victim],
+                                as_card: None,
+                                recast: false,
+                                skill_id: None,
+                            });
+                        }
+                    }
                 } else if hint.min_targets == 1 && hint.max_targets >= 1 {
                     for &target in &hint.valid_targets {
                         out.push(Action::UseCard {
@@ -1061,6 +1153,44 @@ pub fn apply_action<S: EventSink>(
         (PendingDecisionKind::SelectRetrialCard { .. }, Action::ConfirmCards { cards }) => {
             state.pending = PendingDecision::default();
             judge::apply_retrial_selection(state, actor, cards.first().copied(), sink);
+        }
+        (PendingDecisionKind::RespondDuelSlash { .. }, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            tricks_single::apply_duel_slash_response(state, actor, None, sink);
+        }
+        (PendingDecisionKind::RespondDuelSlash { .. }, Action::SubmitResponse { cards, .. }) => {
+            state.pending = PendingDecision::default();
+            tricks_single::apply_duel_slash_response(state, actor, Some(cards), sink);
+        }
+        (PendingDecisionKind::RespondCollateralSlash { .. }, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            tricks_single::apply_collateral_slash_response(state, actor, None, sink);
+        }
+        (
+            PendingDecisionKind::RespondCollateralSlash { .. },
+            Action::SubmitResponse { cards, .. },
+        ) => {
+            state.pending = PendingDecision::default();
+            tricks_single::apply_collateral_slash_response(state, actor, Some(cards), sink);
+        }
+        (PendingDecisionKind::FireAttackShow { .. }, Action::ConfirmCards { cards }) => {
+            state.pending = PendingDecision::default();
+            tricks_single::apply_fire_attack_show(state, actor, cards[0], sink);
+        }
+        (PendingDecisionKind::FireAttackDiscard { .. }, Action::Pass) => {
+            state.pending = PendingDecision::default();
+            tricks_single::apply_fire_attack_discard(state, actor, None);
+        }
+        (PendingDecisionKind::FireAttackDiscard { .. }, Action::ConfirmCards { cards }) => {
+            state.pending = PendingDecision::default();
+            tricks_single::apply_fire_attack_discard(state, actor, cards.first().copied());
+        }
+        (
+            PendingDecisionKind::SelectPindianCard { is_initiator, .. },
+            Action::ConfirmCards { cards },
+        ) => {
+            state.pending = PendingDecision::default();
+            tricks_single::apply_pindian_card_choice(state, actor, is_initiator, cards[0]);
         }
         (PendingDecisionKind::DiscardPhase { .. }, Action::ConfirmCards { cards }) => {
             state.pending = PendingDecision::default();
