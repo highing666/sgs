@@ -2,10 +2,10 @@ use sgs_core::queries::{
     attack_range, distance, in_attack_range, is_valid_card_target, slash_limit,
 };
 use sgs_core::{
-    Action, ActionError, CardKind, CardPlay, DamageElement, EquipSlot, GameEvent, MoveReason,
-    NoopSink, Phase, PromptKind, RespondKind, Role, ScenarioBuilder, Seat, SkillId, SkillSource,
-    Suit, Timing, ViewerScope, Zone, ZoneCardPick, armor_blocks_trick, project_view,
-    push_choose_zone_card, push_damage, push_eight_diagram, push_lose_hp, push_slash,
+    Action, ActionError, CardKind, CardPlay, ChooseZoneRequest, DamageElement, EquipSlot,
+    GameEvent, MoveReason, NoopSink, Phase, PromptKind, RespondKind, Role, ScenarioBuilder, Seat,
+    SkillId, SkillSource, Suit, Timing, ViewerScope, Zone, ZoneCardPick, armor_blocks_trick,
+    project_view, push_choose_zone_card, push_damage, push_eight_diagram, push_lose_hp, push_slash,
 };
 
 #[test]
@@ -325,13 +325,10 @@ fn t1_equip_02_horses_distance_attack_range_target_legality_and_player_view_sync
     runner.state_mut().pending = Default::default();
     push_choose_zone_card(
         runner.state_mut(),
-        Seat(1),
-        Seat(0),
-        false,
-        true,
-        false,
-        Zone::DiscardPile,
-        MoveReason::Discard,
+        ChooseZoneRequest {
+            allow_equip: true,
+            ..ChooseZoneRequest::new(Seat(1), Seat(0), Zone::DiscardPile, MoveReason::Discard)
+        },
     );
     runner.act(
         Seat(1),
@@ -1157,13 +1154,10 @@ fn t1_equip_06_silver_lion_clamps_damage_and_heals_on_any_equip_loss_except_full
     remove_runner.state_mut().pending = Default::default();
     push_choose_zone_card(
         remove_runner.state_mut(),
-        Seat(0),
-        Seat(1),
-        false,
-        true,
-        false,
-        Zone::Hand(Seat(0)),
-        MoveReason::Obtain,
+        ChooseZoneRequest {
+            allow_equip: true,
+            ..ChooseZoneRequest::new(Seat(0), Seat(1), Zone::Hand(Seat(0)), MoveReason::Obtain)
+        },
     );
     remove_runner.act(
         Seat(0),
@@ -1187,13 +1181,10 @@ fn t1_equip_06_silver_lion_clamps_damage_and_heals_on_any_equip_loss_except_full
     remove_runner.state_mut().pending = Default::default();
     push_choose_zone_card(
         remove_runner.state_mut(),
-        Seat(0),
-        Seat(1),
-        false,
-        true,
-        false,
-        Zone::DiscardPile,
-        MoveReason::Discard,
+        ChooseZoneRequest {
+            allow_equip: true,
+            ..ChooseZoneRequest::new(Seat(0), Seat(1), Zone::DiscardPile, MoveReason::Discard)
+        },
     );
     remove_runner.act(
         Seat(0),
@@ -1214,13 +1205,10 @@ fn t1_equip_06_silver_lion_clamps_damage_and_heals_on_any_equip_loss_except_full
     remove_runner.take_events();
     push_choose_zone_card(
         remove_runner.state_mut(),
-        Seat(0),
-        Seat(1),
-        false,
-        true,
-        false,
-        Zone::DiscardPile,
-        MoveReason::Discard,
+        ChooseZoneRequest {
+            allow_equip: true,
+            ..ChooseZoneRequest::new(Seat(0), Seat(1), Zone::DiscardPile, MoveReason::Discard)
+        },
     );
     remove_runner.act(
         Seat(0),

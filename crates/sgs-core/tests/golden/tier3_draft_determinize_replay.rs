@@ -4,7 +4,8 @@ use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 use sgs_core::determinize::{HandNegEvidence, SeatHandEvidence, determinize};
 use sgs_core::engine::{
-    apply_action, legal_actions, push_choose_zone_card, step_until_decision, validate_action,
+    ChooseZoneRequest, apply_action, legal_actions, push_choose_zone_card, step_until_decision,
+    validate_action,
 };
 use sgs_core::replay::{
     CheckpointHash, ENGINE_VERSION, RULESET_ID, Replay, ReplayError, ReplayRecorder,
@@ -455,13 +456,12 @@ fn t3_10_determinize_preserves_viewer_projection_and_160_card_invariants_across_
     blind_truth.pending = Default::default();
     push_choose_zone_card(
         &mut blind_truth,
-        Seat(0),
-        Seat(1),
-        true,
-        true,
-        false,
-        Zone::Hand(Seat(0)),
-        MoveReason::Obtain,
+        ChooseZoneRequest {
+            allow_hand: true,
+            allow_equip: true,
+            allow_judge: false,
+            ..ChooseZoneRequest::new(Seat(0), Seat(1), Zone::Hand(Seat(0)), MoveReason::Obtain)
+        },
     );
     let mut noop = NoopSink;
     let prompt = match step_until_decision(&mut blind_truth, &mut noop) {
@@ -815,4 +815,134 @@ fn t3_13_replay_rejects_tampering_version_mismatch_and_malformed_json() {
         Replay::from_json("{not valid json"),
         Err(ReplayError::JsonError(_))
     ));
+}
+
+#[test]
+fn t3_14_determinize_mid_pindian_remaps_hidden_initiator_card_without_leak_or_corruption() {
+    let mut runner = ScenarioBuilder::new(2214)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Peach),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::kind(CardKind::Alcohol),
+                CardSpec::kind(CardKind::Duel),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+
+    let _ = runner.expect_prompt(Seat(0));
+    runner.state_mut().pending = Default::default();
+    assert!(sgs_core::push_pindian(runner.state_mut(), Seat(0), Seat(1)));
+
+    let init_card = runner.state().zones.hand(Seat(0))[0];
+    let target_card = runner.state().zones.hand(Seat(1))[0];
+    runner.act(
+        Seat(0),
+        Action::ConfirmCards {
+            cards: vec![init_card],
+        },
+    );
+    // Now mid-Pindian at PickTarget awaiting Seat(1)!
+    let target_prompt = runner.expect_prompt(Seat(1));
+    assert!(matches!(
+        target_prompt.kind,
+        PromptKind::SelectCards {
+            reason: sgs_core::SelectCardsReason::Pindian,
+            ..
+        }
+    ));
+
+    let base_state = *runner.state();
+    let base_view_s1 = project_view(&base_state, ViewerScope::Seat(Seat(1)));
+    let sampled_roles = [
+        Role::Lord,
+        Role::Rebel,
+        Role::Loyalist,
+        Role::Rebel,
+        Role::Loyalist,
+        Role::Rebel,
+        Role::Renegade,
+        Role::Rebel,
+    ];
+    let neutral = HandNegEvidence::neutral();
+    let mut distinct_remapped = HashSet::new();
+
+    for seed in 0..16u64 {
+        let mut sim_rng = ChaCha8Rng::seed_from_u64(9000 + seed);
+        let mut det = determinize(&base_state, Seat(1), sampled_roles, &neutral, &mut sim_rng);
+
+        assert_eq!(
+            project_view(&det, ViewerScope::Seat(Seat(1))),
+            base_view_s1,
+            "viewer projection must match on mid-Pindian determinize"
+        );
+        assert!(det.verify_invariants().is_ok());
+
+        let remapped_init = det
+            .stack
+            .iter()
+            .rev()
+            .find_map(|entry| match entry.frame {
+                sgs_core::Frame::Pindian(pf) => pf.initiator_card,
+                _ => None,
+            })
+            .expect("PindianFrame must retain an initiator_card");
+        assert_eq!(
+            det.zones.zone_of(remapped_init),
+            sgs_core::Zone::Hand(Seat(0)),
+            "remapped initiator_card {remapped_init:?} must reside in det's Hand(Seat(0))"
+        );
+        assert!(det.zones.hand(Seat(0)).contains(&remapped_init));
+        distinct_remapped.insert(remapped_init);
+
+        // Stepping determinized world through PickTarget -> RevealMove -> Compare -> Cleanup must succeed cleanly!
+        let mut sink = RecordingSink::new();
+        apply_action(
+            &mut det,
+            Action::ConfirmCards {
+                cards: vec![target_card],
+            },
+            &mut sink,
+        )
+        .expect("target pick must succeed on determinized state");
+        let after = step_until_decision(&mut det, &mut sink);
+        assert!(matches!(after, StepOutcome::NeedDecision(_)));
+        let outcome = det
+            .last_pindian_result
+            .expect("Pindian must resolve cleanly");
+        assert_eq!(outcome.initiator_card, remapped_init);
+        assert_eq!(outcome.target_card, target_card);
+        assert_eq!(
+            det.zones.zone_of(remapped_init),
+            sgs_core::Zone::DiscardPile
+        );
+        assert_eq!(det.zones.zone_of(target_card), sgs_core::Zone::DiscardPile);
+        assert!(det.verify_invariants().is_ok());
+    }
+
+    assert!(
+        distinct_remapped.len() > 1,
+        "determinize must sample initiator_card from redistributed hand rather than leaking the real card"
+    );
+
+    // From initiator's own perspective (viewer == Seat(0)), own chosen initiator_card is preserved!
+    let mut sim_rng = ChaCha8Rng::seed_from_u64(9999);
+    let det_self = determinize(&base_state, Seat(0), sampled_roles, &neutral, &mut sim_rng);
+    let kept_init = det_self
+        .stack
+        .iter()
+        .rev()
+        .find_map(|entry| match entry.frame {
+            sgs_core::Frame::Pindian(pf) => pf.initiator_card,
+            _ => None,
+        });
+    assert_eq!(kept_init, Some(init_card));
 }

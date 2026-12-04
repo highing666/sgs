@@ -107,6 +107,7 @@ impl ScenarioBuilder {
         rng.shuffle(zones.draw_pile.as_mut_slice());
 
         let state = GameState {
+            match_id: seed,
             config: MatchConfig::standard_eight_player(),
             status: MatchStatus::Playing,
             result: None,
@@ -149,6 +150,11 @@ impl ScenarioBuilder {
             }
         }
         panic!("ScenarioBuilder: no remaining unallocated card matching {spec:?} in 160-card pool");
+    }
+
+    pub fn match_id(mut self, id: u64) -> Self {
+        self.state.match_id = id;
+        self
     }
 
     pub fn turn_limit(mut self, limit: u16) -> Self {

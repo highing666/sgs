@@ -56,6 +56,7 @@ pub(crate) fn init_new_match(config: MatchConfig, seed: u64) -> GameState {
     })));
 
     GameState {
+        match_id: seed,
         config,
         status: MatchStatus::Drafting,
         result: None,
@@ -230,7 +231,7 @@ fn finalize_draft<S: EventSink>(state: &mut GameState, sink: &mut S) {
 
     for s in 0..SEAT_COUNT {
         let seat = Seat(s);
-        let mut dealt = Vec::with_capacity(STARTING_HAND_SIZE);
+        let mut dealt = FixedVec::<crate::types::CardId, STARTING_HAND_SIZE>::new();
         for _ in 0..STARTING_HAND_SIZE {
             if let Some(&top_card) = state.zones.draw_pile.first() {
                 state
@@ -240,8 +241,8 @@ fn finalize_draft<S: EventSink>(state: &mut GameState, sink: &mut S) {
             }
         }
         if !dealt.is_empty() {
-            sink.emit(GameEvent::CardsMoved {
-                cards: dealt,
+            sink.emit_with(|| GameEvent::CardsMoved {
+                cards: dealt.as_slice().to_vec(),
                 from: Zone::DrawPile,
                 to: Zone::Hand(seat),
                 reason: MoveReason::Draw,

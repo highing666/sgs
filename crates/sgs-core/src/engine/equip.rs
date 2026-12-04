@@ -339,7 +339,7 @@ pub(crate) fn apply_respond_slash<S: EventSink>(
 
     match frame.respond_kind {
         RespondKind::Use => {
-            sink.emit(GameEvent::CardUsed {
+            sink.emit_with(|| GameEvent::CardUsed {
                 seat: responder,
                 kind: play.kind,
                 cards: submitted_cards.clone(),
@@ -347,7 +347,7 @@ pub(crate) fn apply_respond_slash<S: EventSink>(
             });
         }
         RespondKind::Respond | RespondKind::Discard => {
-            sink.emit(GameEvent::CardResponded {
+            sink.emit_with(|| GameEvent::CardResponded {
                 seat: responder,
                 kind: play.kind,
                 cards: submitted_cards.clone(),
@@ -374,9 +374,14 @@ pub(crate) fn apply_respond_slash<S: EventSink>(
             kind: BasicEffectKind::CleanupOnly,
             cards: f_cards,
         })));
+    let virtual_as = if skill_id == Some(SkillId::Spear) {
+        Some(CardKind::Slash)
+    } else {
+        None
+    };
     let moves: Vec<(CardId, Zone, Option<CardKind>)> = submitted_cards
         .into_iter()
-        .map(|c| (c, Zone::ProcessingZone, None))
+        .map(|c| (c, Zone::ProcessingZone, virtual_as))
         .collect();
     push_move_cards(state, &moves, move_reason, Some(responder));
 }
@@ -440,7 +445,7 @@ pub(crate) fn apply_play_phase_equipment<S: EventSink>(
     let Some(slot) = kind.equip_slot() else {
         return;
     };
-    sink.emit(GameEvent::CardUsed {
+    sink.emit_with(|| GameEvent::CardUsed {
         seat: actor,
         kind,
         cards: vec![card_id],
@@ -983,16 +988,18 @@ pub(crate) fn step_ice_sword(state: &mut GameState) {
     if let Some(slot) = state.stack.last_mut() {
         slot.frame = Frame::IceSword(frame);
     }
-    crate::engine::push_choose_zone_card_ex(
+    crate::engine::push_choose_zone_card(
         state,
-        chooser,
-        target,
-        true,
-        true,
-        false,
-        EQUIP_SLOT_ALL_MASK,
-        ChooseZoneReason::IceSword,
-        Zone::DiscardPile,
-        MoveReason::Discard,
+        crate::engine::ChooseZoneRequest {
+            chooser,
+            target,
+            allow_hand: true,
+            allow_equip: true,
+            allow_judge: false,
+            equip_slot_mask: EQUIP_SLOT_ALL_MASK,
+            reason: ChooseZoneReason::IceSword,
+            destination: Zone::DiscardPile,
+            move_reason: MoveReason::Discard,
+        },
     );
 }

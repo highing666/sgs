@@ -2,10 +2,12 @@
 //! and generic Pindian framework (M1-4 / #24).
 
 use crate::deck::card_def;
-use crate::engine::combat::{push_damage, push_processing_cards_to_discard, push_slash};
+use crate::engine::combat::{
+    push_card_response_to_processing, push_damage, push_processing_cards_to_discard, push_slash,
+};
 use crate::engine::judge::push_nullify_window;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
-use crate::engine::push_choose_zone_card_with_reason;
+use crate::engine::{ChooseZoneRequest, push_choose_zone_card};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{ActionError, ChooseZoneReason, CollateralTargetHint, PlayableCardHint};
 use crate::queries::{
@@ -13,13 +15,10 @@ use crate::queries::{
 };
 use crate::skills::Timing;
 use crate::state::{
-    BasicEffectFrame, BasicEffectKind, Frame, GameState, PendingDecision, PendingDecisionKind,
-    PindianFrame, PindianOutcome, PindianStage, SingleTrickFrame, SingleTrickStage, StackEntry,
-    TriggerStage, TriggerWindowFrame,
+    Frame, GameState, PendingDecision, PendingDecisionKind, PindianFrame, PindianOutcome,
+    PindianStage, SingleTrickFrame, SingleTrickStage, StackEntry, TriggerStage, TriggerWindowFrame,
 };
-use crate::types::{
-    CardId, CardKind, CardPlay, DamageElement, EquipSlot, FixedVec, MoveReason, Seat, Zone,
-};
+use crate::types::{CardId, CardKind, CardPlay, DamageElement, EquipSlot, MoveReason, Seat, Zone};
 
 pub(crate) fn is_single_target_trick(kind: CardKind) -> bool {
     matches!(
@@ -189,16 +188,19 @@ pub(crate) fn apply_play_phase_single_trick<S: EventSink>(
     sink: &mut S,
 ) {
     let play = CardPlay::from_physical(card_id);
-    let (target, secondary_target, event_targets) = match play.kind {
-        CardKind::ExNihilo => (actor, None, vec![actor]),
-        _ => (targets[0], targets.get(1).copied(), targets.to_vec()),
+    let (target, secondary_target) = match play.kind {
+        CardKind::ExNihilo => (actor, None),
+        _ => (targets[0], targets.get(1).copied()),
     };
 
-    sink.emit(GameEvent::CardUsed {
+    sink.emit_with(|| GameEvent::CardUsed {
         seat: actor,
         kind: play.kind,
         cards: play.cards.as_slice().to_vec(),
-        targets: event_targets,
+        targets: match play.kind {
+            CardKind::ExNihilo => vec![actor],
+            _ => targets.to_vec(),
+        },
     });
 
     state
@@ -323,16 +325,20 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
                         slot.frame = Frame::SingleTrick(frame);
                     }
                     if seat_has_any_area_card(state, frame.target) {
-                        push_choose_zone_card_with_reason(
+                        push_choose_zone_card(
                             state,
-                            frame.user,
-                            frame.target,
-                            true,
-                            true,
-                            true,
-                            Zone::DiscardPile,
-                            MoveReason::Discard,
-                            ChooseZoneReason::Dismantlement,
+                            ChooseZoneRequest {
+                                allow_hand: true,
+                                allow_equip: true,
+                                allow_judge: true,
+                                reason: ChooseZoneReason::Dismantlement,
+                                ..ChooseZoneRequest::new(
+                                    frame.user,
+                                    frame.target,
+                                    Zone::DiscardPile,
+                                    MoveReason::Discard,
+                                )
+                            },
                         );
                     }
                     false
@@ -345,16 +351,20 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
                     if state.players[frame.user.index()].alive
                         && seat_has_any_area_card(state, frame.target)
                     {
-                        push_choose_zone_card_with_reason(
+                        push_choose_zone_card(
                             state,
-                            frame.user,
-                            frame.target,
-                            true,
-                            true,
-                            true,
-                            Zone::Hand(frame.user),
-                            MoveReason::Obtain,
-                            ChooseZoneReason::Snatch,
+                            ChooseZoneRequest {
+                                allow_hand: true,
+                                allow_equip: true,
+                                allow_judge: true,
+                                reason: ChooseZoneReason::Snatch,
+                                ..ChooseZoneRequest::new(
+                                    frame.user,
+                                    frame.target,
+                                    Zone::Hand(frame.user),
+                                    MoveReason::Obtain,
+                                )
+                            },
                         );
                     }
                     false
@@ -589,21 +599,6 @@ pub(crate) fn apply_duel_slash_response<S: EventSink>(
             );
         }
         Some(slash_cards) => {
-            let kind = if skill_id == Some(crate::SkillId::Spear) {
-                sink.emit(GameEvent::SkillTriggered {
-                    seat: responder,
-                    skill_id: crate::SkillId::Spear,
-                    timing: Timing::CardUsing,
-                });
-                CardKind::Slash
-            } else {
-                card_def(slash_cards[0]).kind
-            };
-            sink.emit(GameEvent::CardResponded {
-                seat: responder,
-                kind,
-                cards: slash_cards.clone(),
-            });
             frame.stage = SingleTrickStage::DuelAwaitSlash {
                 responder,
                 opponent,
@@ -612,24 +607,7 @@ pub(crate) fn apply_duel_slash_response<S: EventSink>(
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::SingleTrick(frame);
             }
-
-            let mut f_cards = FixedVec::new();
-            for &c in &slash_cards {
-                f_cards.push(c);
-            }
-            state
-                .stack
-                .push(StackEntry::new(Frame::BasicEffect(BasicEffectFrame {
-                    actor: responder,
-                    target: responder,
-                    kind: BasicEffectKind::CleanupOnly,
-                    cards: f_cards,
-                })));
-            let moves: Vec<(CardId, Zone, Option<CardKind>)> = slash_cards
-                .into_iter()
-                .map(|c| (c, Zone::ProcessingZone, None))
-                .collect();
-            push_move_cards(state, &moves, MoveReason::Respond, Some(responder));
+            push_card_response_to_processing(state, responder, slash_cards, skill_id, sink);
         }
     }
 }

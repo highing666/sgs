@@ -1945,6 +1945,112 @@ fn t1_weapons_10_kylin_bow_discards_target_horse_only_and_skips_when_no_horse_or
             .equip(Seat(1), EquipSlot::OffensiveHorse)
             .is_some()
     );
+
+    // Sub-case E: Lethal Slash against 1-HP target wearing a horse -> KylinBow triggers BEFORE
+    // HP deduction / Dying / Death!
+    let mut runner = ScenarioBuilder::new(27105)
+        .seat_role(Seat(0), sgs_core::Role::Lord)
+        .seat_role(Seat(1), sgs_core::Role::Rebel)
+        .seat_role(Seat(2), sgs_core::Role::Rebel)
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .seat_hp(Seat(1), 1, 4)
+        .seat_equip(Seat(0), CardKind::KylinBow.into())
+        .seat_equip(Seat(1), CardKind::Chitu.into())
+        .seat_hand(Seat(0), &[CardKind::Slash.into()])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let lethal_slash = runner.state().zones.hand(Seat(0))[0];
+    let chitu_e = runner
+        .state()
+        .zones
+        .equip(Seat(1), EquipSlot::OffensiveHorse)
+        .unwrap();
+    runner.take_events();
+    runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![lethal_slash],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    runner.act(Seat(1), Action::Pass);
+    // KylinBow MUST prompt BEFORE Dying/Death while Seat(1) is still alive at 1 HP!
+    let kb_trig = runner.expect_prompt(Seat(0));
+    assert!(
+        matches!(
+            &kb_trig.kind,
+            PromptKind::ChooseTriggerSkill { options, .. }
+                if options.iter().any(|o| o.skill_id == SkillId::KylinBow)
+        ),
+        "expected KylinBow trigger BEFORE Dying on lethal Slash, got {kb_trig:?}"
+    );
+    assert!(runner.state().players[1].alive);
+    assert_eq!(runner.state().players[1].hp, 1);
+    runner
+        .apply(Action::TriggerSkill {
+            skill_id: SkillId::KylinBow,
+        })
+        .unwrap();
+    runner.act(
+        Seat(0),
+        Action::PickZoneCard {
+            pick: ZoneCardPick::Equip {
+                slot: EquipSlot::OffensiveHorse,
+            },
+        },
+    );
+    // Now Damage applies and Seat(1) enters Dying!
+    let dying_prompt = runner.expect_prompt(Seat(0));
+    assert!(matches!(
+        &dying_prompt.kind,
+        PromptKind::RespondCard {
+            dying_ctx: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(runner.state().zones.zone_of(chitu_e), Zone::DiscardPile);
+    runner.all_pass_current_window();
+    let back_play = runner.expect_prompt(Seat(0));
+    assert!(matches!(back_play.kind, PromptKind::PlayPhase { .. }));
+    assert!(!runner.state().players[1].alive);
+    assert_eq!(runner.state().zones.zone_of(chitu_e), Zone::DiscardPile);
+    let evs = runner.take_events();
+    let idx_kb = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                GameEvent::SkillTriggered {
+                    skill_id: SkillId::KylinBow,
+                    ..
+                }
+            )
+        })
+        .expect("KylinBow SkillTriggered event");
+    let idx_dmg = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                GameEvent::DamageDealt {
+                    target: Seat(1),
+                    ..
+                }
+            )
+        })
+        .expect("DamageDealt event");
+    let idx_died = evs
+        .iter()
+        .position(|e| matches!(e, GameEvent::PlayerDied { seat: Seat(1), .. }))
+        .expect("PlayerDied event");
+    assert!(idx_kb < idx_dmg && idx_dmg < idx_died);
 }
 
 #[test]

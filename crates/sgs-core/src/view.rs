@@ -539,11 +539,12 @@ pub fn project_view(state: &GameState, viewer: ViewerScope) -> PlayerView {
         .copied()
         .map(|id| ProcessingCardView {
             card: CardView::from_card_id(id),
-            virtual_as: None,
+            virtual_as: state.zones.processing_virtual_as(id),
         })
         .collect();
 
     PlayerView {
+        match_id: state.match_id,
         frame_seq: state.frame_seq,
         turn_count: state.turn_count,
         round: state.round,
@@ -602,6 +603,7 @@ pub fn project_god_view(state: &GameState) -> GodView {
     });
 
     GodView {
+        match_id: state.match_id,
         frame_seq: state.frame_seq,
         state_hash: state.state_hash(),
         turn_count: state.turn_count,
@@ -631,7 +633,7 @@ pub fn project_god_view(state: &GameState) -> GodView {
             .copied()
             .map(|id| ProcessingCardView {
                 card: CardView::from_card_id(id),
-                virtual_as: None,
+                virtual_as: state.zones.processing_virtual_as(id),
             })
             .collect(),
         active_decision,

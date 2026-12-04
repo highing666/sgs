@@ -152,6 +152,8 @@ pub struct CardZones {
     /// Ordered discard pile: last element is the most recently discarded card.
     pub discard_pile: FixedVec<CardId, CARD_COUNT>,
     pub processing_zone: FixedVec<CardId, 32>,
+    /// Optional logical `Virtual Card` kind for cards currently residing in `ProcessingZone`.
+    pub processing_virtual_as: [Option<CardKind>; CARD_COUNT],
     pub hands: [FixedVec<CardId, CARD_COUNT>; SEAT_COUNT as usize],
     pub equips: [[Option<CardId>; 4]; SEAT_COUNT as usize],
     /// LIFO judge zones: last element is judged first.
@@ -177,6 +179,7 @@ impl CardZones {
             draw_pile,
             discard_pile: FixedVec::new(),
             processing_zone: FixedVec::new(),
+            processing_virtual_as: [None; CARD_COUNT],
             hands: [FixedVec::new(); SEAT_COUNT as usize],
             equips: [[None; 4]; SEAT_COUNT as usize],
             judge_zones: [FixedVec::new(); SEAT_COUNT as usize],
@@ -187,6 +190,22 @@ impl CardZones {
     #[inline]
     pub fn zone_of(&self, card_id: CardId) -> Zone {
         self.card_zone[card_id.index()]
+    }
+
+    #[inline]
+    pub fn processing_virtual_as(&self, card_id: CardId) -> Option<CardKind> {
+        self.processing_virtual_as[card_id.index()]
+    }
+
+    #[inline]
+    pub(crate) fn set_processing_virtual_as(
+        &mut self,
+        card_id: CardId,
+        virtual_as: Option<CardKind>,
+    ) {
+        if self.card_zone[card_id.index()] == Zone::ProcessingZone {
+            self.processing_virtual_as[card_id.index()] = virtual_as;
+        }
     }
 
     pub fn hand(&self, seat: Seat) -> &[CardId] {
@@ -237,7 +256,10 @@ impl CardZones {
         let removed = match zone {
             Zone::DrawPile => self.draw_pile.remove_first(&card_id),
             Zone::DiscardPile => self.discard_pile.remove_first(&card_id),
-            Zone::ProcessingZone => self.processing_zone.remove_first(&card_id),
+            Zone::ProcessingZone => {
+                self.processing_virtual_as[card_id.index()] = None;
+                self.processing_zone.remove_first(&card_id)
+            }
             Zone::Hand(s) => self.hands[s.index()].remove_first(&card_id),
             Zone::EquipmentZone(s, slot) => {
                 if self.equips[s.index()][slot.index()] == Some(card_id) {
@@ -276,7 +298,10 @@ impl CardZones {
         match zone {
             Zone::DrawPile => self.draw_pile.push(card_id),
             Zone::DiscardPile => self.discard_pile.push(card_id),
-            Zone::ProcessingZone => self.processing_zone.push(card_id),
+            Zone::ProcessingZone => {
+                self.processing_zone.push(card_id);
+                self.processing_virtual_as[card_id.index()] = judge_virtual_as;
+            }
             Zone::Hand(s) => self.hands[s.index()].push(card_id),
             Zone::EquipmentZone(s, slot) => {
                 debug_assert!(
@@ -317,6 +342,13 @@ impl CardZones {
         h.write_u16(self.processing_zone.len() as u16);
         for &c in self.processing_zone.iter() {
             h.write_u8(c.0);
+            match self.processing_virtual_as[c.index()] {
+                Some(k) => {
+                    h.write_u8(1);
+                    h.write_u8(k as u8);
+                }
+                None => h.write_u8(0),
+            }
         }
         for seat in 0..usize::from(SEAT_COUNT) {
             h.write_u16(self.hands[seat].len() as u16);
@@ -1825,6 +1857,7 @@ pub enum InvariantError {
 /// Complete, zero-heap, `Copy` POD game state (ADR-0004).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GameState {
+    pub match_id: u64,
     pub config: MatchConfig,
     pub status: MatchStatus,
     pub result: Option<MatchResult>,
@@ -1923,6 +1956,7 @@ impl GameState {
     /// AND the embedded `ChaCha8Rng` `(seed, stream, word_pos)` cursor.
     pub fn state_hash(&self) -> u64 {
         let mut h = StableHasher::new();
+        h.write_u64(self.match_id);
         h.write_u8(self.config.seat_count);
         h.write_u16(self.config.turn_limit);
         h.write_u8(self.status as u8);

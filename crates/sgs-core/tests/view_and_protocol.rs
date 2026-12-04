@@ -162,3 +162,362 @@ fn hidden_hand_slot_blind_pick_is_deterministic_bijection_and_rejects_invalid_sl
     );
     assert_eq!(resolve_blind_hand_slot(&state_a, HiddenHandSlot(255)), None);
 }
+
+#[test]
+fn player_view_and_god_view_expose_match_id_and_processing_zone_virtual_as() {
+    use sgs_core::{CardKind, Phase, ScenarioBuilder, SkillId, Suit};
+
+    // 1. match_id propagated to both PlayerView and GodView
+    let mut runner = ScenarioBuilder::new(424242)
+        .match_id(987_654_321)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_equip(Seat(0), CardKind::Spear.into())
+        .seat_hand(
+            Seat(0),
+            &[
+                (CardKind::Peach, Suit::Heart).into(),
+                (CardKind::Alcohol, Suit::Spade).into(),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+
+    let view0 = project_view(runner.state(), ViewerScope::Seat(Seat(0)));
+    let god0 = project_god_view(runner.state());
+    assert_eq!(view0.match_id, 987_654_321);
+    assert_eq!(god0.match_id, 987_654_321);
+
+    // 2. Spear converts 2 hand cards into virtual Normal Slash in ProcessingZone
+    let c0 = runner.state().zones.hand(Seat(0))[0];
+    let c1 = runner.state().zones.hand(Seat(0))[1];
+    runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![c0, c1],
+            targets: vec![Seat(1)],
+            as_card: Some(CardKind::Slash),
+            recast: false,
+            skill_id: Some(SkillId::Spear),
+        },
+    );
+    let _ = runner.expect_prompt(Seat(1));
+
+    let pv_spear = project_view(runner.state(), ViewerScope::Seat(Seat(1)));
+    let gv_spear = project_god_view(runner.state());
+    assert_eq!(pv_spear.processing_zone.len(), 2);
+    assert_eq!(gv_spear.processing_zone.len(), 2);
+    for entry in &pv_spear.processing_zone {
+        assert_eq!(entry.virtual_as, Some(CardKind::Slash));
+    }
+    for entry in &gv_spear.processing_zone {
+        assert_eq!(entry.virtual_as, Some(CardKind::Slash));
+    }
+
+    // Finish resolution -> ProcessingZone and virtual_as cleared
+    runner.act(Seat(1), Action::Pass);
+    let _ = runner.expect_prompt(Seat(0));
+    assert!(runner.state().zones.processing_zone.is_empty());
+    assert_eq!(runner.state().zones.processing_virtual_as(c0), None);
+    assert_eq!(runner.state().zones.processing_virtual_as(c1), None);
+
+    // 3. Fan converts physical Normal Slash in ProcessingZone into virtual FireSlash
+    let mut fan_runner = ScenarioBuilder::new(424243)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_equip(Seat(0), CardKind::Fan.into())
+        .seat_hand(Seat(0), &[(CardKind::Slash, Suit::Spade).into()])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let slash = fan_runner.state().zones.hand(Seat(0))[0];
+    fan_runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![slash],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    // At Fan trigger prompt (before conversion): virtual_as is None
+    let _ = fan_runner.expect_prompt(Seat(0));
+    let pv_before = project_view(fan_runner.state(), ViewerScope::PublicObserver);
+    assert_eq!(pv_before.processing_zone.len(), 1);
+    assert_eq!(pv_before.processing_zone[0].virtual_as, None);
+
+    // Trigger Fan -> virtual_as becomes Some(CardKind::FireSlash)
+    fan_runner
+        .apply(Action::TriggerSkill {
+            skill_id: SkillId::Fan,
+        })
+        .unwrap();
+    let _ = fan_runner.expect_prompt(Seat(1));
+    let pv_after = project_view(fan_runner.state(), ViewerScope::Seat(Seat(1)));
+    let gv_after = project_god_view(fan_runner.state());
+    assert_eq!(pv_after.processing_zone.len(), 1);
+    assert_eq!(
+        pv_after.processing_zone[0].virtual_as,
+        Some(CardKind::FireSlash)
+    );
+    assert_eq!(
+        gv_after.processing_zone[0].virtual_as,
+        Some(CardKind::FireSlash)
+    );
+
+    fan_runner.act(Seat(1), Action::Pass);
+    let _ = fan_runner.expect_prompt(Seat(0));
+    assert_eq!(fan_runner.state().zones.processing_virtual_as(slash), None);
+}
+
+#[test]
+fn validate_action_enforces_guanxing_permutation_and_distribute_cards_rules() {
+    use sgs_core::engine::validate_action;
+    use sgs_core::{
+        ActionError, CardAssignment, CardView, PendingDecision, PendingDecisionKind, Prompt,
+        PromptId,
+    };
+
+    let mut state = new_post_draft_match(555);
+    state.players[3].alive = false; // Seat(3) dead
+    let pid = PromptId(77);
+    state.pending = PendingDecision {
+        prompt_id: pid,
+        seat: Seat(0),
+        kind: PendingDecisionKind::PlayPhase,
+    };
+
+    let c0 = state.zones.draw_pile.as_slice()[0];
+    let c1 = state.zones.draw_pile.as_slice()[1];
+    let c2 = state.zones.draw_pile.as_slice()[2];
+    let outsider = state.zones.draw_pile.as_slice()[3];
+
+    let gx_prompt = Prompt {
+        id: pid,
+        seat: Seat(0),
+        kind: PromptKind::GuanxingArrange {
+            cards: vec![
+                CardView::from_card_id(c0),
+                CardView::from_card_id(c1),
+                CardView::from_card_id(c2),
+            ],
+        },
+    };
+
+    // Valid permutation
+    assert!(
+        validate_action(
+            &state,
+            &gx_prompt,
+            &Action::SubmitGuanxing {
+                top: vec![c2, c0],
+                bottom: vec![c1],
+            },
+        )
+        .is_ok()
+    );
+    // Reject wrong count
+    assert!(
+        validate_action(
+            &state,
+            &gx_prompt,
+            &Action::SubmitGuanxing {
+                top: vec![c0, c1],
+                bottom: vec![],
+            },
+        )
+        .is_err()
+    );
+    // Reject duplicate across top/bottom
+    assert_eq!(
+        validate_action(
+            &state,
+            &gx_prompt,
+            &Action::SubmitGuanxing {
+                top: vec![c0, c1],
+                bottom: vec![c0],
+            },
+        ),
+        Err(ActionError::DuplicateCard(c0))
+    );
+    // Reject card not in Guanxing pool
+    assert!(matches!(
+        validate_action(
+            &state,
+            &gx_prompt,
+            &Action::SubmitGuanxing {
+                top: vec![c0, c1],
+                bottom: vec![outsider],
+            },
+        ),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+
+    // DistributeCards with explicit card pool
+    let dist_prompt = Prompt {
+        id: pid,
+        seat: Seat(0),
+        kind: PromptKind::DistributeCards {
+            cards: vec![CardView::from_card_id(c0), CardView::from_card_id(c1)],
+            eligible_targets: vec![Seat(1), Seat(2), Seat(3)],
+            max_targets: 1,
+            min_assign: 1,
+            max_assign: 2,
+        },
+    };
+    // Valid assignment (1 target, 2 cards)
+    assert!(
+        validate_action(
+            &state,
+            &dist_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![
+                    CardAssignment {
+                        card_id: c0,
+                        target: Seat(1),
+                    },
+                    CardAssignment {
+                        card_id: c1,
+                        target: Seat(1),
+                    },
+                ],
+            },
+        )
+        .is_ok()
+    );
+    // Reject below min_assign
+    assert_eq!(
+        validate_action(
+            &state,
+            &dist_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![],
+            },
+        ),
+        Err(ActionError::CardCountOutOfRange {
+            min: 1,
+            max: 2,
+            actual: 0,
+        })
+    );
+    // Reject duplicate card
+    assert_eq!(
+        validate_action(
+            &state,
+            &dist_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![
+                    CardAssignment {
+                        card_id: c0,
+                        target: Seat(1),
+                    },
+                    CardAssignment {
+                        card_id: c0,
+                        target: Seat(1),
+                    },
+                ],
+            },
+        ),
+        Err(ActionError::DuplicateCard(c0))
+    );
+    // Reject card outside pool
+    assert!(matches!(
+        validate_action(
+            &state,
+            &dist_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![CardAssignment {
+                    card_id: outsider,
+                    target: Seat(1),
+                }],
+            },
+        ),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+    // Reject ineligible target
+    assert!(matches!(
+        validate_action(
+            &state,
+            &dist_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![CardAssignment {
+                    card_id: c0,
+                    target: Seat(4),
+                }],
+            },
+        ),
+        Err(ActionError::InvalidTargetSelection(_))
+    ));
+    // Reject dead target even if listed
+    assert!(matches!(
+        validate_action(
+            &state,
+            &dist_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![CardAssignment {
+                    card_id: c0,
+                    target: Seat(3),
+                }],
+            },
+        ),
+        Err(ActionError::InvalidTargetSelection(_))
+    ));
+    // Reject exceeding max_targets (2 distinct targets when max_targets == 1)
+    assert!(matches!(
+        validate_action(
+            &state,
+            &dist_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![
+                    CardAssignment {
+                        card_id: c0,
+                        target: Seat(1),
+                    },
+                    CardAssignment {
+                        card_id: c1,
+                        target: Seat(2),
+                    },
+                ],
+            },
+        ),
+        Err(ActionError::InvalidTargetSelection(_))
+    ));
+
+    // DistributeCards with empty cards pool falls back to actor's Hand(Seat(0))
+    let h0 = state.zones.hand(Seat(0))[0];
+    let hand_dist_prompt = Prompt {
+        id: pid,
+        seat: Seat(0),
+        kind: PromptKind::DistributeCards {
+            cards: vec![],
+            eligible_targets: vec![Seat(1)],
+            max_targets: 1,
+            min_assign: 1,
+            max_assign: 2,
+        },
+    };
+    assert!(
+        validate_action(
+            &state,
+            &hand_dist_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![CardAssignment {
+                    card_id: h0,
+                    target: Seat(1),
+                }],
+            },
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        validate_action(
+            &state,
+            &hand_dist_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![CardAssignment {
+                    card_id: outsider,
+                    target: Seat(1),
+                }],
+            },
+        ),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+}

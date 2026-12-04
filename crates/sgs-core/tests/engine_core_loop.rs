@@ -1,6 +1,6 @@
 use sgs_core::engine::{
-    apply_action, interrupt_to_boundary, legal_actions, push_choose_zone_card, push_move_cards,
-    step_until_decision, validate_action,
+    ChooseZoneRequest, apply_action, interrupt_to_boundary, legal_actions, push_choose_zone_card,
+    push_move_cards, step_until_decision, validate_action,
 };
 use sgs_core::state::{CleanupBarrierFrame, Frame, StackEntry};
 use sgs_core::{
@@ -429,13 +429,12 @@ fn choose_zone_card_blind_pick_resolves_hidden_slot_and_moves_card() {
 
     push_choose_zone_card(
         &mut state,
-        Seat(0),
-        Seat(2),
-        true,
-        true,
-        true,
-        Zone::Hand(Seat(0)),
-        MoveReason::Obtain,
+        ChooseZoneRequest {
+            allow_hand: true,
+            allow_equip: true,
+            allow_judge: true,
+            ..ChooseZoneRequest::new(Seat(0), Seat(2), Zone::Hand(Seat(0)), MoveReason::Obtain)
+        },
     );
 
     let prompt = match step_until_decision(&mut state, &mut sink) {
