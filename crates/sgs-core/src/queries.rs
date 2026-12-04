@@ -157,10 +157,7 @@ pub fn is_valid_card_target(
                 && !has_delayed_trick(state, target, CardKind::SupplyShortage)
         }
         CardKind::SavageAssault | CardKind::ArcheryAttack => user != target,
-        CardKind::PeachGarden => {
-            state.players[target.index()].hp < state.players[target.index()].max_hp
-        }
-        CardKind::AmazingGrace => true,
+        CardKind::PeachGarden | CardKind::AmazingGrace => true,
         CardKind::Nullification => false,
         other if other.equip_slot().is_some() => user == target,
         _ => false,

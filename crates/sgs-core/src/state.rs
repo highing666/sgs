@@ -577,6 +577,9 @@ pub enum BasicEffectKind {
         amount: u8,
     },
     DrinkDrunk,
+    Draw {
+        count: u8,
+    },
 }
 
 /// Lightweight continuation frame for resolving Peach, Alcohol, or post-ProcessingZone card cleanup.
@@ -775,6 +778,45 @@ impl Default for EightDiagramFrame {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MultiTrickStage {
+    #[default]
+    MoveToProcessing,
+    RevealAmazingGrace,
+    TargetConfirmed,
+    Nullify,
+    Effect,
+    Cleanup,
+}
+
+/// Explicit continuation frame for multi-target normal tricks (`SavageAssault`, `ArcheryAttack`,
+/// `PeachGarden`, `AmazingGrace`) and `IronChain` `Use` (M1-5 / #25).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MultiTrickFrame {
+    pub user: Seat,
+    pub card_play: CardPlay,
+    pub targets: FixedVec<Seat, 8>,
+    pub target_idx: u8,
+    pub stage: MultiTrickStage,
+    pub current_target_nullified: bool,
+    pub cancel_current_target: bool,
+    pub eight_diagram_checked: bool,
+    /// Revealed public cards in `ProcessingZone` for `AmazingGrace`.
+    pub amazing_grace_pool: FixedVec<CardId, 8>,
+}
+
+/// Explicit continuation frame for elemental (`Fire` / `Thunder`) `Chained` damage conduction
+/// in strict `Seat Order` starting from `state.active_turn_seat` (M1-5 / #25).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChainPropagateFrame {
+    pub source: Option<Seat>,
+    pub amount: u8,
+    pub element: DamageElement,
+    pub from_card: Option<CardPlay>,
+    pub origin_seat: Seat,
+    pub seat_offset: u8,
+}
+
 /// Explicit continuation stack frame (ADR-0004: pure data, `Copy`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
@@ -796,6 +838,8 @@ pub enum Frame {
     Retrial(RetrialFrame),
     DelayedTrick(DelayedTrickFrame),
     EightDiagram(EightDiagramFrame),
+    MultiTrick(MultiTrickFrame),
+    ChainPropagate(ChainPropagateFrame),
 }
 
 impl Default for Frame {
@@ -957,6 +1001,10 @@ impl StackEntry {
                         h.write_u8(amount);
                     }
                     BasicEffectKind::DrinkDrunk => h.write_u8(2),
+                    BasicEffectKind::Draw { count } => {
+                        h.write_u8(3);
+                        h.write_u8(count);
+                    }
                 }
                 h.write_u8(f.cards.len() as u8);
                 for &c in f.cards.iter() {
@@ -1105,6 +1153,45 @@ impl StackEntry {
                     None => h.write_u8(0),
                 }
             }
+            Frame::MultiTrick(f) => {
+                h.write_u8(18);
+                h.write_u8(f.user.0);
+                hash_card_play(&f.card_play, h);
+                h.write_u8(f.targets.len() as u8);
+                for &t in f.targets.iter() {
+                    h.write_u8(t.0);
+                }
+                h.write_u8(f.target_idx);
+                h.write_u8(f.stage as u8);
+                h.write_bool(f.current_target_nullified);
+                h.write_bool(f.cancel_current_target);
+                h.write_bool(f.eight_diagram_checked);
+                h.write_u8(f.amazing_grace_pool.len() as u8);
+                for &c in f.amazing_grace_pool.iter() {
+                    h.write_u8(c.0);
+                }
+            }
+            Frame::ChainPropagate(f) => {
+                h.write_u8(19);
+                match f.source {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u8(f.amount);
+                h.write_u8(f.element as u8);
+                match &f.from_card {
+                    Some(cp) => {
+                        h.write_u8(1);
+                        hash_card_play(cp, h);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u8(f.origin_seat.0);
+                h.write_u8(f.seat_offset);
+            }
         }
     }
 }
@@ -1188,6 +1275,12 @@ pub enum PendingDecisionKind {
     SelectRetrialCard {
         black_only: bool,
     },
+    RespondMultiTrick {
+        trick_kind: CardKind,
+        user: Seat,
+        target: Seat,
+    },
+    SelectAmazingGraceCard,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1307,6 +1400,19 @@ impl PendingDecision {
             PendingDecisionKind::SelectRetrialCard { black_only } => {
                 h.write_u8(11);
                 h.write_bool(black_only);
+            }
+            PendingDecisionKind::RespondMultiTrick {
+                trick_kind,
+                user,
+                target,
+            } => {
+                h.write_u8(12);
+                h.write_u8(trick_kind as u8);
+                h.write_u8(user.0);
+                h.write_u8(target.0);
+            }
+            PendingDecisionKind::SelectAmazingGraceCard => {
+                h.write_u8(13);
             }
         }
     }

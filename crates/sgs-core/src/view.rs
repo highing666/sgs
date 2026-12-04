@@ -1,5 +1,6 @@
 use crate::engine::compute_playable_cards;
 use crate::engine::judge::eligible_retrial_cards;
+use crate::engine::tricks_multi::remaining_amazing_grace_cards;
 use crate::protocol::{
     ActiveDecisionView, CardView, ChooseOptionReason, ChooseZoneReason, DyingContext,
     EquipSlotsView, GodView, JudgeCardView, NullifyContext, PlayerView, ProcessingCardView, Prompt,
@@ -223,6 +224,38 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
             allow_pass: true,
             selectable_cards: eligible_retrial_cards(state, pending.seat, black_only),
             reason: SelectCardsReason::SkillDiscard,
+            is_combinatorial: false,
+        },
+        PendingDecisionKind::RespondMultiTrick {
+            trick_kind,
+            user,
+            target,
+        } => {
+            let required_cards = match trick_kind {
+                CardKind::SavageAssault => {
+                    vec![CardKind::Slash, CardKind::FireSlash, CardKind::ThunderSlash]
+                }
+                CardKind::ArcheryAttack => vec![CardKind::Jink],
+                _ => Vec::new(),
+            };
+            PromptKind::RespondCard {
+                respond_kind: RespondKind::Respond,
+                required_cards,
+                min_count: 1,
+                max_count: 1,
+                allow_pass: true,
+                nullify_ctx: None,
+                dying_ctx: None,
+                source_seat: Some(user),
+                target_seat: Some(target),
+            }
+        }
+        PendingDecisionKind::SelectAmazingGraceCard => PromptKind::SelectCards {
+            min_count: 1,
+            max_count: 1,
+            allow_pass: false,
+            selectable_cards: remaining_amazing_grace_cards(state),
+            reason: SelectCardsReason::AmazingGrace,
             is_combinatorial: false,
         },
     };

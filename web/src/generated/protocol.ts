@@ -124,7 +124,7 @@ export type DyingContext = { dying_seat: Seat, peaches_needed: number, allow_alc
 
 export type ChooseZoneReason = "Snatch" | "Dismantlement" | "IceSword" | "KylinBow" | "SkillPick";
 
-export type SelectCardsReason = "DiscardPhase" | "Pindian" | "FireAttackShow" | "FireAttackDiscard" | "AxeForceHit" | "DoubleSwordsDiscard" | "SkillDiscard";
+export type SelectCardsReason = "DiscardPhase" | "Pindian" | "FireAttackShow" | "FireAttackDiscard" | "AxeForceHit" | "DoubleSwordsDiscard" | "AmazingGrace" | "SkillDiscard";
 
 export type SelectTargetsReason = "SkillTarget" | "ExtraTargets" | "TransferTarget";
 
