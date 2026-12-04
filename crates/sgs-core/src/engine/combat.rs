@@ -2,9 +2,10 @@
 //! Death sequence & win-condition priority (M1-2 / #21).
 
 use crate::deck::card_def;
+use crate::engine::equip;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{ActionError, PlayableCardHint};
+use crate::protocol::{ActionError, PlayableCardHint, RespondKind};
 use crate::queries::{alive_seats_in_order, can_use_slash_in_play_phase, is_valid_card_target};
 use crate::skills::{SkillId, Timing};
 use crate::state::{
@@ -295,6 +296,7 @@ pub fn push_slash<S: EventSink>(
         jinks_used: 0,
         dodged: false,
         cancel_current_target: false,
+        eight_diagram_checked: false,
     })));
 
     let moves: Vec<(CardId, Zone, Option<CardKind>)> = card_play
@@ -346,6 +348,32 @@ pub fn push_lose_hp(state: &mut GameState, target: Seat, amount: u8) {
         target,
         amount,
     })));
+}
+
+/// Inspect the active (topmost non-interrupted) `SlashFrame` on the continuation stack.
+pub fn active_slash_frame(state: &GameState) -> Option<&SlashFrame> {
+    for entry in state.stack.iter().rev() {
+        if entry.interrupted {
+            continue;
+        }
+        if let Frame::Slash(frame) = &entry.frame {
+            return Some(frame);
+        }
+    }
+    None
+}
+
+/// Mutably access the active (topmost non-interrupted) `SlashFrame` on the continuation stack.
+pub fn active_slash_frame_mut(state: &mut GameState) -> Option<&mut SlashFrame> {
+    for entry in state.stack.iter_mut().rev() {
+        if entry.interrupted {
+            continue;
+        }
+        if let Frame::Slash(frame) = &mut entry.frame {
+            return Some(frame);
+        }
+    }
+    None
 }
 
 /// Inspect the active (topmost non-interrupted) `DamageFrame` on the continuation stack.
@@ -806,7 +834,7 @@ pub(crate) fn apply_dying_response<S: EventSink>(
 }
 
 /// Advance the top `SlashFrame`. Returns `true` if awaiting a Jink `RespondCard` decision.
-pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, _sink: &mut S) -> bool {
+pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> bool {
     let Some(&top) = state.stack.last() else {
         return false;
     };
@@ -852,6 +880,7 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, _sink: &mut S) -> 
             frame.jinks_used = 0;
             frame.dodged = false;
             frame.cancel_current_target = false;
+            frame.eight_diagram_checked = false;
             frame.stage = SlashStage::TargetConfirmed;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Slash(frame);
@@ -906,12 +935,39 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, _sink: &mut S) -> 
                 }
                 return false;
             }
+            if frame.jinks_used == 0
+                && let Some(armor_skill) =
+                    equip::armor_blocks_slash(state, target, &frame.card_play, frame.ignore_armor)
+            {
+                sink.emit(GameEvent::SkillTriggered {
+                    seat: target,
+                    skill_id: armor_skill,
+                    timing: Timing::TargetConfirmed,
+                });
+                frame.target_idx += 1;
+                frame.stage = SlashStage::TargetSpecified;
+                if let Some(slot) = state.stack.last_mut() {
+                    slot.frame = Frame::Slash(frame);
+                }
+                return false;
+            }
             if frame.jinks_used >= frame.jink_required {
                 frame.dodged = true;
                 frame.stage = SlashStage::AfterJink;
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::Slash(frame);
                 }
+                return false;
+            }
+            if !frame.eight_diagram_checked
+                && equip::active_armor(state, target, frame.ignore_armor)
+                    == Some(CardKind::EightDiagram)
+            {
+                frame.eight_diagram_checked = true;
+                if let Some(slot) = state.stack.last_mut() {
+                    slot.frame = Frame::Slash(frame);
+                }
+                equip::push_eight_diagram(state, target, RespondKind::Use);
                 return false;
             }
             let prompt_id = state.alloc_prompt_id();
@@ -984,6 +1040,7 @@ pub(crate) fn apply_slash_jink_response<S: EventSink>(
                 targets: Vec::new(),
             });
             frame.jinks_used = frame.jinks_used.saturating_add(1);
+            frame.eight_diagram_checked = false;
             if frame.jinks_used >= frame.jink_required {
                 frame.dodged = true;
                 frame.stage = SlashStage::AfterJink;

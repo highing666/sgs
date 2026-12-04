@@ -1,4 +1,6 @@
+use crate::deck::card_def;
 use crate::engine::combat::{active_damage_frame, active_damage_frame_mut, active_death_frame};
+use crate::engine::equip::equip_skill_id;
 use crate::engine::judge::{
     active_judge_frame, can_seat_retrial, eligible_retrial_cards, push_retrial_select,
 };
@@ -9,10 +11,14 @@ use crate::state::{
     Frame, GameState, PendingDecision, PendingDecisionKind, RetrialMode, TriggerStage,
     TriggerWindowFrame,
 };
-use crate::types::{CardId, CardKind, EquipSlot, FixedVec, MoveReason, SEAT_COUNT, Seat, Zone};
+use crate::types::{
+    CardId, CardKind, DamageElement, EquipSlot, FixedVec, MoveReason, SEAT_COUNT, Seat, Zone,
+};
 
 /// Collect matching active skills for `(seat, timing, bucket)` that have not yet been resolved
-/// in this `(bucket, seat)` scan. Respects `skills_sealed_until_turn_end` (seals non-locked General skills).
+/// in this `(bucket, seat)` scan. Dynamically queries both `extra_skills` (indices 0..4) and
+/// currently equipped items in `EquipmentZone` (indices 4..8).
+/// Respects `skills_sealed_until_turn_end` (seals non-locked General skills only).
 fn collect_matching_skills(
     state: &GameState,
     seat: Seat,
@@ -27,25 +33,54 @@ fn collect_matching_skills(
         return out;
     }
 
-    for (slot_idx, &skill_id) in player.extra_skills.iter().enumerate() {
+    let mut try_add = |slot_idx: usize, skill_id: SkillId| {
         if slot_idx >= 16 || (resolved_mask & (1u16 << slot_idx)) != 0 {
-            continue;
+            return;
         }
         let meta = skill_meta(skill_id);
         if meta.bucket != bucket || !meta.timings.contains(timing) {
-            continue;
+            return;
         }
         if player.skills_sealed_until_turn_end
             && meta.bucket == SkillBucket::General
             && !meta.is_locked
         {
-            continue;
+            return;
         }
-        if !skill_condition_met(state, seat, skill_id, move_batch_idx) {
-            continue;
+        if !skill_condition_met(state, seat, skill_id, timing, move_batch_idx) {
+            return;
         }
-        out.push((slot_idx, skill_id));
+        let _ = out.try_push((slot_idx, skill_id));
+    };
+
+    for (slot_idx, &skill_id) in player.extra_skills.iter().enumerate() {
+        try_add(slot_idx, skill_id);
     }
+
+    if bucket == SkillBucket::Equipment {
+        for slot in EquipSlot::ALL {
+            if let Some(card_id) = state.zones.equip(seat, slot)
+                && let Some(skill_id) = equip_skill_id(card_def(card_id).kind)
+            {
+                try_add(4 + slot.index(), skill_id);
+            }
+        }
+        // SilverLion leaves EquipmentZone before AfterCardsMove fires, so detect it from the move batch.
+        if timing == Timing::AfterCardsMove
+            && let Some(idx) = move_batch_idx
+            && state.move_batches[usize::from(idx)]
+                .entries
+                .iter()
+                .any(|e| {
+                    card_def(e.card_id).kind == CardKind::SilverLion
+                        && e.expected_from == Zone::EquipmentZone(seat, EquipSlot::Armor)
+                        && e.to != Zone::EquipmentZone(seat, EquipSlot::Armor)
+                })
+        {
+            try_add(8, SkillId::SilverLion);
+        }
+    }
+
     out
 }
 
@@ -53,10 +88,40 @@ fn skill_condition_met(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
+    timing: Timing,
     move_batch_idx: Option<u8>,
 ) -> bool {
-    match skill_id {
-        SkillId::HookInterceptBeforeMove => {
+    match (skill_id, timing) {
+        (SkillId::VineArmor, Timing::DamageModify) => {
+            active_damage_frame(state).is_some_and(|dmg| {
+                !dmg.prevented
+                    && dmg.amount > 0
+                    && dmg.target == seat
+                    && dmg.element == DamageElement::Fire
+                    && !dmg.ignore_armor
+            })
+        }
+        (SkillId::SilverLion, Timing::DamageTaken) => {
+            active_damage_frame(state).is_some_and(|dmg| {
+                !dmg.prevented && dmg.amount > 1 && dmg.target == seat && !dmg.ignore_armor
+            })
+        }
+        (SkillId::SilverLion, Timing::AfterCardsMove) => {
+            let p = &state.players[seat.index()];
+            p.alive
+                && p.hp < p.max_hp
+                && move_batch_idx.is_some_and(|idx| {
+                    state.move_batches[usize::from(idx)]
+                        .entries
+                        .iter()
+                        .any(|e| {
+                            card_def(e.card_id).kind == CardKind::SilverLion
+                                && e.expected_from == Zone::EquipmentZone(seat, EquipSlot::Armor)
+                                && e.to != Zone::EquipmentZone(seat, EquipSlot::Armor)
+                        })
+                })
+        }
+        (SkillId::HookInterceptBeforeMove, _) => {
             let Some(idx) = move_batch_idx else {
                 return false;
             };
@@ -65,19 +130,22 @@ fn skill_condition_met(
                 e.to != Zone::Hand(seat) && state.zones.zone_of(e.card_id) == e.expected_from
             })
         }
-        SkillId::HookLockedGeneralPrepare
-        | SkillId::HookOptionalGeneralPrepare
-        | SkillId::HookOptionalGeneralPrepareAlt
-        | SkillId::HookOptionalEquipPrepare
-        | SkillId::HookOptionalRulePrepare => true,
-        SkillId::HookBeforeDamagePrevent | SkillId::HookDamageModifyPlusOne => {
+        (
+            SkillId::HookLockedGeneralPrepare
+            | SkillId::HookOptionalGeneralPrepare
+            | SkillId::HookOptionalGeneralPrepareAlt
+            | SkillId::HookOptionalEquipPrepare
+            | SkillId::HookOptionalRulePrepare,
+            _,
+        ) => true,
+        (SkillId::HookBeforeDamagePrevent | SkillId::HookDamageModifyPlusOne, _) => {
             active_damage_frame(state)
                 .is_some_and(|dmg| !dmg.prevented && dmg.amount > 0 && dmg.target == seat)
         }
-        SkillId::HookDamagedDrawOne => {
+        (SkillId::HookDamagedDrawOne, _) => {
             active_damage_frame(state).is_some_and(|dmg| dmg.target == seat)
         }
-        SkillId::HookBeforeDeathCaptureAll => active_death_frame(state).is_some_and(|death| {
+        (SkillId::HookBeforeDeathCaptureAll, _) => active_death_frame(state).is_some_and(|death| {
             death.dead_seat != seat
                 && (!state.zones.hand(death.dead_seat).is_empty()
                     || EquipSlot::ALL
@@ -85,14 +153,16 @@ fn skill_condition_met(
                         .any(|&slot| state.zones.equip(death.dead_seat, slot).is_some())
                     || !state.zones.judge_zone(death.dead_seat).is_empty())
         }),
-        SkillId::HookOptionalRetrialDiscard | SkillId::HookOptionalRetrialSwap => {
+        (SkillId::HookOptionalRetrialDiscard | SkillId::HookOptionalRetrialSwap, _) => {
             can_seat_retrial(state, seat) && !eligible_retrial_cards(state, seat, false).is_empty()
         }
-        SkillId::HookOptionalJudgeResolvedCapture => active_judge_frame(state).is_some_and(|j| {
-            j.seat == seat
-                && j.card_id
-                    .is_some_and(|c| state.zones.zone_of(c) == Zone::ProcessingZone)
-        }),
+        (SkillId::HookOptionalJudgeResolvedCapture, _) => {
+            active_judge_frame(state).is_some_and(|j| {
+                j.seat == seat
+                    && j.card_id
+                        .is_some_and(|c| state.zones.zone_of(c) == Zone::ProcessingZone)
+            })
+        }
         _ => false,
     }
 }
@@ -113,6 +183,28 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     });
 
     match skill_id {
+        SkillId::VineArmor => {
+            if let Some(dmg) = active_damage_frame_mut(state) {
+                dmg.amount = dmg.amount.saturating_add(1);
+            }
+        }
+        SkillId::SilverLion => match timing {
+            Timing::DamageTaken => {
+                if let Some(dmg) = active_damage_frame_mut(state)
+                    && dmg.amount > 1
+                {
+                    dmg.amount = 1;
+                }
+            }
+            Timing::AfterCardsMove => {
+                let p = &mut state.players[seat.index()];
+                if p.alive && p.hp < p.max_hp {
+                    p.hp += 1;
+                    sink.emit(GameEvent::HpRecovered { seat, amount: 1 });
+                }
+            }
+            _ => {}
+        },
         SkillId::HookInterceptBeforeMove => {
             if let Some(idx) = move_batch_idx
                 && let Some(first) = state.move_batches[usize::from(idx)]
