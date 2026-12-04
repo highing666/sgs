@@ -1,0 +1,7 @@
+/target/
+/replays/
+web/node_modules/
+web/dist/
+.DS_Store
+*.swp
+*.swo
