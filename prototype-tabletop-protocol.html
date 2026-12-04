@@ -1,0 +1,2809 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>[PROTOTYPE #9] 三国杀 8 人军争 — 协议 Schema 与低保真牌桌交互原型</title>
+<style>
+  /*
+   * THROWAWAY PROTOTYPE for Wayfinder Ticket #9:
+   * - Validates 3 structurally different 8-seat tabletop UI layouts (?variant=A|B|C)
+   * - Validates PlayerView / Prompt / Action / GameEvent / Replay Schema + Zero-Leak Audit
+   * - Validates Desktop Landscape + Mobile Responsive pure-click interactions
+   * Do NOT ship this file to production.
+   */
+  :root {
+    --bg: #0f1115;
+    --surface: #171a21;
+    --surface-2: #1f2430;
+    --surface-3: #282f3e;
+    --border: #31394a;
+    --border-strong: #49556e;
+    --text: #e8ecf4;
+    --text-muted: #9aa5b8;
+    --text-dim: #6c778b;
+    --accent: #e09f3e;
+    --accent-bg: rgba(224, 159, 62, 0.14);
+    --ok: #38b000;
+    --ok-bg: rgba(56, 176, 0, 0.14);
+    --danger: #e63946;
+    --danger-bg: rgba(230, 57, 70, 0.15);
+    --info: #4ea8de;
+    --info-bg: rgba(78, 168, 222, 0.15);
+    --purple: #9d79f2;
+    --purple-bg: rgba(157, 121, 242, 0.16);
+    --wei: #4c8bf5;
+    --shu: #e05a47;
+    --wu: #43aa6f;
+    --qun: #b58d3d;
+    --radius: 8px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.45;
+    min-height: 100vh;
+    padding-bottom: 68px; /* space for floating variant bar */
+  }
+
+  button {
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 5px 10px;
+    transition: background 0.12s, border-color 0.12s, transform 0.08s;
+  }
+  button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-strong); }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.primary { background: var(--accent); color: #121212; border-color: var(--accent); font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: #ebb055; }
+  button.danger { background: var(--danger-bg); color: #ff8a93; border-color: rgba(230,57,70,0.5); }
+  button.ok { background: var(--ok-bg); color: #84e85c; border-color: rgba(56,176,0,0.45); }
+  button.info { background: var(--info-bg); color: #8fd0f7; border-color: rgba(78,168,222,0.45); }
+  button.active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+  /* Top Prototype Banner & Scenario Bar */
+  .proto-header {
+    background: #13161d;
+    border-bottom: 1px solid var(--border);
+    padding: 8px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+  }
+  .proto-badge {
+    background: #402711;
+    color: #ffb866;
+    border: 1px solid #8a5018;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 4px;
+    letter-spacing: 0.3px;
+  }
+  .proto-title { font-weight: 600; font-size: 13px; }
+  .proto-question {
+    width: 100%;
+    font-size: 12px;
+    color: var(--text-muted);
+    background: rgba(255,255,255,0.025);
+    border-left: 3px solid var(--accent);
+    padding: 5px 10px;
+    border-radius: 0 4px 4px 0;
+  }
+  .header-controls {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .audit-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid;
+  }
+  .audit-pill.pass { background: var(--ok-bg); color: #8ae863; border-color: rgba(56,176,0,0.45); }
+  .audit-pill.fail { background: var(--danger-bg); color: #ff8089; border-color: var(--danger); }
+
+  /* Guided Scenario Tabs */
+  .scenario-bar {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 6px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .scenario-label { font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.5px; margin-right: 4px; }
+  .scenario-tab {
+    font-size: 12px;
+    padding: 4px 9px;
+    border-radius: 5px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-muted);
+  }
+  .scenario-tab:hover { background: var(--surface-2); color: var(--text); }
+  .scenario-tab.active {
+    background: var(--accent-bg);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .scenario-desc-strip {
+    background: #141822;
+    border-bottom: 1px solid var(--border);
+    padding: 6px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .walkthrough-steps {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .step-chip {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .step-chip.done { border-color: rgba(56,176,0,0.5); color: #84e85c; background: var(--ok-bg); }
+  .step-chip.current { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); font-weight: 600; }
+
+  /* Mobile Preview Shell */
+  .app-viewport {
+    width: 100%;
+    margin: 0 auto;
+    transition: max-width 0.2s;
+  }
+  .app-viewport.mobile-sim {
+    max-width: 410px;
+    border-left: 2px solid var(--border-strong);
+    border-right: 2px solid var(--border-strong);
+    box-shadow: 0 0 40px rgba(0,0,0,0.6);
+    background: var(--bg);
+  }
+
+  /* Main Workspace Container: Tabletop + Optional Schema Drawer */
+  .workspace {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 10px;
+    padding: 10px 14px;
+  }
+  .workspace.with-inspector {
+    grid-template-columns: minmax(0, 1fr) 390px;
+  }
+  .app-viewport.mobile-sim .workspace.with-inspector {
+    grid-template-columns: 1fr;
+  }
+  @media (max-width: 1180px) {
+    .workspace.with-inspector { grid-template-columns: 1fr; }
+  }
+
+  /* Shared domain badges & visual atoms */
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 3px;
+    font-weight: 600;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .tag-lord { background: rgba(224,159,62,0.2); color: #f6c46d; border-color: rgba(224,159,62,0.5); }
+  .tag-loyalist { background: rgba(235,190,60,0.14); color: #f2d98d; border-color: rgba(235,190,60,0.4); }
+  .tag-rebel { background: rgba(67,170,111,0.18); color: #7be0a2; border-color: rgba(67,170,111,0.45); }
+  .tag-renegade { background: rgba(78,168,222,0.18); color: #8ad0fa; border-color: rgba(78,168,222,0.45); }
+  .tag-unknown { background: rgba(255,255,255,0.06); color: var(--text-dim); border-color: var(--border); }
+  .tag-chained { background: rgba(78,168,222,0.22); color: #90d7ff; border-color: #4ea8de; }
+  .tag-turned { background: rgba(157,121,242,0.22); color: #cbb6ff; border-color: #9d79f2; }
+  .tag-drunk { background: rgba(230,57,70,0.22); color: #ff99a2; border-color: #e63946; }
+  .tag-sealed { background: rgba(255,150,50,0.2); color: #ffb366; border-color: #e07a24; }
+  .tag-ai { background: rgba(157,121,242,0.16); color: #c7b0ff; border-color: rgba(157,121,242,0.4); }
+  .tag-human { background: rgba(56,176,0,0.12); color: #95eb75; border-color: rgba(56,176,0,0.35); }
+  .tag-dead { background: rgba(230,57,70,0.25); color: #ff858f; border-color: rgba(230,57,70,0.6); }
+
+  .kingdom-dot {
+    display: inline-block;
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .k-Wei { background: var(--wei); }
+  .k-Shu { background: var(--shu); }
+  .k-Wu { background: var(--wu); }
+  .k-Qun { background: var(--qun); }
+
+  .hp-bar { display: inline-flex; gap: 3px; align-items: center; }
+  .hp-pip {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: var(--ok); border: 1px solid rgba(255,255,255,0.2);
+  }
+  .hp-pip.low { background: var(--danger); }
+  .hp-pip.mid { background: var(--accent); }
+  .hp-pip.empty { background: transparent; border-color: var(--border-strong); }
+
+  /* Seat Card */
+  .seat-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 7px 9px;
+    min-height: 112px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 5px;
+    position: relative;
+    transition: border-color 0.14s, box-shadow 0.14s, background 0.14s;
+  }
+  .seat-card.state-chained {
+    border-left: 4px solid #4ea8de;
+    background-image: linear-gradient(135deg, rgba(78,168,222,0.11) 0%, transparent 45%);
+  }
+  .seat-card.state-turned {
+    background-image: repeating-linear-gradient(-45deg, rgba(157,121,242,0.10), rgba(157,121,242,0.10) 6px, transparent 6px, transparent 12px);
+    border-style: dashed;
+    border-color: rgba(157,121,242,0.7);
+  }
+  .zone-chip.equip-usable {
+    cursor: pointer;
+    border-color: var(--accent);
+    background: var(--accent-bg);
+    color: #ffd080;
+    font-weight: 600;
+  }
+  .zone-chip.equip-usable.active {
+    background: var(--accent);
+    color: #121212;
+  }
+  .seat-card.dead { opacity: 0.52; filter: grayscale(0.6); }
+  .seat-card.turn-active { border-color: #6078a8; }
+  .seat-card.decision-active {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent), 0 0 14px rgba(224,159,62,0.18);
+  }
+  .seat-card.targetable {
+    cursor: pointer;
+    border-color: var(--info);
+    background: rgba(78, 168, 222, 0.08);
+    box-shadow: 0 0 0 1px rgba(78,168,222,0.55);
+  }
+  .seat-card.targetable:hover { background: rgba(78, 168, 222, 0.16); }
+  .seat-card.selected-target {
+    border-color: var(--danger);
+    background: rgba(230, 57, 70, 0.16);
+    box-shadow: 0 0 0 2px var(--danger);
+  }
+  .seat-card.self-seat { border-color: rgba(56,176,0,0.45); }
+
+  .seat-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .seat-id-name {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 600;
+    font-size: 13px;
+    min-width: 0;
+  }
+  .seat-num {
+    font-family: var(--mono);
+    font-size: 11px;
+    background: var(--surface-3);
+    padding: 0 4px;
+    border-radius: 3px;
+    color: var(--text-muted);
+  }
+  .seat-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .seat-zones {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 11px;
+  }
+  .zone-chip {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: var(--text);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .zone-chip.judge { border-color: rgba(224,159,62,0.55); background: rgba(224,159,62,0.1); color: #f6c978; }
+  .zone-chip.special { border-color: rgba(157,121,242,0.55); background: rgba(157,121,242,0.12); color: #d3bfff; }
+  .ai-thinking-banner {
+    background: rgba(224,159,62,0.15);
+    border: 1px dashed var(--accent);
+    color: #f6c978;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .god-hand-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+    margin-top: 2px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--border);
+  }
+  .mini-card {
+    font-size: 10px;
+    padding: 1px 4px;
+    border-radius: 3px;
+    background: #232834;
+    border: 1px solid var(--border-strong);
+    font-family: var(--mono);
+  }
+  .suit-red { color: #ff6b78; }
+  .suit-black { color: #d4dce8; }
+
+  /* Hand Cards (Clickable) */
+  .hand-tray {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    align-items: stretch;
+  }
+  .play-card {
+    width: 82px;
+    min-height: 98px;
+    background: linear-gradient(180deg, #252b38 0%, #1c212c 100%);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    cursor: pointer;
+    user-select: none;
+    transition: transform 0.12s, border-color 0.12s, box-shadow 0.12s;
+    position: relative;
+  }
+  .play-card.unplayable { opacity: 0.42; cursor: not-allowed; }
+  .play-card:hover:not(.unplayable) { transform: translateY(-4px); border-color: var(--info); }
+  .play-card.selected {
+    transform: translateY(-8px);
+    border-color: var(--accent);
+    box-shadow: 0 4px 16px rgba(224,159,62,0.32);
+    background: linear-gradient(180deg, #332c20 0%, #221f1a 100%);
+  }
+  .card-rank-suit { font-family: var(--mono); font-size: 12px; font-weight: 700; display: flex; justify-content: space-between; }
+  .card-name { font-weight: 700; font-size: 13px; text-align: center; margin: 4px 0; }
+  .card-kind { font-size: 10px; color: var(--text-dim); text-align: center; }
+  .card-id-pill { font-family: var(--mono); font-size: 9px; color: var(--text-dim); text-align: right; }
+
+  /* Card Back (Blind Pick HiddenHandSlot) */
+  .blind-slot-card {
+    width: 78px;
+    height: 92px;
+    background: repeating-linear-gradient(45deg, #222938, #222938 6px, #2a3245 6px, #2a3245 12px);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    cursor: pointer;
+    color: var(--text);
+  }
+  .blind-slot-card:hover { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .blind-slot-card .slot-label { font-family: var(--mono); font-size: 11px; background: rgba(0,0,0,0.55); padding: 2px 6px; border-radius: 4px; }
+
+  /* Prompt Workbench Panel */
+  .prompt-box {
+    background: #1b202b;
+    border: 1px solid var(--accent);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .prompt-box.waiting {
+    border-color: var(--border-strong);
+    background: var(--surface);
+  }
+  .prompt-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .prompt-title { font-weight: 700; font-size: 13px; color: #f6c978; }
+  .prompt-box.waiting .prompt-title { color: var(--text-muted); }
+  .prompt-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* Center Processing Zone & Table Info */
+  .center-felt {
+    background: radial-gradient(ellipse at center, #1b242c 0%, #131820 100%);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 165px;
+    justify-content: space-between;
+  }
+  .pile-counters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+    align-items: center;
+  }
+  .pile-pill {
+    background: rgba(0,0,0,0.3);
+    border: 1px solid var(--border);
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-family: var(--mono);
+  }
+  .processing-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    min-height: 52px;
+    padding: 6px 8px;
+    background: rgba(0,0,0,0.22);
+    border-radius: 6px;
+    border: 1px dashed var(--border);
+  }
+
+  /* Battle Log */
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .panel-header {
+    padding: 7px 10px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .log-list {
+    padding: 6px 8px;
+    overflow-y: auto;
+    max-height: 360px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .log-item {
+    padding: 4px 6px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.02);
+    border-left: 2px solid var(--border-strong);
+    color: var(--text-muted);
+  }
+  .log-item.recent { border-left-color: var(--accent); color: var(--text); background: rgba(224,159,62,0.08); }
+  .log-item.clickable { cursor: pointer; }
+  .log-item.clickable:hover { background: var(--surface-2); }
+  .log-item.replay-current { border-left-color: var(--info); background: var(--info-bg); color: var(--text); }
+  .log-seq { font-family: var(--mono); font-size: 10px; color: var(--text-dim); margin-right: 5px; }
+
+  /* Replay Controls */
+  .replay-bar {
+    background: #17202b;
+    border: 1px solid var(--info);
+    border-radius: var(--radius);
+    padding: 9px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .replay-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    justify-content: space-between;
+  }
+  .replay-slider { flex: 1; min-width: 140px; accent-color: var(--info); }
+
+  /* Special Prompt Workbenches (Drafting / Guanxing / Yiji / BlindPick) */
+  .workbench-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: flex-start;
+  }
+  .general-pick-card {
+    width: 148px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 8px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .general-pick-card:hover { border-color: var(--info); }
+  .general-pick-card.selected { border-color: var(--accent); background: var(--accent-bg); }
+  .guanxing-lane {
+    flex: 1;
+    min-width: 210px;
+    background: rgba(0,0,0,0.22);
+    border: 1px dashed var(--border-strong);
+    border-radius: 6px;
+    padding: 8px;
+  }
+  .guanxing-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 5px 7px;
+    margin-top: 5px;
+  }
+
+  /* ==================== VARIANT A: Classic Ring + Right Battle Log ==================== */
+  .variant-a-shell {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 290px;
+    gap: 10px;
+    align-items: start;
+  }
+  .ring-table {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, 1fr);
+    grid-template-rows: auto auto auto;
+    gap: 8px;
+    align-items: stretch;
+  }
+  .ring-top-row {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .ring-left-col { display: grid; grid-template-rows: repeat(2, 1fr); gap: 8px; }
+  .ring-right-col { display: grid; grid-template-rows: repeat(2, 1fr); gap: 8px; }
+  .ring-center { display: flex; flex-direction: column; gap: 8px; }
+  .ring-self { grid-column: 1 / -1; }
+
+  .app-viewport.mobile-sim .variant-a-shell,
+  .app-viewport.mobile-sim .ring-table {
+    grid-template-columns: 1fr;
+  }
+  .app-viewport.mobile-sim .ring-top-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .app-viewport.mobile-sim .ring-left-col,
+  .app-viewport.mobile-sim .ring-right-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  @media (max-width: 960px) {
+    .variant-a-shell, .ring-table { grid-template-columns: 1fr; }
+    .ring-top-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ring-left-col, .ring-right-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  /* ==================== VARIANT B: Tactical Matrix + Docked Cockpit ==================== */
+  .variant-b-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .b-upper {
+    display: grid;
+    grid-template-columns: minmax(0, 1.55fr) minmax(260px, 0.85fr);
+    gap: 10px;
+    align-items: start;
+  }
+  .tactical-matrix {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .matrix-row-card {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 4px 8px;
+  }
+  .cockpit-dock {
+    background: #151923;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: grid;
+    grid-template-columns: 240px minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+  .app-viewport.mobile-sim .b-upper,
+  .app-viewport.mobile-sim .cockpit-dock { grid-template-columns: 1fr; }
+  .app-viewport.mobile-sim .tactical-matrix { grid-template-columns: 1fr; }
+  @media (max-width: 960px) {
+    .b-upper, .cockpit-dock { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 600px) {
+    .tactical-matrix { grid-template-columns: 1fr; }
+  }
+
+  /* ==================== VARIANT C: Split-Stage Focus + Seat Order Ribbon ==================== */
+  .variant-c-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .seat-ribbon {
+    display: grid;
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    gap: 5px;
+  }
+  .ribbon-tile {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 6px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 11px;
+  }
+  .ribbon-tile.decision-active { border-color: var(--accent); background: var(--accent-bg); }
+  .ribbon-tile.pinned { border-color: var(--info); box-shadow: inset 0 0 0 1px var(--info); }
+  .ribbon-tile.targetable { border-color: var(--info); background: rgba(78,168,222,0.12); }
+  .ribbon-tile.selected-target { border-color: var(--danger); background: var(--danger-bg); }
+  .ribbon-tile.dead { opacity: 0.45; }
+
+  .c-main-stage {
+    display: grid;
+    grid-template-columns: 270px minmax(0, 1fr) 260px;
+    gap: 9px;
+    align-items: start;
+  }
+  .app-viewport.mobile-sim .seat-ribbon { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .app-viewport.mobile-sim .c-main-stage { grid-template-columns: 1fr; }
+  @media (max-width: 1020px) {
+    .seat-ribbon { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .c-main-stage { grid-template-columns: 1fr; }
+  }
+
+  /* Schema Inspector Drawer */
+  .inspector-panel {
+    background: #12151c;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 150px);
+    position: sticky;
+    top: 10px;
+  }
+  .inspector-tabs {
+    display: flex;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    padding: 4px;
+    gap: 4px;
+  }
+  .inspector-tabs button {
+    flex: 1;
+    padding: 4px 6px;
+    font-size: 11px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+  }
+  .inspector-tabs button.active { background: var(--surface-3); color: var(--accent); }
+  .code-view {
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.45;
+    padding: 10px;
+    overflow: auto;
+    color: #c8d3e6;
+    white-space: pre-wrap;
+    word-break: break-word;
+    flex: 1;
+  }
+  .audit-report {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    background: rgba(56,176,0,0.06);
+  }
+  .audit-report.fail { background: rgba(230,57,70,0.12); }
+
+  /* Floating Variant Switcher Bar (Prototype UI Skill) */
+  .floating-switcher {
+    position: fixed;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 9999;
+    background: #0b0d12;
+    border: 1.5px solid var(--accent);
+    box-shadow: 0 8px 30px rgba(0,0,0,0.75);
+    border-radius: 999px;
+    padding: 5px 8px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .floating-switcher .var-pill {
+    padding: 2px 10px;
+    font-weight: 700;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .floating-switcher button {
+    border-radius: 999px;
+    padding: 4px 10px;
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+  }
+  .kbd-hint {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--text-dim);
+    padding-right: 4px;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    top: 14px;
+    right: 16px;
+    z-index: 9999;
+    background: #1f2937;
+    border: 1px solid var(--accent);
+    color: var(--text);
+    padding: 8px 12px;
+    border-radius: 7px;
+    font-size: 12px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.5);
+    max-width: 360px;
+    display: none;
+  }
+  .toast.show { display: block; }
+</style>
+</head>
+<body>
+
+<div id="toast" class="toast"></div>
+
+<header class="proto-header">
+  <span class="proto-badge">THROWAWAY PROTOTYPE · TICKET #9</span>
+  <span class="proto-title">三国杀 8 人军争 — 协议 Schema 与低保真牌桌交互原型</span>
+  <div class="header-controls">
+    <span id="audit-pill" class="audit-pill pass">● 零泄密审计通过</span>
+    <button id="btn-mobile-toggle" onclick="UI.toggleMobile()">视图: 桌面横屏</button>
+    <button id="btn-inspector-toggle" class="active" onclick="UI.toggleInspector()">Schema 检视器: 开</button>
+    <button onclick="UI.resetScenario()">重置当前场景</button>
+  </div>
+  <div class="proto-question">
+    <strong>本原型要回答的 3 个决策问题：</strong>
+    ① <code>PlayerView / Prompt / Action / GameEvent / Replay</code> 协议结构能否覆盖 32 将特殊窗口且做到暗牌 <code>CardId</code> 零泄露？
+    ② 8 人局高信息密度牌桌（桌面横屏 + 手机响应式）在 <strong>A 经典环形 / B 战术矩阵 / C 焦点舞台</strong> 三种骨架下哪种最顺手？
+    ③ 纯点击选牌→高亮目标→确认/取消流程与局后上帝视角复盘播放器形态是否符合预期？
+  </div>
+</header>
+
+<nav class="scenario-bar" id="scenario-bar"></nav>
+<div class="scenario-desc-strip" id="scenario-desc-strip"></div>
+
+<div id="app-viewport" class="app-viewport">
+  <div id="workspace" class="workspace with-inspector">
+    <main id="tabletop-root"></main>
+    <aside id="inspector-root" class="inspector-panel"></aside>
+  </div>
+</div>
+
+<!-- Floating Variant Switcher (Prototype UI Skill) -->
+<div class="floating-switcher" role="region" aria-label="原型布局切换">
+  <button onclick="UI.cycleVariant(-1)" title="上一个布局 (←)">←</button>
+  <span id="switcher-label" class="var-pill">A (经典环形牌桌)</span>
+  <button onclick="UI.cycleVariant(1)" title="下一个布局 (→)">→</button>
+  <span class="kbd-hint">←/→ 切换</span>
+</div>
+
+<!-- =========================================================================
+     PORTABLE PROTOCOL & STATE MACHINE MODULE (ZERO DOM REFERENCES)
+     Can be lifted directly into ts-rs / Zustand contract reference.
+     ========================================================================= -->
+<script id="sgs-protocol-module">
+const SGSProtocol = (() => {
+  const ROLE_LABEL = {
+    Lord: "主公",
+    Loyalist: "忠臣",
+    Rebel: "反贼",
+    Renegade: "内奸",
+  };
+  const KINGDOM_LABEL = { Wei: "魏", Shu: "蜀", Wu: "吴", Qun: "群" };
+  const PHASE_LABEL = {
+    Prepare: "准备阶段",
+    Judge: "判定阶段",
+    Draw: "摸牌阶段",
+    Play: "出牌阶段",
+    Discard: "弃牌阶段",
+    End: "结束阶段",
+  };
+  const SUIT_SYMBOL = { Spade: "♠", Heart: "♥", Club: "♣", Diamond: "♦" };
+  const isRedSuit = (suit) => suit === "Heart" || suit === "Diamond";
+
+  const makeCard = (id, name, suit, rank, kind) => ({ id, name, suit, rank, kind });
+
+  /**
+   * Automated Zero-Leak Security Auditor (ADR-0002 & ADR-0005).
+   * Inspects the exact JSON payload sent over WebSocket to viewer_seat.
+   * Fails if ANY non-self seat leaks hand CardIds, draw pile CardIds,
+   * hidden special pile CardIds, or unrevealed Roles while status !== "Finished".
+   */
+  function auditPlayerView(view) {
+    const violations = [];
+    if (!view) return { ok: true, checks: 0, violations };
+    let checks = 0;
+
+    // 1. Draw pile must only expose count, never card array
+    checks++;
+    if ("draw_pile" in view || "draw_pile_cards" in view) {
+      violations.push("draw_pile 泄露了牌堆明细数组");
+    }
+
+    // 2. Seats check: no other seat's hand cards, no hidden role leak
+    for (const s of view.seats || []) {
+      checks++;
+      if ("hand" in s || "hand_cards" in s || "hand_ids" in s) {
+        if (view.status !== "Finished") {
+          violations.push(`Seat ${s.seat} 在未终局状态泄露了手牌数组`);
+        }
+      }
+      if (view.status !== "Finished") {
+        const roleShouldBeVisible = s.seat === view.viewer_seat || s.seat === 0 || !s.alive;
+        if (!roleShouldBeVisible && s.role !== null) {
+          violations.push(`Seat ${s.seat} 存活暗身份被非法泄露 (${s.role})`);
+        }
+      }
+      for (const sp of s.special_piles || []) {
+        checks++;
+        if (sp.face_down && sp.visible_cards !== null && s.seat !== view.viewer_seat && view.status !== "Finished") {
+          violations.push(`Seat ${s.seat} 暗置特殊牌区 ${sp.name} 泄露了实体牌`);
+        }
+      }
+    }
+
+    // 3. Prompt check: ChooseZoneCard hand_slots must NEVER contain card_id / suit / rank / name
+    if (view.my_prompt) {
+      checks++;
+      if (view.my_prompt.kind === "ChooseZoneCard") {
+        for (const slot of view.my_prompt.hand_slots || []) {
+          if ("card_id" in slot || "id" in slot || "name" in slot || "suit" in slot || "rank" in slot) {
+            violations.push(`ChooseZoneCard 的暗牌槽位 ${JSON.stringify(slot)} 泄露了真实牌面或 CardId`);
+          }
+        }
+      }
+      if (view.my_prompt.kind === "DraftOther") {
+        if ("others_picks" in view.my_prompt) {
+          violations.push("DraftOther 泄露了其他席位选将结果");
+        }
+      }
+    }
+
+    return { ok: violations.length === 0, checks, violations };
+  }
+
+  /**
+   * Canonical TypeScript Contract Preview (mirrors Rust ts-rs export).
+   */
+  const TS_CONTRACT_SPEC = `// Rust sgs-core -> ts-rs 自动导出契约草案（唯一真相源）
+export type Seat = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export type CardId = number; // u8: 0..159 (160 张军争实牌唯一标识)
+export type HiddenHandSlot = { slot: number }; // 无语义随机洗牌槽位，严禁带 CardId
+
+export type ServerMessage =
+  | { type: "RoomSnapshot"; room: RoomStateView }
+  | { type: "GameFrame"; view: PlayerView; events: GameEvent[] }
+  | { type: "ActionRejected"; prompt_id: number; reason: string }
+  | { type: "ReplayReady"; archive: ReplayArchive };
+
+export type ClientMessage =
+  | { type: "SubmitAction"; prompt_id: number; action: Action }
+  | { type: "RequestReplay" }
+  | { type: "HostToggleAiControl"; seat: Seat; ai_hosted: boolean };
+
+export type ActiveDecisionView = {
+  seat: Seat;
+  prompt_id: number;
+  prompt_label: string; // 仅公开展现活跃决策阶段，不区分 AI/真人，不泄露私有选项
+};
+
+export type UsableSkillHint = {
+  skill_id: string;
+  label: string;
+  source: "General" | "Equipment";
+  equip_slot?: "weapon" | "armor" | "offensive_horse" | "defensive_horse";
+  card_min: number;
+  card_max: number;
+  need_target: boolean;
+  legal_targets?: Seat[];
+  as_card?: string;
+};
+
+export type Prompt = {
+  prompt_id: number;
+  seat: Seat;
+  title: string;
+} & (
+  | { kind: "DraftLord"; candidates: GeneralOption[] }
+  | { kind: "DraftOther"; lord_general: string; candidates: GeneralOption[]; locked_seats: Seat[] }
+  | { kind: "PlayPhase"; playable_cards: PlayableCardHint[]; usable_skills: UsableSkillHint[] }
+  | { kind: "RespondCard"; purpose: string; mode: "Use"|"Respond"|"Discard"; optional: boolean; legal_cards: CardId[]; usable_skills: UsableSkillHint[]; nullify_ctx?: NullifyCtx; dying_ctx?: DyingCtx }
+  | { kind: "ChooseZoneCard"; target_seat: Seat; reason: string; hand_slots: HiddenHandSlot[]; equip_cards: CardView[]; judge_cards: CardView[] }
+  | { kind: "GuanxingArrange"; cards: CardView[] }
+  | { kind: "DistributeCards"; reason: string; cards: CardView[]; legal_recipients: Seat[]; allow_keep: boolean }
+  | { kind: "SelectCards"; reason: string; min: number; max: number; optional: boolean; selectable_cards: CardId[] }
+  | { kind: "SelectTargets"; reason: string; min: number; max: number; optional: boolean; legal_targets: Seat[] }
+  | { kind: "ChooseTriggerSkill"; timing: string; optional: boolean; options: SkillOption[] }
+  | { kind: "ChooseOption"; reason: string; revealed_cards?: CardView[]; options: ChoiceOption[] }
+);
+
+export type Action =
+  | { type: "PickGeneral"; general: string }
+  | { type: "UseCard"; card_ids: CardId[]; as_card?: string; skill?: string; targets: Seat[]; recast?: boolean }
+  | { type: "UseActiveSkill"; skill: string; card_ids: CardId[]; targets: Seat[] }
+  | { type: "EndPlayPhase" }
+  | { type: "SubmitResponse"; card_ids: CardId[]; as_card?: string; skill?: string }
+  | { type: "Pass" }
+  | { type: "PickZoneCard"; zone: "Hand"; hidden_slot: number }
+  | { type: "PickZoneCard"; zone: "Equip" | "Judge"; card_id: CardId }
+  | { type: "SubmitGuanxing"; top: CardId[]; bottom: CardId[] }
+  | { type: "SubmitDistribution"; assignments: { card_id: CardId; to_seat: Seat }[] }
+  | { type: "ConfirmCards"; card_ids: CardId[] }
+  | { type: "ConfirmTargets"; targets: Seat[] }
+  | { type: "TriggerSkill"; skill: string }
+  | { type: "SelectOption"; option_id: string };`;
+
+  /**
+   * Base 8-seat match state generator (Viewer is Seat 3 by default).
+   */
+  function baseSeats() {
+    return [
+      {
+        seat: 0, nickname: "AI-主公", controller: "AI", online: true, alive: true,
+        role: "Lord", general: "界曹操", kingdom: "Wei", hp: 4, max_hp: 5, hand_count: 4,
+        equips: { weapon: makeCard(11, "青釭剑", "Spade", "6", "Weapon"), armor: makeCard(12, "八卦阵", "Spade", "2", "Armor"), offensive_horse: null, defensive_horse: makeCard(15, "+1的卢", "Club", "5", "DefHorse") },
+        judge_zone: [], special_piles: [], chained: false, turned_over: false, drunk: false, skills_sealed: false,
+        distance_from_me: 3, in_my_attack_range: false,
+      },
+      {
+        seat: 1, nickname: "老王", controller: "Human", online: true, alive: true,
+        role: null, general: "界郭嘉", kingdom: "Wei", hp: 2, max_hp: 3, hand_count: 5,
+        equips: { weapon: null, armor: makeCard(21, "白银狮子", "Club", "A", "Armor"), offensive_horse: null, defensive_horse: null },
+        judge_zone: [{ card: makeCard(22, "乐不思蜀", "Heart", "6", "DelayTrick"), virtual_as: "乐不思蜀" }],
+        special_piles: [], chained: true, turned_over: false, drunk: false, skills_sealed: false,
+        distance_from_me: 2, in_my_attack_range: true,
+      },
+      {
+        seat: 2, nickname: "AI-荀彧", controller: "AI", online: true, alive: true,
+        role: null, general: "荀彧", kingdom: "Wei", hp: 3, max_hp: 3, hand_count: 3,
+        equips: { weapon: makeCard(31, "贯石斧", "Diamond", "5", "Weapon"), armor: null, offensive_horse: makeCard(32, "-1赤兔", "Heart", "5", "OffHorse"), defensive_horse: null },
+        judge_zone: [], special_piles: [], chained: false, turned_over: false, drunk: false, skills_sealed: false,
+        distance_from_me: 1, in_my_attack_range: true,
+      },
+      {
+        seat: 3, nickname: "我（高玩）", controller: "Human", online: true, alive: true,
+        role: "Rebel", general: "界孙权", kingdom: "Wu", hp: 3, max_hp: 4, hand_count: 5,
+        equips: { weapon: makeCard(41, "丈八蛇矛", "Spade", "Q", "Weapon"), armor: makeCard(42, "仁王盾", "Club", "2", "Armor"), offensive_horse: null, defensive_horse: null },
+        judge_zone: [], special_piles: [], chained: false, turned_over: false, drunk: false, skills_sealed: false,
+        distance_from_me: 0, in_my_attack_range: false,
+      },
+      {
+        seat: 4, nickname: "AI-陆逊", controller: "AI", online: true, alive: true,
+        role: null, general: "界陆逊", kingdom: "Wu", hp: 2, max_hp: 3, hand_count: 2,
+        equips: { weapon: null, armor: makeCard(51, "藤甲", "Club", "2", "Armor"), offensive_horse: null, defensive_horse: null },
+        judge_zone: [{ card: makeCard(52, "闪电", "Spade", "A", "DelayTrick"), virtual_as: "闪电" }],
+        special_piles: [{ name: "谦逊", count: 2, face_down: true, visible_cards: null }],
+        chained: true, turned_over: false, drunk: false, skills_sealed: false,
+        distance_from_me: 1, in_my_attack_range: true,
+      },
+      {
+        seat: 5, nickname: "阿强(托管)", controller: "HumanHostedByAI", online: false, alive: true,
+        role: null, general: "标诸葛亮", kingdom: "Shu", hp: 2, max_hp: 3, hand_count: 0,
+        equips: { weapon: null, armor: null, offensive_horse: null, defensive_horse: null },
+        judge_zone: [], special_piles: [], chained: false, turned_over: true, drunk: false, skills_sealed: false,
+        distance_from_me: 2, in_my_attack_range: true,
+      },
+      {
+        seat: 6, nickname: "AI-贾诩", controller: "AI", online: true, alive: false,
+        role: "Rebel", general: "贾诩", kingdom: "Qun", hp: 0, max_hp: 3, hand_count: 0,
+        equips: { weapon: null, armor: null, offensive_horse: null, defensive_horse: null },
+        judge_zone: [], special_piles: [], chained: false, turned_over: false, drunk: false, skills_sealed: false,
+        distance_from_me: 99, in_my_attack_range: false,
+      },
+      {
+        seat: 7, nickname: "AI-吕布", controller: "AI", online: true, alive: true,
+        role: null, general: "界吕布", kingdom: "Qun", hp: 4, max_hp: 4, hand_count: 4,
+        equips: { weapon: makeCard(81, "方天画戟", "Diamond", "Q", "Weapon"), armor: null, offensive_horse: null, defensive_horse: null },
+        judge_zone: [], special_piles: [], chained: false, turned_over: false, drunk: true, skills_sealed: false,
+        distance_from_me: 3, in_my_attack_range: true,
+      },
+    ];
+  }
+
+  /**
+   * 6 Guided Scenarios exercising every tricky Protocol & UI requirement in Ticket #9.
+   */
+  const SCENARIOS = [
+    {
+      id: "play-phase",
+      name: "1. 出牌阶段（选牌/目标/虚拟牌/制衡）",
+      summary: "验证纯点击交互（选牌→合法目标高亮→确认/取消）、丈八蛇矛虚拟【杀】、铁索连环重铸/双目标、借刀杀人双目标与【制衡】多选原子提交。",
+      steps: [
+        "点击手牌【火杀♥4】观察攻击范围内合法目标高亮（自动屏蔽空城 5 号诸葛亮）",
+        "点击【铁索连环♣J】体验「重铸」或选 1–2 名目标横置",
+        "点击【丈八蛇矛】技能按钮，任选 2 张手牌转化虚拟【杀】",
+        "点击【制衡】多选任意手牌一次性原子提交，查看右侧 Action JSON",
+      ],
+      init() {
+        const seats = baseSeats();
+        const myHand = [
+          makeCard(101, "火杀", "Heart", "4", "Basic"),
+          makeCard(102, "铁索连环", "Club", "J", "Trick"),
+          makeCard(103, "借刀杀人", "Club", "Q", "Trick"),
+          makeCard(104, "桃", "Heart", "7", "Basic"),
+          makeCard(105, "无懈可击", "Diamond", "Q", "Trick"),
+        ];
+        return {
+          scenario_id: "play-phase",
+          step_progress: 0,
+          view: {
+            match_id: "m-20261204-01",
+            frame_seq: 42,
+            turn_count: 14,
+            round: 2,
+            status: "Playing",
+            viewer_seat: 3,
+            my_role: "Rebel",
+            active_turn_seat: 3,
+            active_phase: "Play",
+            active_decision: { seat: 3, prompt_id: 108, prompt_label: "出牌阶段行动" },
+            draw_pile_count: 96,
+            discard_pile_count: 34,
+            discard_pile_top: [makeCard(91, "闪", "Diamond", "2", "Basic"), makeCard(92, "过河拆桥", "Spade", "3", "Trick")],
+            processing_zone: [],
+            seats,
+            my_hand: myHand,
+            my_prompt: {
+              prompt_id: 108,
+              seat: 3,
+              kind: "PlayPhase",
+              title: "你的出牌阶段 — 点击手牌或技能发动",
+              playable_cards: [
+                { card_id: 101, min_targets: 1, max_targets: 1, legal_targets: [1, 2, 4, 7], note: "火杀（5号空城不可指定；0号距3且+1马超出丈八距离3）" },
+                { card_id: 102, min_targets: 1, max_targets: 2, legal_targets: [0, 1, 2, 3, 4, 5, 7], can_recast: true, note: "铁索连环：可选 1~2 目标，或直接点「重铸」摸1牌" },
+                { card_id: 103, min_targets: 2, max_targets: 2, ordered_pair: true, first_targets: [0, 2, 7], second_targets_map: { 0: [1, 2, 7], 2: [0, 1, 3, 4], 7: [0, 1, 2, 3, 4] }, note: "借刀杀人：先选带武器者(0/2/7)，再选其攻击范围内被杀者" },
+                { card_id: 104, min_targets: 0, max_targets: 0, legal_targets: [], note: "桃（已受伤 3/4，可直接回复 1 点体力）" },
+              ],
+              usable_skills: [
+                { skill_id: "Zhiheng", label: "制衡", source: "General", card_min: 1, card_max: 5, need_target: false, note: "弃置任意张手牌并摸等量牌（全弃额外+1），单条 Action 原子提交" },
+                { skill_id: "SerpentSpear", label: "丈八蛇矛(转杀)", source: "Equipment", equip_slot: "weapon", card_min: 2, card_max: 2, need_target: true, legal_targets: [1, 2, 4, 7], as_card: "杀", note: "点击装备区【丈八蛇矛】触发：将任意 2 张手牌视为一张【杀】（1红1黑=无色可破仁王盾）" },
+              ],
+            },
+          },
+          events: [
+            { seq: 40, text: "[R2] Seat 3 界孙权 进入摸牌阶段，摸了 2 张牌" },
+            { seq: 41, text: "[R2] Seat 3 界孙权 进入出牌阶段" },
+          ],
+          last_action: null,
+        };
+      },
+      reduce(state, action) {
+        const next = structuredClone(state);
+        next.last_action = { prompt_id: next.view.my_prompt.prompt_id, action };
+        next.view.frame_seq += 1;
+        const pid = next.view.my_prompt.prompt_id + 1;
+
+        if (action.type === "UseCard") {
+          const cards = next.view.my_hand.filter((c) => action.card_ids.includes(c.id));
+          next.view.my_hand = next.view.my_hand.filter((c) => !action.card_ids.includes(c.id));
+          next.view.seats[3].hand_count = next.view.my_hand.length;
+          if (action.recast) {
+            const drawn = makeCard(140 + next.view.frame_seq, "杀", "Spade", "9", "Basic");
+            next.view.my_hand.push(drawn);
+            next.view.seats[3].hand_count = next.view.my_hand.length;
+            next.view.draw_pile_count -= 1;
+            next.view.discard_pile_count += 1;
+            next.events.push({ seq: next.view.frame_seq, text: `Seat 3 界孙权 重铸了【铁索连环♣J】，摸了 1 张牌` });
+            next.step_progress = Math.max(next.step_progress, 2);
+          } else if (cards[0]?.name === "桃" && !action.skill) {
+            next.view.seats[3].hp = Math.min(next.view.seats[3].max_hp, next.view.seats[3].hp + 1);
+            next.view.processing_zone = [{ card: cards[0], owner: 3, virtual_as: null }];
+            next.events.push({ seq: next.view.frame_seq, text: `Seat 3 界孙权 使用【桃♥7】，回复 1 点体力（${next.view.seats[3].hp}/${next.view.seats[3].max_hp}）` });
+          } else {
+            const label = action.as_card ? `【${action.as_card}(虚拟:${action.skill})】` : `【${cards.map(c => c.name).join("+")}】`;
+            next.view.processing_zone = cards.map((c) => ({ card: c, owner: 3, virtual_as: action.as_card || null }));
+            if (cards[0]?.name === "铁索连环") {
+              action.targets.forEach((t) => { next.view.seats[t].chained = !next.view.seats[t].chained; });
+              next.step_progress = Math.max(next.step_progress, 2);
+            }
+            if (action.skill === "SerpentSpear") next.step_progress = Math.max(next.step_progress, 3);
+            if (cards[0]?.name === "火杀") next.step_progress = Math.max(next.step_progress, 1);
+            const targetDesc = action.targets.map((t) => `Seat ${t} ${next.view.seats[t].general}`).join(" → ");
+            next.events.push({ seq: next.view.frame_seq, text: `Seat 3 界孙权 对 ${targetDesc} 使用 ${label}` });
+          }
+        } else if (action.type === "UseActiveSkill" && action.skill === "Zhiheng") {
+          const n = action.card_ids.length;
+          const allDiscarded = n === next.view.my_hand.length;
+          next.view.my_hand = next.view.my_hand.filter((c) => !action.card_ids.includes(c.id));
+          const drawN = n + (allDiscarded ? 1 : 0);
+          const pool = [
+            makeCard(150, "南蛮入侵", "Spade", "7", "Trick"),
+            makeCard(151, "酒", "Spade", "9", "Basic"),
+            makeCard(152, "顺手牵羊", "Diamond", "3", "Trick"),
+            makeCard(153, "闪", "Heart", "K", "Basic"),
+            makeCard(154, "雷杀", "Club", "8", "Basic"),
+            makeCard(155, "桃", "Heart", "9", "Basic"),
+          ];
+          for (let i = 0; i < drawN; i++) next.view.my_hand.push(pool[i % pool.length]);
+          next.view.seats[3].hand_count = next.view.my_hand.length;
+          next.view.draw_pile_count -= drawN;
+          next.view.discard_pile_count += n;
+          next.events.push({ seq: next.view.frame_seq, text: `Seat 3 界孙权 发动【制衡】弃置 ${n} 张牌，摸了 ${drawN} 张牌${allDiscarded ? "（空手触发额外+1）" : ""}` });
+          next.step_progress = 4;
+          // disable Zhiheng once used
+          next.view.my_prompt.usable_skills = next.view.my_prompt.usable_skills.filter(s => s.skill_id !== "Zhiheng");
+        } else if (action.type === "EndPlayPhase") {
+          next.view.active_phase = "Discard";
+          next.view.my_prompt = {
+            prompt_id: pid, seat: 3, kind: "SelectCards",
+            title: "弃牌阶段 — 选择需要弃置的手牌",
+            reason: "手牌上限 3，请一次性选择超出部分弃置",
+            min: Math.max(0, next.view.my_hand.length - next.view.seats[3].hp),
+            max: Math.max(0, next.view.my_hand.length - next.view.seats[3].hp),
+            optional: next.view.my_hand.length <= next.view.seats[3].hp,
+            selectable_cards: next.view.my_hand.map(c => c.id),
+          };
+          next.events.push({ seq: next.view.frame_seq, text: `Seat 3 界孙权 结束出牌阶段，进入弃牌阶段` });
+          return next;
+        } else if (action.type === "ConfirmCards" || action.type === "Pass") {
+          const drop = action.card_ids || [];
+          next.view.my_hand = next.view.my_hand.filter((c) => !drop.includes(c.id));
+          next.view.seats[3].hand_count = next.view.my_hand.length;
+          next.events.push({ seq: next.view.frame_seq, text: `Seat 3 界孙权 弃置 ${drop.length} 张牌，回合结束` });
+          next.view.my_prompt = null;
+          next.view.active_turn_seat = 4;
+          next.view.active_phase = "Prepare";
+          next.view.active_decision = { seat: 4, prompt_id: pid, prompt_label: "等待行动" };
+          return next;
+        }
+
+        // Refresh playable cards for remaining hand
+        next.view.my_prompt.prompt_id = pid;
+        next.view.active_decision.prompt_id = pid;
+        next.view.my_prompt.playable_cards = next.view.my_prompt.playable_cards.filter(h => next.view.my_hand.some(c => c.id === h.card_id));
+        return next;
+      },
+    },
+
+    {
+      id: "drafting",
+      name: "2. 两阶段秘密选将（Drafting）",
+      summary: "验证 ADR-0002 / #5 选将流程：Phase 1 主公 5 选 1 明置 → Phase 2 其余 7 席并行互不重复 3 选 1 暗选（仅见自己 3 选池与已锁定人数，绝不泄露他人所选）。",
+      steps: [
+        "当前为 Phase 1（LordPick）：观察主公正在从 5 将中选将",
+        "点击「推进：主公明置选择【界曹操】」进入 Phase 2（OthersPick）",
+        "在自己的 3 选 1 候选池中点击选定武将，观察「已锁定人数」推进至统一亮将开局",
+      ],
+      init() {
+        const seats = baseSeats().map((s) => ({
+          ...s,
+          alive: true, general: null, kingdom: null, hp: 0, max_hp: 0, hand_count: 0,
+          equips: { weapon: null, armor: null, offensive_horse: null, defensive_horse: null },
+          judge_zone: [], special_piles: [], chained: false, turned_over: false, drunk: false,
+          role: s.seat === 0 ? "Lord" : (s.seat === 3 ? "Rebel" : null),
+        }));
+        return {
+          scenario_id: "drafting",
+          step_progress: 0,
+          view: {
+            match_id: "m-20261204-02",
+            frame_seq: 1,
+            turn_count: 0,
+            round: 0,
+            status: "Drafting",
+            viewer_seat: 3,
+            my_role: "Rebel",
+            active_turn_seat: 0,
+            active_phase: "Prepare",
+            active_decision: { seat: 0, prompt_id: 1, prompt_label: "主公选将中（5 选 1）" },
+            draw_pile_count: 160,
+            discard_pile_count: 0,
+            discard_pile_top: [],
+            processing_zone: [],
+            seats,
+            my_hand: [],
+            my_prompt: null,
+          },
+          events: [
+            { seq: 1, text: "房间满 8 人开局：已随机分配座次与身份。你的身份为【反贼】（Seat 3）。等待 Seat 0 主公选将…" },
+          ],
+          last_action: null,
+        };
+      },
+      reduce(state, action) {
+        const next = structuredClone(state);
+        next.view.frame_seq += 1;
+        if (action.type === "_SIM_LORD_PICKED") {
+          next.view.seats[0].general = "界曹操";
+          next.view.seats[0].kingdom = "Wei";
+          next.view.seats[0].hp = 5;
+          next.view.seats[0].max_hp = 5;
+          next.view.active_decision = { seat: 3, prompt_id: 2, prompt_label: "其余 7 席秘密 3 选 1（已锁定 4/7）" };
+          next.view.my_prompt = {
+            prompt_id: 2,
+            seat: 3,
+            kind: "DraftOther",
+            title: "秘密选将（3 选 1）— 仅你可见此候选池，已锁定 4/7 席",
+            lord_general: "界曹操（魏·5血）",
+            locked_seats: [1, 2, 4, 7],
+            candidates: [
+              { id: "界孙权", kingdom: "Wu", hp: 4, skills: "制衡 / 救援(主)" },
+              { id: "鲁肃", kingdom: "Wu", hp: 3, skills: "好施 / 缔盟" },
+              { id: "界貂蝉", kingdom: "Qun", hp: 3, skills: "界离间 / 界闭月" },
+            ],
+          };
+          next.events.push({ seq: next.view.frame_seq, text: "Seat 0 主公明置选择【界曹操】（5 体力上限）。其余 7 席开始并行 3 选 1 暗选！" });
+          next.step_progress = 2;
+        } else if (action.type === "PickGeneral") {
+          next.last_action = { prompt_id: 2, action };
+          next.view.status = "Playing";
+          next.view.my_prompt = null;
+          const chosen = action.general;
+          const revealed = [
+            ["界曹操", "Wei", 5], ["界郭嘉", "Wei", 3], ["荀彧", "Wei", 3],
+            [chosen, chosen === "界貂蝉" ? "Qun" : "Wu", chosen === "界孙权" ? 4 : 3],
+            ["界陆逊", "Wu", 3], ["标诸葛亮", "Shu", 3], ["贾诩", "Qun", 3], ["界吕布", "Qun", 4],
+          ];
+          revealed.forEach(([g, k, hp], idx) => {
+            next.view.seats[idx].general = g;
+            next.view.seats[idx].kingdom = k;
+            next.view.seats[idx].hp = hp;
+            next.view.seats[idx].max_hp = hp;
+            next.view.seats[idx].hand_count = 4;
+          });
+          next.view.draw_pile_count = 128;
+          next.view.my_hand = [
+            makeCard(101, "火杀", "Heart", "4", "Basic"),
+            makeCard(102, "闪", "Diamond", "6", "Basic"),
+            makeCard(103, "无懈可击", "Club", "Q", "Trick"),
+            makeCard(104, "铁索连环", "Spade", "J", "Trick"),
+          ];
+          next.view.active_decision = { seat: 0, prompt_id: 10, prompt_label: "主公首回合行动中" };
+          next.events.push({ seq: next.view.frame_seq, text: `全员选将锁定！统一亮将并各摸 4 张起始手牌（你选定【${chosen}】）。Seat 0 界曹操开始第 1 回合。` });
+          next.step_progress = 3;
+        }
+        return next;
+      },
+    },
+
+    {
+      id: "response-chain",
+      name: "3. 响应链（无懈嵌套 & 濒死求桃 & AI思考）",
+      summary: "验证 ADR-0001 严格 Seat Order 逐一询问（禁用并发抢答）：展示 AI 席位「AI 思考中」高亮、无懈可击嵌套层级提示（当前锦囊有效/抵消），以及濒死单席连续求桃。",
+      steps: [
+        "当前 Seat 2 AI-荀彧正在思考是否打【无懈可击】（观察桌面 AI 思考高亮）",
+        "点击「推进：AI-荀彧跳过 → 轮到我响应无懈」",
+        "选择打出【无懈可击♦Q】反制对方无懈，或点击「跳过」切入濒死求桃窗口",
+        "在濒死窗口体验用【桃♥7】救起队友（状态实时更新）",
+      ],
+      init() {
+        const seats = baseSeats();
+        seats[1].hp = 1;
+        return {
+          scenario_id: "response-chain",
+          step_progress: 0,
+          sub_stage: "ai_nullify",
+          view: {
+            match_id: "m-20261204-01",
+            frame_seq: 68,
+            turn_count: 21,
+            round: 3,
+            status: "Playing",
+            viewer_seat: 3,
+            my_role: "Rebel",
+            active_turn_seat: 0,
+            active_phase: "Play",
+            active_decision: { seat: 2, prompt_id: 210, prompt_label: "等待响应【无懈可击】(第2层)" },
+            draw_pile_count: 74,
+            discard_pile_count: 52,
+            discard_pile_top: [makeCard(95, "杀", "Spade", "8", "Basic")],
+            processing_zone: [
+              { card: makeCard(120, "南蛮入侵", "Spade", "7", "Trick"), owner: 0, virtual_as: null },
+              { card: makeCard(121, "无懈可击", "Spade", "J", "Trick"), owner: 1, virtual_as: null },
+            ],
+            seats,
+            my_hand: [
+              makeCard(105, "无懈可击", "Diamond", "Q", "Trick"),
+              makeCard(104, "桃", "Heart", "7", "Basic"),
+              makeCard(108, "闪", "Heart", "2", "Basic"),
+            ],
+            my_prompt: null,
+          },
+          events: [
+            { seq: 66, text: "Seat 0 界曹操 使用【南蛮入侵♠7】，当前结算目标：Seat 1 界郭嘉" },
+            { seq: 67, text: "Seat 1 界郭嘉 对【南蛮入侵】使用【无懈可击♠J】→ 当前效果将被【抵消】" },
+            { seq: 68, text: "按 Seat Order 从当前回合角色起开启新一轮无懈询问：Seat 0(跳过) → Seat 1(跳过) → Seat 2 AI-荀彧 思考中…" },
+          ],
+          last_action: null,
+        };
+      },
+      reduce(state, action) {
+        const next = structuredClone(state);
+        next.view.frame_seq += 1;
+        if (action.type === "_SIM_TO_MY_NULLIFY") {
+          next.sub_stage = "my_nullify";
+          next.view.active_decision = { seat: 3, prompt_id: 211, prompt_label: "轮到你响应【无懈可击】" };
+          next.view.my_prompt = {
+            prompt_id: 211,
+            seat: 3,
+            kind: "RespondCard",
+            purpose: "Nullify",
+            mode: "Use",
+            optional: true,
+            title: "响应【无懈可击】— 嵌套第 2 层（当前锦囊将被【抵消】）",
+            legal_cards: [105],
+            usable_skills: [],
+            nullify_ctx: { trick: "南蛮入侵", source_seat: 0, target_seat: 1, chain_depth: 1, current_effective: false },
+          };
+          next.events.push({ seq: next.view.frame_seq, text: "Seat 2 AI-荀彧 放弃无懈 → 轮到 Seat 3 界孙权 决定是否使用【无懈可击】" });
+          next.step_progress = 2;
+        } else if (action.type === "SubmitResponse" || action.type === "Pass") {
+          next.last_action = { prompt_id: next.view.my_prompt.prompt_id, action };
+          if (next.sub_stage === "my_nullify") {
+            if (action.type === "SubmitResponse") {
+              const c = next.view.my_hand.find(x => x.id === action.card_ids[0]);
+              next.view.my_hand = next.view.my_hand.filter(x => x.id !== action.card_ids[0]);
+              next.view.seats[3].hand_count = next.view.my_hand.length;
+              next.view.processing_zone.push({ card: c, owner: 3, virtual_as: null });
+              next.events.push({ seq: next.view.frame_seq, text: "Seat 3 界孙权 打出【无懈可击♦Q】反制！→ 【南蛮入侵】恢复【生效】，Seat 1 界郭嘉 受到 1 点伤害进入濒死！" });
+            } else {
+              next.events.push({ seq: next.view.frame_seq, text: "Seat 3 界孙权 放弃无懈；模拟后续结算中 Seat 4 界陆逊 受到火伤传导进入濒死！" });
+            }
+            // Transition into Dying Rescue Prompt
+            next.sub_stage = "my_dying";
+            next.view.seats[4].hp = 0;
+            next.view.active_decision = { seat: 3, prompt_id: 215, prompt_label: "濒死求桃（Seat 4 界陆逊 0/3）" };
+            next.view.my_prompt = {
+              prompt_id: 215,
+              seat: 3,
+              kind: "RespondCard",
+              purpose: "DyingRescue",
+              mode: "Use",
+              optional: true,
+              title: "濒死求桃 — Seat 4 界陆逊 体力 0/3（需 1 桃救回）",
+              legal_cards: [104],
+              usable_skills: [],
+              dying_ctx: { dying_seat: 4, hp_needed: 1, allow_peach: true, allow_wine: false },
+            };
+            next.step_progress = 3;
+          } else if (next.sub_stage === "my_dying") {
+            if (action.type === "SubmitResponse") {
+              next.view.my_hand = next.view.my_hand.filter(x => x.id !== action.card_ids[0]);
+              next.view.seats[3].hand_count = next.view.my_hand.length;
+              next.view.seats[4].hp = 1;
+              next.events.push({ seq: next.view.frame_seq, text: "Seat 3 界孙权 对濒死的 Seat 4 界陆逊 使用【桃♥7】，界陆逊脱离濒死（1/3）！" });
+            } else {
+              next.view.seats[4].alive = false;
+              next.view.seats[4].role = "Rebel";
+              next.events.push({ seq: next.view.frame_seq, text: "Seat 3 界孙权 放弃救桃，Seat 4 界陆逊 阵亡（亮明身份：反贼）" });
+            }
+            next.view.my_prompt = null;
+            next.view.active_decision = { seat: 0, prompt_id: 216, prompt_label: "回到主公出牌阶段" };
+            next.step_progress = 4;
+          }
+        }
+        return next;
+      },
+    },
+
+    {
+      id: "blind-pick",
+      name: "4. 暗牌盲选零泄密（HiddenHandSlot）",
+      summary: "验证 ADR-0002 / ADR-0005：对 Seat 1 界郭嘉 使用【顺手牵羊】进入第二步选牌窗口——装备区与判定区为明牌含 CardId，手牌区仅发无语义随机槽位 slot: 0..4，绝无真实 CardId！",
+      steps: [
+        "检查右上角「零泄密审计」与右侧 Prompt JSON：hand_slots 仅含 { slot: 0..4 }",
+        "点击任意一张「暗置手牌槽位」或点击明置装备【白银狮子】/判定牌【乐不思蜀】",
+        "观察 Action JSON：选暗牌提交 { zone: 'Hand', hidden_slot: k }，服务端还原后才把真实牌发入 my_hand",
+      ],
+      init() {
+        const seats = baseSeats();
+        return {
+          scenario_id: "blind-pick",
+          step_progress: 0,
+          _server_secret_hand: [
+            makeCard(131, "桃", "Heart", "Q", "Basic"),
+            makeCard(132, "无懈可击", "Club", "K", "Trick"),
+            makeCard(133, "闪", "Diamond", "8", "Basic"),
+            makeCard(134, "杀", "Spade", "10", "Basic"),
+            makeCard(135, "顺手牵羊", "Spade", "4", "Trick"),
+          ],
+          view: {
+            match_id: "m-20261204-01",
+            frame_seq: 84,
+            turn_count: 25,
+            round: 4,
+            status: "Playing",
+            viewer_seat: 3,
+            my_role: "Rebel",
+            active_turn_seat: 3,
+            active_phase: "Play",
+            active_decision: { seat: 3, prompt_id: 302, prompt_label: "顺手牵羊选择目标区域牌" },
+            draw_pile_count: 68,
+            discard_pile_count: 58,
+            discard_pile_top: [],
+            processing_zone: [{ card: makeCard(130, "顺手牵羊", "Diamond", "3", "Trick"), owner: 3, virtual_as: null }],
+            seats,
+            my_hand: [makeCard(101, "火杀", "Heart", "4", "Basic"), makeCard(108, "闪", "Heart", "2", "Basic")],
+            my_prompt: {
+              prompt_id: 302,
+              seat: 3,
+              kind: "ChooseZoneCard",
+              target_seat: 1,
+              title: "顺手牵羊 — 请选择获得 Seat 1 界郭嘉 区域内的一张牌",
+              reason: "手牌区按服务端确定性随机洗牌生成不透明槽位，抓包不可见真实 CardId",
+              hand_slots: [{ slot: 0 }, { slot: 1 }, { slot: 2 }, { slot: 3 }, { slot: 4 }],
+              equip_cards: [seats[1].equips.armor],
+              judge_cards: seats[1].judge_zone.map(j => j.card),
+            },
+          },
+          events: [
+            { seq: 83, text: "Seat 3 界孙权 对 Seat 1 界郭嘉 使用【顺手牵羊♦3】（无人无懈，生效）" },
+            { seq: 84, text: "服务端生成 ChooseZoneCard Prompt：手牌仅下发 5 个无语义 HiddenHandSlot" },
+          ],
+          last_action: null,
+        };
+      },
+      reduce(state, action) {
+        const next = structuredClone(state);
+        next.last_action = { prompt_id: next.view.my_prompt.prompt_id, action };
+        next.view.frame_seq += 1;
+        if (action.type === "PickZoneCard") {
+          let gained = null;
+          if (action.zone === "Hand") {
+            gained = next._server_secret_hand[action.hidden_slot] || next._server_secret_hand[0];
+            next.view.seats[1].hand_count -= 1;
+            next.events.push({ seq: next.view.frame_seq, text: `Seat 3 提交暗槽位 hidden_slot=${action.hidden_slot} → 服务端还原为【${gained.name}${SUIT_SYMBOL[gained.suit]}${gained.rank}】并私有交付至你的手牌` });
+          } else if (action.zone === "Equip") {
+            gained = next.view.seats[1].equips.armor;
+            next.view.seats[1].equips.armor = null;
+            next.view.seats[1].hp = Math.min(next.view.seats[1].max_hp, next.view.seats[1].hp + 1);
+            next.events.push({ seq: next.view.frame_seq, text: `Seat 3 顺走了装备区【白银狮子♣A】（界郭嘉触发白银狮子回 1 血！）` });
+          } else if (action.zone === "Judge") {
+            gained = next.view.seats[1].judge_zone[0].card;
+            next.view.seats[1].judge_zone = [];
+            next.events.push({ seq: next.view.frame_seq, text: `Seat 3 顺走了判定区【乐不思蜀♥6】` });
+          }
+          if (gained) {
+            next.view.my_hand.push(gained);
+            next.view.seats[3].hand_count = next.view.my_hand.length;
+          }
+          next.view.my_prompt = null;
+          next.view.processing_zone = [];
+          next.step_progress = 3;
+        }
+        return next;
+      },
+    },
+
+    {
+      id: "special-prompts",
+      name: "5. 特殊窗口（观星顶底排序 & 遗计分牌）",
+      summary: "验证全端纯点击（零拖拽依赖）处理复杂组合窗口：标诸葛亮【观星】5 张牌顶底排序 → 单条语义原子 Action；以及界郭嘉【遗计】摸 2 张自由分给不同角色。",
+      steps: [
+        "在【观星】工作台用「↑ / ↓ / 移至牌堆底 / 移至牌堆顶」纯点击排好顺序，点确认提交",
+        "自动切换至【遗计】摸二自由分牌窗口，为两张牌各自点击指定接收角色（或留给自己）",
+        "检查右侧 Action JSON：均为单次原子提交，无微步拆碎污染 ISMCTS",
+      ],
+      init() {
+        const seats = baseSeats();
+        seats[3].general = "标诸葛亮";
+        seats[3].kingdom = "Shu";
+        return {
+          scenario_id: "special-prompts",
+          step_progress: 0,
+          view: {
+            match_id: "m-20261204-03",
+            frame_seq: 19,
+            turn_count: 6,
+            round: 1,
+            status: "Playing",
+            viewer_seat: 3,
+            my_role: "Loyalist",
+            active_turn_seat: 3,
+            active_phase: "Prepare",
+            active_decision: { seat: 3, prompt_id: 55, prompt_label: "发动【观星】排序牌堆顶底" },
+            draw_pile_count: 112,
+            discard_pile_count: 14,
+            discard_pile_top: [],
+            processing_zone: [],
+            seats,
+            my_hand: [makeCard(101, "杀", "Spade", "7", "Basic"), makeCard(102, "闪", "Diamond", "4", "Basic")],
+            my_prompt: {
+              prompt_id: 55,
+              seat: 3,
+              kind: "GuanxingArrange",
+              title: "【观星】查看牌堆顶 5 张牌 — 纯点击安排牌堆顶与牌堆底顺序",
+              cards: [
+                makeCard(141, "闪电", "Spade", "A", "DelayTrick"),
+                makeCard(142, "桃", "Heart", "6", "Basic"),
+                makeCard(143, "南蛮入侵", "Club", "7", "Trick"),
+                makeCard(144, "诸葛连弩", "Diamond", "A", "Weapon"),
+                makeCard(145, "兵粮寸断", "Club", "4", "DelayTrick"),
+              ],
+            },
+          },
+          events: [
+            { seq: 19, text: "Seat 3 标诸葛亮 准备阶段发动【观星】，查看牌堆顶 5 张牌（仅自己可见）" },
+          ],
+          last_action: null,
+        };
+      },
+      reduce(state, action) {
+        const next = structuredClone(state);
+        next.last_action = { prompt_id: next.view.my_prompt.prompt_id, action };
+        next.view.frame_seq += 1;
+        if (action.type === "SubmitGuanxing") {
+          next.events.push({
+            seq: next.view.frame_seq,
+            text: `Seat 3 完成【观星】原子提交：牌堆顶 ${action.top.length} 张、牌堆底 ${action.bottom.length} 张（下家 Seat 4 判定区有闪电！）`,
+          });
+          next.step_progress = 1;
+          // Switch to Yiji DistributeCards demo
+          next.view.seats[3].general = "界郭嘉";
+          next.view.seats[3].kingdom = "Wei";
+          next.view.my_prompt = {
+            prompt_id: 56,
+            seat: 3,
+            kind: "DistributeCards",
+            title: "【遗计】受到伤害摸 2 张牌 — 为每张牌指定接收角色（可分给不同人或留手）",
+            reason: "支持每张牌独立点选接收席位，单次确认完成分配",
+            cards: [
+              makeCard(146, "无中生有", "Heart", "8", "Trick"),
+              makeCard(147, "古锭刀", "Spade", "2", "Weapon"),
+            ],
+            legal_recipients: [0, 1, 2, 3, 4, 5, 7],
+            allow_keep: true,
+          };
+          next.view.active_decision = { seat: 3, prompt_id: 56, prompt_label: "【遗计】分配 2 张牌" };
+        } else if (action.type === "SubmitDistribution") {
+          const summary = action.assignments.map(a => `牌#${a.card_id}→Seat ${a.to_seat}`).join("，");
+          next.events.push({ seq: next.view.frame_seq, text: `Seat 3 完成【遗计】原子分配：${summary}` });
+          next.view.my_prompt = null;
+          next.step_progress = 3;
+        }
+        return next;
+      },
+    },
+
+    {
+      id: "replay-player",
+      name: "6. 终局上帝视角复盘播放器（Replay）",
+      summary: "验证终局后加载确定性命令溯源 Replay（种子 + Action 序列 + state_hash）：支持亮明全员手牌与身份、逐帧步进/滑块/播放、点击战报跳帧，以及「上帝视角 ↔ 任意单席视角」切换！",
+      steps: [
+        "拖动复盘时间轴或点击「上一步 / 下一步 / 自动播放」逐帧重演终局残局",
+        "点击右侧任意一条战报记录，直接跳转至对应帧并校验 state_hash",
+        "切换「视角：上帝视角（全员亮牌）↔ 仅看 Seat 0 主公视角」对比信息隔离",
+      ],
+      init() {
+        const frames = [
+          {
+            step_idx: 0, turn_count: 37, round: 6, state_hash: "0x9f3a_71c2_e801_4b19",
+            action_summary: "Seed=0x53475338 | Round 6 开始：Seat 7 界吕布（反贼）手握【火攻】与【方天画戟】",
+            hp: [2, 1, 0, 3, 2, 0, 0, 2],
+            alive: [true, true, false, true, true, false, false, true],
+            chained: [true, true, false, false, false, false, false, false],
+            hands: {
+              0: [makeCard(1, "闪", "Diamond", "7", "Basic"), makeCard(2, "桃", "Heart", "4", "Basic")],
+              1: [makeCard(3, "无懈可击", "Club", "Q", "Trick")],
+              3: [makeCard(4, "火杀", "Heart", "4", "Basic"), makeCard(5, "酒", "Spade", "9", "Basic")],
+              4: [makeCard(6, "桃", "Heart", "8", "Basic")],
+              7: [makeCard(7, "火攻", "Heart", "2", "Trick"), makeCard(8, "火杀", "Diamond", "4", "Basic"), makeCard(9, "红桃闪", "Heart", "J", "Basic")],
+            },
+            processing: [],
+          },
+          {
+            step_idx: 1, turn_count: 37, round: 6, state_hash: "0xa104_8d9e_22c7_990a",
+            action_summary: "Seat 7 界吕布 对横置的 Seat 0 界曹操 使用【火攻♥2】（AI-主公 展示手牌【桃♥4】）",
+            hp: [2, 1, 0, 3, 2, 0, 0, 2],
+            alive: [true, true, false, true, true, false, false, true],
+            chained: [true, true, false, false, false, false, false, false],
+            hands: {
+              0: [makeCard(1, "闪", "Diamond", "7", "Basic"), makeCard(2, "桃", "Heart", "4", "Basic")],
+              1: [makeCard(3, "无懈可击", "Club", "Q", "Trick")],
+              3: [makeCard(4, "火杀", "Heart", "4", "Basic"), makeCard(5, "酒", "Spade", "9", "Basic")],
+              4: [makeCard(6, "桃", "Heart", "8", "Basic")],
+              7: [makeCard(8, "火杀", "Diamond", "4", "Basic"), makeCard(9, "闪", "Heart", "J", "Basic")],
+            },
+            processing: [{ card: makeCard(7, "火攻", "Heart", "2", "Trick"), owner: 7, virtual_as: null }],
+          },
+          {
+            step_idx: 2, turn_count: 37, round: 6, state_hash: "0x4c7b_0f51_d38a_6e12",
+            action_summary: "Seat 7 界吕布 弃置【闪♥J】命中！Seat 0 界曹操受 1 点火伤（1/5）重置连环，传导 1 点火伤至 Seat 1 界郭嘉（触发白银狮子锁 1 伤→濒死）",
+            hp: [1, 0, 0, 3, 2, 0, 0, 2],
+            alive: [true, true, false, true, true, false, false, true],
+            chained: [false, false, false, false, false, false, false, false],
+            hands: {
+              0: [makeCard(1, "闪", "Diamond", "7", "Basic"), makeCard(2, "桃", "Heart", "4", "Basic")],
+              1: [makeCard(3, "无懈可击", "Club", "Q", "Trick")],
+              3: [makeCard(4, "火杀", "Heart", "4", "Basic"), makeCard(5, "酒", "Spade", "9", "Basic")],
+              4: [makeCard(6, "桃", "Heart", "8", "Basic")],
+              7: [makeCard(8, "火杀", "Diamond", "4", "Basic")],
+            },
+            processing: [{ card: makeCard(9, "闪", "Heart", "J", "Basic"), owner: 7, virtual_as: null }],
+          },
+          {
+            step_idx: 3, turn_count: 37, round: 6, state_hash: "0x77e2_31b0_94fa_10c8",
+            action_summary: "无人救桃，Seat 1 界郭嘉（忠臣）阵亡！Seat 7 界吕布 最后 1 手牌【火杀♦4】触发【方天画戟】+【无双】直指 Seat 0 界曹操！",
+            hp: [1, 0, 0, 3, 2, 0, 0, 2],
+            alive: [true, false, false, true, true, false, false, true],
+            chained: [false, false, false, false, false, false, false, false],
+            hands: {
+              0: [makeCard(1, "闪", "Diamond", "7", "Basic"), makeCard(2, "桃", "Heart", "4", "Basic")],
+              1: [],
+              3: [makeCard(4, "火杀", "Heart", "4", "Basic"), makeCard(5, "酒", "Spade", "9", "Basic")],
+              4: [makeCard(6, "桃", "Heart", "8", "Basic")],
+              7: [],
+            },
+            processing: [{ card: makeCard(8, "火杀", "Diamond", "4", "Basic"), owner: 7, virtual_as: null }],
+          },
+          {
+            step_idx: 4, turn_count: 37, round: 6, state_hash: "0xff09_c442_881b_e007",
+            action_summary: "Seat 0 仅有 1 张【闪】无法响应【无双】，受 1 点火伤阵亡！场上反贼存活 → 【反贼阵营胜利】（Replay 校验通过）",
+            hp: [0, 0, 0, 3, 2, 0, 0, 2],
+            alive: [false, false, false, true, true, false, false, true],
+            chained: [false, false, false, false, false, false, false, false],
+            hands: { 0: [makeCard(2, "桃", "Heart", "4", "Basic")], 1: [], 3: [makeCard(4, "火杀", "Heart", "4", "Basic"), makeCard(5, "酒", "Spade", "9", "Basic")], 4: [makeCard(6, "桃", "Heart", "8", "Basic")], 7: [] },
+            processing: [],
+          },
+        ];
+
+        const trueRoles = ["Lord", "Loyalist", "Loyalist", "Rebel", "Rebel", "Renegade", "Rebel", "Rebel"];
+        const buildReplayView = (idx, perspective) => {
+          const f = frames[idx];
+          const seats = baseSeats().map((s, i) => {
+            const base = {
+              ...s,
+              hp: f.hp[i],
+              alive: f.alive[i],
+              chained: f.chained[i],
+              hand_count: (f.hands[i] || []).length,
+              role: perspective === "god" ? trueRoles[i] : (i === 0 || !f.alive[i] || i === perspective ? trueRoles[i] : null),
+            };
+            if (perspective === "god") base.god_hand = f.hands[i] || [];
+            return base;
+          });
+          return {
+            match_id: "replay-20261204-final",
+            frame_seq: idx,
+            turn_count: f.turn_count,
+            round: f.round,
+            status: perspective === "god" ? "Finished" : "Playing",
+            viewer_seat: perspective === "god" ? 3 : perspective,
+            my_role: trueRoles[perspective === "god" ? 3 : perspective],
+            active_turn_seat: 7,
+            active_phase: "Play",
+            active_decision: null,
+            draw_pile_count: 44 - idx,
+            discard_pile_count: 90 + idx,
+            discard_pile_top: [],
+            processing_zone: f.processing,
+            seats,
+            my_hand: f.hands[perspective === "god" ? 3 : perspective] || [],
+            my_prompt: null,
+            winner: idx === frames.length - 1 ? { faction: "Rebel", summary: "反贼阵营胜利（主公阵亡且反贼存活）" } : null,
+          };
+        };
+
+        return {
+          scenario_id: "replay-player",
+          step_progress: 0,
+          replay: {
+            engine_version: "sgs-core-0.1.0",
+            ruleset_id: "ol-junzheng-32g-160c",
+            initial_seed: "0x53475338_99a1_c0de",
+            true_roles: trueRoles,
+            frames,
+            current_idx: 0,
+            perspective: "god", // "god" | 0..7
+            playing: false,
+          },
+          view: buildReplayView(0, "god"),
+          events: frames.map(f => ({ seq: f.step_idx, text: `[帧 #${f.step_idx}] ${f.action_summary}` })),
+          last_action: { replay_step: 0, state_hash: frames[0].state_hash },
+        };
+      },
+      reduce(state, action) {
+        const next = structuredClone(state);
+        if (action.type === "_REPLAY_SEEK") {
+          next.replay.current_idx = Math.max(0, Math.min(next.replay.frames.length - 1, action.idx));
+          next.step_progress = Math.max(next.step_progress, 1);
+        } else if (action.type === "_REPLAY_PERSPECTIVE") {
+          next.replay.perspective = action.perspective;
+          next.step_progress = 3;
+        }
+        const f = next.replay.frames[next.replay.current_idx];
+        const perspective = next.replay.perspective;
+        const trueRoles = next.replay.true_roles;
+        const seats = baseSeats().map((s, i) => {
+          const base = {
+            ...s,
+            hp: f.hp[i],
+            alive: f.alive[i],
+            chained: f.chained[i],
+            hand_count: (f.hands[i] || []).length,
+            role: perspective === "god" ? trueRoles[i] : (i === 0 || !f.alive[i] || i === perspective ? trueRoles[i] : null),
+          };
+          if (perspective === "god") base.god_hand = f.hands[i] || [];
+          return base;
+        });
+        next.view = {
+          match_id: "replay-20261204-final",
+          frame_seq: next.replay.current_idx,
+          turn_count: f.turn_count,
+          round: f.round,
+          status: perspective === "god" ? "Finished" : "Playing",
+          viewer_seat: perspective === "god" ? 3 : perspective,
+          my_role: trueRoles[perspective === "god" ? 3 : perspective],
+          active_turn_seat: 7,
+          active_phase: "Play",
+          active_decision: null,
+          draw_pile_count: 44 - next.replay.current_idx,
+          discard_pile_count: 90 + next.replay.current_idx,
+          discard_pile_top: [],
+          processing_zone: f.processing,
+          seats,
+          my_hand: f.hands[perspective === "god" ? 3 : perspective] || [],
+          my_prompt: null,
+          winner: next.replay.current_idx === next.replay.frames.length - 1 ? { faction: "Rebel", summary: "反贼阵营胜利（主公阵亡且反贼存活）" } : null,
+        };
+        next.last_action = {
+          replay_step: next.replay.current_idx,
+          state_hash: f.state_hash,
+          perspective,
+        };
+        return next;
+      },
+    },
+  ];
+
+  return {
+    ROLE_LABEL,
+    KINGDOM_LABEL,
+    PHASE_LABEL,
+    SUIT_SYMBOL,
+    isRedSuit,
+    SCENARIOS,
+    TS_CONTRACT_SPEC,
+    auditPlayerView,
+  };
+})();
+</script>
+
+<!-- =========================================================================
+     THIN UI SHELL — 3 STRUCTURALLY DISTINCT VARIANTS (A / B / C)
+     ========================================================================= -->
+<script>
+const UI = (() => {
+  const VARIANTS = [
+    { key: "A", name: "经典环形牌桌 + 右侧战报" },
+    { key: "B", name: "战术双列情报矩阵 + 底部驾驶舱" },
+    { key: "C", name: "行动焦点舞台 + 8席顺序雷达" },
+  ];
+
+  let currentVariant = "A";
+  let currentScenarioId = "play-phase";
+  let modelState = null;
+  let mobileSim = false;
+  let inspectorOpen = true;
+  let inspectorTab = "view"; // "view" | "prompt" | "action" | "ts"
+  let pinnedSeatC = 0;
+  let replayTimer = null;
+
+  // Local transient selection state for pure-click flows (never mutates server state until Confirm)
+  let sel = {
+    cardIds: [],
+    skillId: null,
+    targets: [],
+    generalPick: null,
+    guanxingTop: [],
+    guanxingBottom: [],
+    yijiMap: {}, // card_id -> seat
+  };
+
+  function clearSel() {
+    sel = { cardIds: [], skillId: null, targets: [], generalPick: null, guanxingTop: [], guanxingBottom: [], yijiMap: {} };
+    // Initialize special prompt defaults if active
+    const p = modelState?.view?.my_prompt;
+    if (p?.kind === "GuanxingArrange") {
+      sel.guanxingTop = p.cards.slice(0, 3).map(c => c.id);
+      sel.guanxingBottom = p.cards.slice(3).map(c => c.id);
+    }
+    if (p?.kind === "DistributeCards") {
+      p.cards.forEach(c => { sel.yijiMap[c.id] = 3; });
+    }
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove("show"), 2600);
+  }
+
+  function readVariantFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+    const v = (params.get("variant") || "A").toUpperCase();
+    return VARIANTS.some(x => x.key === v) ? v : "A";
+  }
+
+  function setVariant(v) {
+    currentVariant = v;
+    const url = new URL(window.location.href);
+    url.searchParams.set("variant", v);
+    try { window.history.replaceState({}, "", url.toString()); } catch (_) {}
+    render();
+  }
+
+  function cycleVariant(delta) {
+    const idx = VARIANTS.findIndex(x => x.key === currentVariant);
+    const next = VARIANTS[(idx + delta + VARIANTS.length) % VARIANTS.length];
+    setVariant(next.key);
+  }
+
+  function loadScenario(id) {
+    stopReplayTimer();
+    currentScenarioId = id;
+    const sc = SGSProtocol.SCENARIOS.find(s => s.id === id) || SGSProtocol.SCENARIOS[0];
+    modelState = sc.init();
+    clearSel();
+    render();
+  }
+
+  function resetScenario() {
+    loadScenario(currentScenarioId);
+    showToast("已重置当前场景至初始帧");
+  }
+
+  function dispatch(action) {
+    const sc = SGSProtocol.SCENARIOS.find(s => s.id === currentScenarioId);
+    modelState = sc.reduce(modelState, action);
+    clearSel();
+    render();
+  }
+
+  function toggleMobile() {
+    mobileSim = !mobileSim;
+    document.getElementById("app-viewport").classList.toggle("mobile-sim", mobileSim);
+    document.getElementById("btn-mobile-toggle").textContent = mobileSim ? "视图: 手机竖屏 (410px)" : "视图: 桌面横屏";
+    document.getElementById("btn-mobile-toggle").classList.toggle("active", mobileSim);
+  }
+
+  function toggleInspector() {
+    inspectorOpen = !inspectorOpen;
+    document.getElementById("workspace").classList.toggle("with-inspector", inspectorOpen);
+    document.getElementById("inspector-root").style.display = inspectorOpen ? "flex" : "none";
+    document.getElementById("btn-inspector-toggle").textContent = inspectorOpen ? "Schema 检视器: 开" : "Schema 检视器: 关";
+    document.getElementById("btn-inspector-toggle").classList.toggle("active", inspectorOpen);
+  }
+
+  function setInspectorTab(tab) {
+    inspectorTab = tab;
+    renderInspector();
+  }
+
+  function stopReplayTimer() {
+    if (replayTimer) { clearInterval(replayTimer); replayTimer = null; }
+  }
+
+  function toggleReplayAuto() {
+    if (!modelState?.replay) return;
+    if (replayTimer) {
+      stopReplayTimer();
+      render();
+      return;
+    }
+    replayTimer = setInterval(() => {
+      const r = modelState.replay;
+      if (r.current_idx >= r.frames.length - 1) {
+        stopReplayTimer();
+        render();
+        return;
+      }
+      dispatch({ type: "_REPLAY_SEEK", idx: r.current_idx + 1 });
+    }, 1100);
+    render();
+  }
+
+  /* ---- Compute legal targets & playability for current pure-click selection ---- */
+  function getActiveTargetRules() {
+    const p = modelState.view.my_prompt;
+    if (!p) return { legal: [], min: 0, max: 0, note: "" };
+
+    if (p.kind === "PlayPhase") {
+      if (sel.skillId) {
+        const sk = p.usable_skills.find(s => s.skill_id === sel.skillId);
+        if (!sk) return { legal: [], min: 0, max: 0, note: "" };
+        if (sk.need_target && sel.cardIds.length >= sk.card_min) {
+          return { legal: sk.legal_targets, min: 1, max: 1, note: sk.note };
+        }
+        return { legal: [], min: 0, max: 0, note: sk.note };
+      }
+      if (sel.cardIds.length === 1) {
+        const hint = p.playable_cards.find(h => h.card_id === sel.cardIds[0]);
+        if (!hint) return { legal: [], min: 0, max: 0, note: "" };
+        if (hint.ordered_pair) {
+          if (sel.targets.length === 0) {
+            return { legal: hint.first_targets, min: 2, max: 2, note: "第 1 步：请点击装备武器的角色（0/2/7）" };
+          }
+          if (sel.targets.length === 1) {
+            return { legal: hint.second_targets_map[sel.targets[0]] || [], min: 2, max: 2, note: `第 2 步：请点击 Seat ${sel.targets[0]} 攻击范围内的被杀目标` };
+          }
+          return { legal: [], min: 2, max: 2, note: `已锁定双目标：Seat ${sel.targets[0]} → 杀 Seat ${sel.targets[1]}` };
+        }
+        return { legal: hint.legal_targets, min: hint.min_targets, max: hint.max_targets, note: hint.note };
+      }
+    }
+    return { legal: [], min: 0, max: 0, note: "" };
+  }
+
+  function onClickCard(cardId) {
+    const p = modelState.view.my_prompt;
+    if (!p) return;
+
+    if (p.kind === "PlayPhase") {
+      if (sel.skillId) {
+        const sk = p.usable_skills.find(s => s.skill_id === sel.skillId);
+        if (sel.cardIds.includes(cardId)) {
+          sel.cardIds = sel.cardIds.filter(x => x !== cardId);
+        } else if (sel.cardIds.length < sk.card_max) {
+          sel.cardIds.push(cardId);
+        }
+        sel.targets = [];
+      } else {
+        const playable = p.playable_cards.some(h => h.card_id === cardId);
+        if (!playable) {
+          showToast("当前时机该牌不可直接使用");
+          return;
+        }
+        sel.cardIds = sel.cardIds[0] === cardId ? [] : [cardId];
+        sel.targets = [];
+      }
+      render();
+    } else if (p.kind === "RespondCard") {
+      if (!p.legal_cards.includes(cardId)) return;
+      sel.cardIds = sel.cardIds[0] === cardId ? [] : [cardId];
+      render();
+    } else if (p.kind === "SelectCards") {
+      if (!p.selectable_cards.includes(cardId)) return;
+      if (sel.cardIds.includes(cardId)) {
+        sel.cardIds = sel.cardIds.filter(x => x !== cardId);
+      } else if (sel.cardIds.length < p.max) {
+        sel.cardIds.push(cardId);
+      }
+      render();
+    }
+  }
+
+  function onClickSkill(skillId) {
+    if (sel.skillId === skillId) {
+      clearSel();
+    } else {
+      clearSel();
+      sel.skillId = skillId;
+    }
+    render();
+  }
+
+  function onClickSeat(seatIdx) {
+    const rules = getActiveTargetRules();
+    if (rules.legal.includes(seatIdx) || sel.targets.includes(seatIdx)) {
+      if (sel.targets.includes(seatIdx)) {
+        sel.targets = sel.targets.filter(t => t !== seatIdx);
+      } else if (sel.targets.length < rules.max) {
+        sel.targets.push(seatIdx);
+      } else if (rules.max === 1) {
+        sel.targets = [seatIdx];
+      }
+      render();
+      return;
+    }
+    // Variant C allows pinning any seat to inspect
+    if (currentVariant === "C") {
+      pinnedSeatC = seatIdx;
+      render();
+    }
+  }
+
+  function confirmPlaySelection(recast = false) {
+    const p = modelState.view.my_prompt;
+    if (!p) return;
+    if (p.kind === "PlayPhase") {
+      if (sel.skillId) {
+        const sk = p.usable_skills.find(s => s.skill_id === sel.skillId);
+        if (sk.as_card) {
+          dispatch({ type: "UseCard", card_ids: [...sel.cardIds], as_card: sk.as_card, skill: sk.skill_id, targets: [...sel.targets] });
+        } else {
+          dispatch({ type: "UseActiveSkill", skill: sk.skill_id, card_ids: [...sel.cardIds], targets: [...sel.targets] });
+        }
+      } else {
+        dispatch({ type: "UseCard", card_ids: [...sel.cardIds], targets: [...sel.targets], recast });
+      }
+    } else if (p.kind === "RespondCard") {
+      dispatch({ type: "SubmitResponse", card_ids: [...sel.cardIds] });
+    } else if (p.kind === "SelectCards") {
+      dispatch({ type: "ConfirmCards", card_ids: [...sel.cardIds] });
+    }
+  }
+
+  /* ---- Guanxing Pure-Click Controls (Zero Drag Dependency) ---- */
+  function gxMove(cardId, dir) {
+    const arr = sel.guanxingTop.includes(cardId) ? sel.guanxingTop : sel.guanxingBottom;
+    const i = arr.indexOf(cardId);
+    const j = i + dir;
+    if (j < 0 || j >= arr.length) return;
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+    render();
+  }
+  function gxSwapLane(cardId) {
+    if (sel.guanxingTop.includes(cardId)) {
+      sel.guanxingTop = sel.guanxingTop.filter(id => id !== cardId);
+      sel.guanxingBottom.push(cardId);
+    } else {
+      sel.guanxingBottom = sel.guanxingBottom.filter(id => id !== cardId);
+      sel.guanxingTop.push(cardId);
+    }
+    render();
+  }
+
+  /* ---- Shared Rendering Atoms ---- */
+  function renderHp(hp, maxHp) {
+    let html = `<span class="hp-bar" title="体力 ${hp}/${maxHp}">`;
+    for (let i = 0; i < maxHp; i++) {
+      const cls = i < hp ? (hp <= 1 ? "low" : hp === 2 ? "mid" : "") : "empty";
+      html += `<span class="hp-pip ${cls}"></span>`;
+    }
+    html += `<span style="font-family:var(--mono);font-size:11px;margin-left:3px;color:var(--text-muted)">${hp}/${maxHp}</span></span>`;
+    return html;
+  }
+
+  function renderRoleTag(role) {
+    if (!role) return `<span class="tag tag-unknown">暗身份</span>`;
+    const cls = { Lord: "tag-lord", Loyalist: "tag-loyalist", Rebel: "tag-rebel", Renegade: "tag-renegade" }[role];
+    return `<span class="tag ${cls}">${SGSProtocol.ROLE_LABEL[role]}</span>`;
+  }
+
+  function renderSeatCard(s, { compact = false } = {}) {
+    const v = modelState.view;
+    const rules = getActiveTargetRules();
+    const isDecision = v.active_decision && v.active_decision.seat === s.seat;
+    const isTurn = v.active_turn_seat === s.seat && v.status === "Playing";
+    const isTargetable = rules.legal.includes(s.seat);
+    const isSelectedTarget = sel.targets.includes(s.seat);
+    const targetOrder = isSelectedTarget ? sel.targets.indexOf(s.seat) + 1 : 0;
+
+    const classes = [
+      "seat-card",
+      !s.alive ? "dead" : "",
+      isTurn ? "turn-active" : "",
+      isDecision ? "decision-active" : "",
+      isTargetable ? "targetable" : "",
+      isSelectedTarget ? "selected-target" : "",
+      s.seat === v.viewer_seat ? "self-seat" : "",
+      s.chained ? "state-chained" : "",
+      s.turned_over ? "state-turned" : "",
+    ].filter(Boolean).join(" ");
+
+    const equipSkills = (s.seat === v.viewer_seat && v.my_prompt?.usable_skills)
+      ? v.my_prompt.usable_skills.filter(sk => sk.source === "Equipment")
+      : [];
+    const weaponSkill = equipSkills.find(sk => sk.equip_slot === "weapon");
+    const eqChips = [
+      s.equips.weapon
+        ? (weaponSkill
+            ? `<button class="zone-chip equip-usable ${sel.skillId === weaponSkill.skill_id ? "active" : ""}" onclick="event.stopPropagation(); UI.onClickSkill('${weaponSkill.skill_id}')" title="点击直接发动装备技">⚔ ${s.equips.weapon.name} ✦</button>`
+            : `<span class="zone-chip">⚔ ${s.equips.weapon.name}</span>`)
+        : null,
+      s.equips.armor ? `<span class="zone-chip">🛡 ${s.equips.armor.name}</span>` : null,
+      s.equips.offensive_horse ? `<span class="zone-chip">🐎 ${s.equips.offensive_horse.name}</span>` : null,
+      s.equips.defensive_horse ? `<span class="zone-chip">🐴 ${s.equips.defensive_horse.name}</span>` : null,
+    ].filter(Boolean);
+
+    const statusTags = [
+      !s.alive ? `<span class="tag tag-dead">阵亡</span>` : "",
+      s.chained ? `<span class="tag tag-chained" title="正式版以视觉铁链/横向态表达">⛓ 横置</span>` : "",
+      s.turned_over ? `<span class="tag tag-turned" title="正式版以翻背遮罩态表达">↺ 翻面</span>` : "",
+      s.drunk ? `<span class="tag tag-drunk">酒</span>` : "",
+      s.skills_sealed ? `<span class="tag tag-sealed">封技</span>` : "",
+      isSelectedTarget ? `<span class="tag tag-drunk">目标#${targetOrder}</span>` : "",
+    ].filter(Boolean).join("");
+
+    const godHandHtml = s.god_hand && s.god_hand.length
+      ? `<div class="god-hand-strip"><span style="font-size:10px;color:var(--info)">上帝手牌:</span>${s.god_hand.map(c =>
+          `<span class="mini-card ${SGSProtocol.isRedSuit(c.suit) ? "suit-red" : "suit-black"}">${SGSProtocol.SUIT_SYMBOL[c.suit]}${c.rank}${c.name}</span>`
+        ).join("")}</div>`
+      : "";
+
+    return `
+      <div class="${classes}" onclick="UI.onClickSeat(${s.seat})">
+        <div class="seat-top">
+          <div class="seat-id-name">
+            <span class="seat-num">${s.seat}</span>
+            ${s.kingdom ? `<span class="kingdom-dot k-${s.kingdom}"></span>` : ""}
+            <span>${s.general || "选将中…"}</span>
+            <span style="font-weight:400;font-size:11px;color:var(--text-dim)">${s.nickname}</span>
+          </div>
+          <div style="display:flex;gap:4px;align-items:center">
+            ${renderRoleTag(s.role)}
+          </div>
+        </div>
+        <div class="seat-meta">
+          ${s.max_hp > 0 ? renderHp(s.hp, s.max_hp) : `<span style="color:var(--text-dim)">待定体力</span>`}
+          <span>手牌 <strong>${s.hand_count}</strong></span>
+          ${s.seat !== v.viewer_seat && s.alive && v.status === "Playing" ? `<span>距 ${s.distance_from_me}${s.in_my_attack_range ? "·射程内" : ""}</span>` : ""}
+          ${isDecision ? `<span style="color:var(--accent);font-weight:600">● 行动中</span>` : isTurn ? `<span style="color:var(--info);font-weight:600">● 回合中</span>` : ""}
+        </div>
+        ${statusTags ? `<div class="seat-zones">${statusTags}</div>` : ""}
+        ${!compact ? `
+          <div class="seat-zones">
+            ${eqChips.join("")}
+            ${s.judge_zone.map(j => `<span class="zone-chip judge">⏳${j.virtual_as || j.card.name}</span>`).join("")}
+            ${s.special_piles.map(sp => `<span class="zone-chip special">📦${sp.name}:${sp.count}张(暗)</span>`).join("")}
+          </div>
+        ` : ""}
+        ${godHandHtml}
+      </div>
+    `;
+  }
+
+  function renderCenterFelt() {
+    const v = modelState.view;
+    const procHtml = v.processing_zone.length
+      ? v.processing_zone.map(item => `
+          <span class="zone-chip" style="padding:4px 8px;border-color:var(--accent)">
+            <span class="${SGSProtocol.isRedSuit(item.card.suit) ? "suit-red" : "suit-black"}">${SGSProtocol.SUIT_SYMBOL[item.card.suit]}${item.card.rank}</span>
+            <strong>${item.card.name}</strong>
+            ${item.virtual_as ? `<span style="color:var(--accent)">→视为【${item.virtual_as}】</span>` : ""}
+            <span style="color:var(--text-dim)">(Seat ${item.owner})</span>
+          </span>
+        `).join("")
+      : `<span style="color:var(--text-dim);font-size:12px">处理区（Processing Zone）空闲</span>`;
+
+    return `
+      <div class="center-felt">
+        <div class="pile-counters">
+          <span class="pile-pill">Round ${v.round} · Turn ${v.turn_count}/200</span>
+          <span class="pile-pill">阶段: ${SGSProtocol.PHASE_LABEL[v.active_phase]}</span>
+          <span class="pile-pill">摸牌堆: ${v.draw_pile_count}</span>
+          <span class="pile-pill">弃牌堆: ${v.discard_pile_count}</span>
+          ${v.winner ? `<span class="tag tag-lord" style="font-size:12px;padding:3px 8px">🏆 ${v.winner.summary}</span>` : ""}
+        </div>
+        <div class="processing-strip">${procHtml}</div>
+        ${renderPromptWorkbench()}
+      </div>
+    `;
+  }
+
+  function renderPromptWorkbench() {
+    const v = modelState.view;
+    const p = v.my_prompt;
+
+    // Replay Player mode
+    if (modelState.replay) {
+      const r = modelState.replay;
+      const cur = r.frames[r.current_idx];
+      return `
+        <div class="replay-bar">
+          <div class="replay-row">
+            <strong style="color:var(--info)">🎬 确定性复盘播放器 · ${r.ruleset_id}</strong>
+            <span style="font-family:var(--mono);font-size:11px;color:#84e85c">state_hash: ${cur.state_hash} ✓</span>
+          </div>
+          <div style="font-size:12px;color:var(--text)">${cur.action_summary}</div>
+          <div class="replay-row">
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              <button onclick="UI.dispatch({type:'_REPLAY_SEEK', idx:0})">⏮ 首帧</button>
+              <button onclick="UI.dispatch({type:'_REPLAY_SEEK', idx:${r.current_idx - 1}})" ${r.current_idx === 0 ? "disabled" : ""}>◀ 上一步</button>
+              <button class="info" onclick="UI.toggleReplayAuto()">${replayTimer ? "⏸ 暂停" : "▶ 自动播放"}</button>
+              <button onclick="UI.dispatch({type:'_REPLAY_SEEK', idx:${r.current_idx + 1}})" ${r.current_idx >= r.frames.length - 1 ? "disabled" : ""}>下一步 ▶</button>
+              <button onclick="UI.dispatch({type:'_REPLAY_SEEK', idx:${r.frames.length - 1}})">末帧 ⏭</button>
+            </div>
+            <input class="replay-slider" type="range" min="0" max="${r.frames.length - 1}" value="${r.current_idx}"
+              oninput="UI.dispatch({type:'_REPLAY_SEEK', idx: Number(this.value)})" />
+            <span style="font-family:var(--mono);font-size:11px">${r.current_idx + 1} / ${r.frames.length}</span>
+          </div>
+          <div class="replay-row" style="border-top:1px dashed var(--border);padding-top:6px">
+            <span style="font-size:11px;color:var(--text-muted)">视角切换（验证上帝视角与局中单席视图一致）：</span>
+            <div style="display:flex;gap:4px;flex-wrap:wrap">
+              <button class="${r.perspective === "god" ? "active" : ""}" onclick="UI.dispatch({type:'_REPLAY_PERSPECTIVE', perspective:'god'})">👁 上帝视角（全亮牌）</button>
+              ${[0, 1, 3, 7].map(seat => `
+                <button class="${r.perspective === seat ? "active" : ""}" onclick="UI.dispatch({type:'_REPLAY_PERSPECTIVE', perspective:${seat}})">Seat ${seat} 视角</button>
+              `).join("")}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // Waiting for AI / other player
+    if (!p) {
+      let simBtn = "";
+      if (currentScenarioId === "drafting" && v.status === "Drafting") {
+        simBtn = `<button class="primary" onclick="UI.dispatch({type:'_SIM_LORD_PICKED'})">推进：主公明置选择【界曹操】→</button>`;
+      } else if (currentScenarioId === "response-chain" && modelState.sub_stage === "ai_nullify") {
+        simBtn = `<button class="primary" onclick="UI.dispatch({type:'_SIM_TO_MY_NULLIFY'})">推进：AI-荀彧跳过 → 轮到我响应无懈</button>`;
+      }
+      return `
+        <div class="prompt-box waiting">
+          <div class="prompt-head">
+            <span class="prompt-title">${v.active_decision ? `等待 Seat ${v.active_decision.seat}：${v.active_decision.prompt_label}` : "本步骤已结算完毕"}</span>
+            <div class="prompt-actions">${simBtn}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    // Special Prompt: DraftOther
+    if (p.kind === "DraftOther") {
+      return `
+        <div class="prompt-box">
+          <div class="prompt-head">
+            <span class="prompt-title">${p.title}</span>
+            <span class="tag tag-lord">主公已选: ${p.lord_general}</span>
+          </div>
+          <div style="font-size:11px;color:var(--text-muted)">已秘密锁定席位：${p.locked_seats.map(s => `Seat ${s}`).join("、")}（互不可见所选将）</div>
+          <div class="workbench-grid">
+            ${p.candidates.map(g => `
+              <div class="general-pick-card ${sel.generalPick === g.id ? "selected" : ""}" onclick="UI.pickDraftGeneral('${g.id}')">
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                  <strong>${g.id}</strong>
+                  <span class="tag tag-unknown">${SGSProtocol.KINGDOM_LABEL[g.kingdom]} · ${g.hp}血</span>
+                </div>
+                <div style="font-size:11px;color:var(--text-muted)">${g.skills}</div>
+              </div>
+            `).join("")}
+          </div>
+          <div class="prompt-actions">
+            <button class="primary" ${!sel.generalPick ? "disabled" : ""} onclick="UI.dispatch({type:'PickGeneral', general:'${sel.generalPick || ""}'})">锁定所选武将并开局</button>
+          </div>
+        </div>
+      `;
+    }
+
+    // Special Prompt: ChooseZoneCard (Blind Pick Zero Leak)
+    if (p.kind === "ChooseZoneCard") {
+      return `
+        <div class="prompt-box">
+          <div class="prompt-head">
+            <span class="prompt-title">${p.title}</span>
+            <span class="tag tag-rebel">零 CardId 泄密协议</span>
+          </div>
+          <div style="font-size:11px;color:var(--text-muted)">${p.reason}</div>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div>
+              <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px">手牌区（暗牌随机槽位 HiddenHandSlot，点击盲抽）：</div>
+              <div class="workbench-grid">
+                ${p.hand_slots.map(hs => `
+                  <div class="blind-slot-card" onclick="UI.dispatch({type:'PickZoneCard', zone:'Hand', hidden_slot:${hs.slot}})">
+                    <span style="font-size:18px">🂠</span>
+                    <span class="slot-label">slot #${hs.slot}</span>
+                  </div>
+                `).join("")}
+              </div>
+            </div>
+            <div style="display:flex;gap:12px;flex-wrap:wrap">
+              <div>
+                <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px">装备区（明牌含 CardId）：</div>
+                ${p.equip_cards.map(c => `<button class="info" onclick="UI.dispatch({type:'PickZoneCard', zone:'Equip', card_id:${c.id}})">🛡 ${c.name} ${SGSProtocol.SUIT_SYMBOL[c.suit]}${c.rank} (#${c.id})</button>`).join("")}
+              </div>
+              <div>
+                <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px">判定区（明牌含 CardId）：</div>
+                ${p.judge_cards.map(c => `<button class="active" onclick="UI.dispatch({type:'PickZoneCard', zone:'Judge', card_id:${c.id}})">⏳ ${c.name} ${SGSProtocol.SUIT_SYMBOL[c.suit]}${c.rank} (#${c.id})</button>`).join("")}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // Special Prompt: GuanxingArrange (Pure Click)
+    if (p.kind === "GuanxingArrange") {
+      const cardById = (id) => p.cards.find(c => c.id === id);
+      const renderRow = (id, lane, idx, len) => {
+        const c = cardById(id);
+        return `
+          <div class="guanxing-row">
+            <span>
+              <strong style="font-family:var(--mono);color:var(--text-dim)">#${idx + 1}</strong>
+              <span class="${SGSProtocol.isRedSuit(c.suit) ? "suit-red" : "suit-black"}">${SGSProtocol.SUIT_SYMBOL[c.suit]}${c.rank}</span>
+              <strong>${c.name}</strong>
+            </span>
+            <span style="display:flex;gap:3px">
+              <button onclick="UI.gxMove(${id}, -1)" ${idx === 0 ? "disabled" : ""}>↑</button>
+              <button onclick="UI.gxMove(${id}, 1)" ${idx === len - 1 ? "disabled" : ""}>↓</button>
+              <button onclick="UI.gxSwapLane(${id})">${lane === "top" ? "放牌堆底 →" : "← 放牌堆顶"}</button>
+            </span>
+          </div>
+        `;
+      };
+      return `
+        <div class="prompt-box">
+          <div class="prompt-head">
+            <span class="prompt-title">${p.title}</span>
+            <span class="tag tag-loyalist">纯点击零拖拽 · 单条原子 Action</span>
+          </div>
+          <div class="workbench-grid">
+            <div class="guanxing-lane">
+              <div style="font-size:11px;font-weight:600;color:var(--accent)">▲ 置于牌堆顶（从上到下依次摸取/判定，共 ${sel.guanxingTop.length} 张）</div>
+              ${sel.guanxingTop.length ? sel.guanxingTop.map((id, i) => renderRow(id, "top", i, sel.guanxingTop.length)).join("") : `<div style="color:var(--text-dim);font-size:11px;margin-top:6px">空</div>`}
+            </div>
+            <div class="guanxing-lane">
+              <div style="font-size:11px;font-weight:600;color:var(--info)">▼ 置于牌堆底（共 ${sel.guanxingBottom.length} 张）</div>
+              ${sel.guanxingBottom.length ? sel.guanxingBottom.map((id, i) => renderRow(id, "bottom", i, sel.guanxingBottom.length)).join("") : `<div style="color:var(--text-dim);font-size:11px;margin-top:6px">空</div>`}
+            </div>
+          </div>
+          <div class="prompt-actions">
+            <button class="primary" onclick="UI.dispatch({type:'SubmitGuanxing', top:[${sel.guanxingTop.join(",")}], bottom:[${sel.guanxingBottom.join(",")}]})">确认【观星】排序并提交</button>
+          </div>
+        </div>
+      `;
+    }
+
+    // Special Prompt: DistributeCards (Yiji)
+    if (p.kind === "DistributeCards") {
+      return `
+        <div class="prompt-box">
+          <div class="prompt-head">
+            <span class="prompt-title">${p.title}</span>
+            <span class="tag tag-loyalist">单次原子分牌</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px">
+            ${p.cards.map(c => `
+              <div class="guanxing-row" style="flex-wrap:wrap">
+                <span>
+                  <span class="${SGSProtocol.isRedSuit(c.suit) ? "suit-red" : "suit-black"}">${SGSProtocol.SUIT_SYMBOL[c.suit]}${c.rank}</span>
+                  <strong>${c.name}</strong> (#${c.id})
+                </span>
+                <div style="display:flex;gap:4px;flex-wrap:wrap">
+                  ${p.legal_recipients.map(seat => `
+                    <button class="${sel.yijiMap[c.id] === seat ? "active" : ""}" onclick="UI.setYiji(${c.id}, ${seat})">
+                      ${seat === 3 ? "留给自己(3)" : `给 Seat ${seat}`}
+                    </button>
+                  `).join("")}
+                </div>
+              </div>
+            `).join("")}
+          </div>
+          <div class="prompt-actions">
+            <button class="primary" onclick="UI.submitYiji()">确认分配全部 2 张牌</button>
+          </div>
+        </div>
+      `;
+    }
+
+    // PlayPhase / RespondCard / SelectCards action bar
+    const rules = getActiveTargetRules();
+    let canConfirm = false;
+    let canRecast = false;
+    if (p.kind === "PlayPhase") {
+      if (sel.skillId) {
+        const sk = p.usable_skills.find(s => s.skill_id === sel.skillId);
+        canConfirm = sel.cardIds.length >= sk.card_min && sel.cardIds.length <= sk.card_max && (!sk.need_target || sel.targets.length >= 1);
+      } else if (sel.cardIds.length === 1) {
+        const h = p.playable_cards.find(x => x.card_id === sel.cardIds[0]);
+        canRecast = Boolean(h?.can_recast);
+        canConfirm = Boolean(h) && sel.targets.length >= h.min_targets && sel.targets.length <= h.max_targets;
+      }
+    } else if (p.kind === "RespondCard") {
+      canConfirm = sel.cardIds.length === 1;
+    } else if (p.kind === "SelectCards") {
+      canConfirm = sel.cardIds.length >= p.min && sel.cardIds.length <= p.max;
+    }
+
+    return `
+      <div class="prompt-box">
+        <div class="prompt-head">
+          <span class="prompt-title">${p.title}</span>
+          <span style="font-family:var(--mono);font-size:11px;color:var(--text-dim)">prompt_id #${p.prompt_id}</span>
+        </div>
+        ${rules.note ? `<div style="font-size:12px;color:#8fd0f7">💡 ${rules.note}</div>` : ""}
+        <div class="prompt-actions">
+          ${p.kind === "PlayPhase" ? p.usable_skills.filter(sk => sk.source !== "Equipment").map(sk => `
+            <button class="${sel.skillId === sk.skill_id ? "active" : "info"}" onclick="UI.onClickSkill('${sk.skill_id}')">✦ 技能: ${sk.label}</button>
+          `).join("") : ""}
+          <button class="primary" ${!canConfirm ? "disabled" : ""} onclick="UI.confirmPlaySelection(false)">确认提交</button>
+          ${canRecast ? `<button class="ok" onclick="UI.confirmPlaySelection(true)">♻ 重铸（弃牌摸1）</button>` : ""}
+          ${(sel.cardIds.length || sel.skillId || sel.targets.length) ? `<button onclick="UI.clearSelection()">取消选择</button>` : ""}
+          ${p.kind === "PlayPhase" ? `<button class="danger" onclick="UI.dispatch({type:'EndPlayPhase'})">结束出牌阶段</button>` : ""}
+          ${(p.kind === "RespondCard" || (p.kind === "SelectCards" && p.optional)) ? `<button class="danger" onclick="UI.dispatch({type:'Pass'})">跳过 / 放弃</button>` : ""}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSelfHandTray() {
+    const v = modelState.view;
+    const p = v.my_prompt;
+    if (!v.my_hand.length) {
+      return `<div style="color:var(--text-dim);font-size:12px;padding:6px 0">当前无手牌</div>`;
+    }
+    return `
+      <div class="hand-tray">
+        ${v.my_hand.map(c => {
+          let clickable = false;
+          if (p?.kind === "PlayPhase") {
+            clickable = sel.skillId ? true : p.playable_cards.some(h => h.card_id === c.id);
+          } else if (p?.kind === "RespondCard") {
+            clickable = p.legal_cards.includes(c.id);
+          } else if (p?.kind === "SelectCards") {
+            clickable = p.selectable_cards.includes(c.id);
+          }
+          const isSel = sel.cardIds.includes(c.id);
+          return `
+            <div class="play-card ${!clickable && p ? "unplayable" : ""} ${isSel ? "selected" : ""}" onclick="UI.onClickCard(${c.id})">
+              <div class="card-rank-suit ${SGSProtocol.isRedSuit(c.suit) ? "suit-red" : "suit-black"}">
+                <span>${SGSProtocol.SUIT_SYMBOL[c.suit]}${c.rank}</span>
+                <span class="card-id-pill">#${c.id}</span>
+              </div>
+              <div class="card-name">${c.name}</div>
+              <div class="card-kind">${c.kind}</div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    `;
+  }
+
+  function renderBattleLog() {
+    const isReplay = Boolean(modelState.replay);
+    const curReplayIdx = modelState.replay?.current_idx ?? -1;
+    const items = modelState.events.slice().reverse();
+    return `
+      <div class="panel">
+        <div class="panel-header">
+          <span>📜 实时战报事件流 (${modelState.events.length})</span>
+          <span style="font-size:10px;color:var(--text-dim)">${isReplay ? "点击跳帧" : "EventSink"}</span>
+        </div>
+        <div class="log-list">
+          ${items.map((ev, idx) => {
+            const cls = [
+              "log-item",
+              !isReplay && idx === 0 ? "recent" : "",
+              isReplay ? "clickable" : "",
+              isReplay && ev.seq === curReplayIdx ? "replay-current" : "",
+            ].filter(Boolean).join(" ");
+            const click = isReplay ? `onclick="UI.dispatch({type:'_REPLAY_SEEK', idx:${ev.seq}})"` : "";
+            return `<div class="${cls}" ${click}><span class="log-seq">#${ev.seq}</span>${ev.text}</div>`;
+          }).join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  /* ==================== 3 STRUCTURALLY DIFFERENT UI VARIANTS ==================== */
+  function renderVariantA() {
+    const seats = modelState.view.seats;
+    // Ring arrangement around self (Seat 3 at bottom):
+    // Right bottom->top: 4, 5 | Top right->left: 6, 7, 0 | Left top->bottom: 1, 2
+    return `
+      <div class="variant-a-shell">
+        <div class="ring-table">
+          <div class="ring-top-row">
+            ${renderSeatCard(seats[0])}
+            ${renderSeatCard(seats[7])}
+            ${renderSeatCard(seats[6])}
+          </div>
+          <div class="ring-left-col">
+            ${renderSeatCard(seats[1])}
+            ${renderSeatCard(seats[2])}
+          </div>
+          <div class="ring-center">
+            ${renderCenterFelt()}
+          </div>
+          <div class="ring-right-col">
+            ${renderSeatCard(seats[5])}
+            ${renderSeatCard(seats[4])}
+          </div>
+          <div class="ring-self">
+            <div class="panel" style="padding:9px 11px;display:flex;flex-direction:column;gap:8px;border-color:rgba(56,176,0,0.45)">
+              ${renderSeatCard(seats[3])}
+              ${renderSelfHandTray()}
+            </div>
+          </div>
+        </div>
+        <div>${renderBattleLog()}</div>
+      </div>
+    `;
+  }
+
+  function renderVariantB() {
+    const seats = modelState.view.seats;
+    const others = seats.filter(s => s.seat !== 3);
+    return `
+      <div class="variant-b-shell">
+        <div class="b-upper">
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--text-muted)">
+              <span>🎯 7 席战术情报矩阵（按严格 Seat Order 0 → 7 排列，高手扫盘零转头）</span>
+              <span>点击高亮席位即设为目标</span>
+            </div>
+            <div class="tactical-matrix">
+              ${others.map(s => renderSeatCard(s)).join("")}
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:9px">
+            ${renderCenterFelt()}
+            ${renderBattleLog()}
+          </div>
+        </div>
+        <div class="cockpit-dock">
+          <div>${renderSeatCard(seats[3])}</div>
+          <div style="display:flex;flex-direction:column;gap:6px">
+            <div style="font-size:11px;color:var(--text-muted)">🖐 自身手牌驾驶舱（纯点击选牌）</div>
+            ${renderSelfHandTray()}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderVariantC() {
+    const v = modelState.view;
+    const seats = v.seats;
+    const rules = getActiveTargetRules();
+    const activeFocusSeat = v.active_decision ? v.active_decision.seat : v.active_turn_seat;
+    const inspectedSeat = seats[pinnedSeatC] || seats[0];
+    return `
+      <div class="variant-c-shell">
+        <div style="font-size:11px;color:var(--text-muted);display:flex;justify-content:space-between">
+          <span>🧭 Seat Order 行动序列雷达（点击任意席位固定检视，或目标高亮时直接点选）</span>
+          <span>当前行动聚焦：Seat ${activeFocusSeat} ${seats[activeFocusSeat].general || ""}</span>
+        </div>
+        <div class="seat-ribbon">
+          ${seats.map(s => {
+            const isDec = v.active_decision?.seat === s.seat;
+            const isTgt = rules.legal.includes(s.seat);
+            const isSelTgt = sel.targets.includes(s.seat);
+            const cls = [
+              "ribbon-tile",
+              isDec ? "decision-active" : "",
+              pinnedSeatC === s.seat ? "pinned" : "",
+              isTgt ? "targetable" : "",
+              isSelTgt ? "selected-target" : "",
+              !s.alive ? "dead" : "",
+            ].filter(Boolean).join(" ");
+            return `
+              <div class="${cls}" onclick="UI.onClickSeat(${s.seat})">
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                  <strong>#${s.seat} ${s.general || "待定"}</strong>
+                  ${renderRoleTag(s.role)}
+                </div>
+                <div style="display:flex;justify-content:space-between;color:var(--text-muted)">
+                  <span>HP ${s.hp}/${s.max_hp}</span>
+                  <span>牌 ${s.hand_count}</span>
+                </div>
+                <div style="font-size:10px;color:var(--accent)">${isDec ? "● 决策中" : s.chained ? "⛓横置" : s.turned_over ? "↺翻面" : "·"}</div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+        <div class="c-main-stage">
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div style="font-size:11px;color:var(--info)">📌 固定检视席位（Seat ${inspectedSeat.seat}）</div>
+            ${renderSeatCard(inspectedSeat)}
+            <div style="font-size:11px;color:var(--text-muted)">👤 我的状态（Seat 3）</div>
+            ${renderSeatCard(seats[3])}
+          </div>
+          <div style="display:flex;flex-direction:column;gap:9px">
+            ${renderCenterFelt()}
+            <div class="panel" style="padding:9px 11px">
+              <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px">🖐 我的手牌</div>
+              ${renderSelfHandTray()}
+            </div>
+          </div>
+          <div>${renderBattleLog()}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  /* ---- Live Schema & Security Audit Drawer ---- */
+  function renderInspector() {
+    const root = document.getElementById("inspector-root");
+    const audit = SGSProtocol.auditPlayerView(modelState.view);
+    const pill = document.getElementById("audit-pill");
+    pill.className = `audit-pill ${audit.ok ? "pass" : "fail"}`;
+    pill.textContent = audit.ok
+      ? `● 零泄密审计通过 (${audit.checks} 项)`
+      : `✕ 发现 ${audit.violations.length} 项泄密`;
+
+    let body = "";
+    if (inspectorTab === "view") {
+      body = JSON.stringify(modelState.view, null, 2);
+    } else if (inspectorTab === "prompt") {
+      body = JSON.stringify(modelState.view.my_prompt, null, 2) || "// 当前非本席决策窗口 (my_prompt: null)";
+    } else if (inspectorTab === "action") {
+      body = JSON.stringify(modelState.last_action, null, 2) || "// 尚未提交 Action — 点击桌面牌/按钮后此处实时显示";
+    } else {
+      body = SGSProtocol.TS_CONTRACT_SPEC;
+    }
+
+    root.innerHTML = `
+      <div class="panel-header">
+        <span>🔍 协议 Schema 与信息隔离检视器</span>
+        <span style="font-family:var(--mono);font-size:10px;color:var(--text-dim)">frame #${modelState.view.frame_seq}</span>
+      </div>
+      <div class="audit-report ${audit.ok ? "" : "fail"}">
+        ${audit.ok
+          ? `✅ <strong>Zero-Leak 实时扫描通过</strong>：已校验 ${audit.checks} 个节点（无他席手牌 CardId、无摸牌堆明细、无暗置特殊牌泄露、无未公开身份泄露）。`
+          : `❌ <strong>安全审计失败</strong>：${audit.violations.join("；")}`}
+      </div>
+      <div class="inspector-tabs">
+        <button class="${inspectorTab === "view" ? "active" : ""}" onclick="UI.setInspectorTab('view')">PlayerView</button>
+        <button class="${inspectorTab === "prompt" ? "active" : ""}" onclick="UI.setInspectorTab('prompt')">Prompt</button>
+        <button class="${inspectorTab === "action" ? "active" : ""}" onclick="UI.setInspectorTab('action')">Last Action</button>
+        <button class="${inspectorTab === "ts" ? "active" : ""}" onclick="UI.setInspectorTab('ts')">ts-rs 契约</button>
+      </div>
+      <pre class="code-view">${escapeHtml(body)}</pre>
+    `;
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function renderScenarioHeader() {
+    const bar = document.getElementById("scenario-bar");
+    bar.innerHTML = `<span class="scenario-label">引导场景：</span>` + SGSProtocol.SCENARIOS.map(sc => `
+      <button class="scenario-tab ${sc.id === currentScenarioId ? "active" : ""}" onclick="UI.loadScenario('${sc.id}')">${sc.name}</button>
+    `).join("");
+
+    const cur = SGSProtocol.SCENARIOS.find(s => s.id === currentScenarioId);
+    const strip = document.getElementById("scenario-desc-strip");
+    strip.innerHTML = `
+      <div><strong>场景验证点：</strong>${cur.summary}</div>
+      <div class="walkthrough-steps">
+        ${cur.steps.map((st, idx) => `
+          <span class="step-chip ${idx < modelState.step_progress ? "done" : idx === modelState.step_progress ? "current" : ""}">
+            ${idx < modelState.step_progress ? "✓ " : `${idx + 1}. `}${st}
+          </span>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  function render() {
+    renderScenarioHeader();
+    const vInfo = VARIANTS.find(x => x.key === currentVariant);
+    document.getElementById("switcher-label").textContent = `${vInfo.key} (${vInfo.name})`;
+
+    const root = document.getElementById("tabletop-root");
+    if (currentVariant === "A") root.innerHTML = renderVariantA();
+    else if (currentVariant === "B") root.innerHTML = renderVariantB();
+    else root.innerHTML = renderVariantC();
+
+    renderInspector();
+  }
+
+  /* ---- Keyboard shortcut: ← / → switches UI variants ---- */
+  window.addEventListener("keydown", (e) => {
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || document.activeElement?.isContentEditable) return;
+    if (e.key === "ArrowLeft") { e.preventDefault(); cycleVariant(-1); }
+    if (e.key === "ArrowRight") { e.preventDefault(); cycleVariant(1); }
+  });
+
+  function init() {
+    currentVariant = readVariantFromUrl();
+    loadScenario("play-phase");
+  }
+
+  return {
+    init,
+    loadScenario,
+    resetScenario,
+    dispatch,
+    cycleVariant,
+    toggleMobile,
+    toggleInspector,
+    setInspectorTab,
+    toggleReplayAuto,
+    onClickCard,
+    onClickSkill,
+    onClickSeat,
+    confirmPlaySelection,
+    clearSelection: () => { clearSel(); render(); },
+    pickDraftGeneral: (g) => { sel.generalPick = g; render(); },
+    gxMove,
+    gxSwapLane,
+    setYiji: (cardId, seat) => { sel.yijiMap[cardId] = seat; render(); },
+    submitYiji: () => {
+      const assignments = Object.entries(sel.yijiMap).map(([cid, seat]) => ({ card_id: Number(cid), to_seat: seat }));
+      dispatch({ type: "SubmitDistribution", assignments });
+    },
+  };
+})();
+
+UI.init();
+</script>
+</body>
+</html>
