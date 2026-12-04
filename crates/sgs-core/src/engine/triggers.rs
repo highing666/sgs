@@ -1,9 +1,13 @@
 use crate::engine::combat::{active_damage_frame, active_damage_frame_mut, active_death_frame};
+use crate::engine::judge::{
+    active_judge_frame, can_seat_retrial, eligible_retrial_cards, push_retrial_select,
+};
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::events::{EventSink, GameEvent};
 use crate::skills::{SkillBucket, SkillId, Timing, skill_meta};
 use crate::state::{
-    Frame, GameState, PendingDecision, PendingDecisionKind, TriggerStage, TriggerWindowFrame,
+    Frame, GameState, PendingDecision, PendingDecisionKind, RetrialMode, TriggerStage,
+    TriggerWindowFrame,
 };
 use crate::types::{CardId, CardKind, EquipSlot, FixedVec, MoveReason, SEAT_COUNT, Seat, Zone};
 
@@ -80,6 +84,14 @@ fn skill_condition_met(
                         .iter()
                         .any(|&slot| state.zones.equip(death.dead_seat, slot).is_some())
                     || !state.zones.judge_zone(death.dead_seat).is_empty())
+        }),
+        SkillId::HookOptionalRetrialDiscard | SkillId::HookOptionalRetrialSwap => {
+            can_seat_retrial(state, seat) && !eligible_retrial_cards(state, seat, false).is_empty()
+        }
+        SkillId::HookOptionalJudgeResolvedCapture => active_judge_frame(state).is_some_and(|j| {
+            j.seat == seat
+                && j.card_id
+                    .is_some_and(|c| state.zones.zone_of(c) == Zone::ProcessingZone)
         }),
         _ => false,
     }
@@ -158,6 +170,25 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
                 if !moves.is_empty() {
                     push_move_cards(state, &moves, MoveReason::Obtain, Some(seat));
                 }
+            }
+        }
+        SkillId::HookOptionalRetrialDiscard => {
+            push_retrial_select(state, seat, RetrialMode::ReplaceToDiscard, false);
+        }
+        SkillId::HookOptionalRetrialSwap => {
+            push_retrial_select(state, seat, RetrialMode::ReplaceAndObtainOld, false);
+        }
+        SkillId::HookOptionalJudgeResolvedCapture => {
+            if let Some(j) = active_judge_frame(state)
+                && let Some(c) = j.card_id
+                && state.zones.zone_of(c) == Zone::ProcessingZone
+            {
+                push_move_cards(
+                    state,
+                    &[(c, Zone::Hand(seat), None)],
+                    MoveReason::Obtain,
+                    Some(seat),
+                );
             }
         }
         _ => {}

@@ -115,6 +115,12 @@ pub enum SkillId {
     HookDamagedDrawOne = 108,
     /// Locked General-bucket hook on `BeforeDeath`: captures dead seat's cards before DeathDiscard.
     HookBeforeDeathCaptureAll = 109,
+    /// Optional General-bucket hook on `JudgeRetrial`: Guicai-style retrial (old judge card -> DiscardPile).
+    HookOptionalRetrialDiscard = 110,
+    /// Optional General-bucket hook on `JudgeRetrial`: Guidao-style retrial (retrier obtains old judge card).
+    HookOptionalRetrialSwap = 111,
+    /// Optional General-bucket hook on `JudgeResolved`: Tiandu-style capture of resolved judge card to Hand.
+    HookOptionalJudgeResolvedCapture = 112,
 }
 
 /// Declarative metadata for a static `SkillId`.
@@ -356,6 +362,22 @@ pub const fn skill_meta(id: SkillId) -> SkillMeta {
             TimingMask::EMPTY.with(Timing::BeforeDeath),
             SkillBucket::General,
             true,
+            false,
+            false,
+        ),
+        SkillId::HookOptionalRetrialDiscard | SkillId::HookOptionalRetrialSwap => meta(
+            id,
+            TimingMask::EMPTY.with(Timing::JudgeRetrial),
+            SkillBucket::General,
+            false,
+            false,
+            false,
+        ),
+        SkillId::HookOptionalJudgeResolvedCapture => meta(
+            id,
+            TimingMask::EMPTY.with(Timing::JudgeResolved),
+            SkillBucket::General,
+            false,
             false,
             false,
         ),

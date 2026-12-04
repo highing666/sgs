@@ -124,6 +124,8 @@ impl ScenarioBuilder {
             pending: PendingDecision::default(),
             pending_blind_map: FixedVec::new(),
             draft_picks: core::array::from_fn(|i| GeneralId(i as u8)),
+            last_nullify_outcome: None,
+            last_judge_result: None,
         };
 
         Self {

@@ -1,3 +1,4 @@
+use crate::engine::judge::push_delayed_trick_resolve;
 use crate::engine::movement::push_draw_cards;
 use crate::events::{EventSink, GameEvent};
 use crate::queries::{countable_hand_size, max_hand_size, next_alive_seat};
@@ -6,7 +7,7 @@ use crate::state::{
     Frame, GameState, PendingDecision, PendingDecisionKind, PhaseFrame, PhaseStage, StackEntry,
     TriggerStage, TriggerWindowFrame, TurnFrame, TurnStage,
 };
-use crate::types::{MatchResult, MatchStatus, Phase};
+use crate::types::{FixedVec, MatchResult, MatchStatus, Phase};
 
 fn phase_start_timing(phase: Phase) -> Timing {
     match phase {
@@ -130,6 +131,7 @@ pub(crate) fn step_turn<S: EventSink>(state: &mut GameState, sink: &mut S) {
                     phase,
                     stage: PhaseStage::Enter,
                     draw_count: 2,
+                    judged_cards: FixedVec::new(),
                 })));
         }
         TurnStage::End => {
@@ -189,10 +191,38 @@ pub(crate) fn step_phase<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
             false
         }
         PhaseStage::Execute => match phase {
-            Phase::Prepare | Phase::Judge | Phase::End => {
+            Phase::Prepare | Phase::End => {
                 frame.stage = PhaseStage::Exit;
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::Phase(frame);
+                }
+                false
+            }
+            Phase::Judge => {
+                // LIFO (last-in, first-out): find the top-most delayed trick not yet judged this phase.
+                let next_trick = if state.players[seat.index()].alive {
+                    state
+                        .zones
+                        .judge_zone(seat)
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|jc| !frame.judged_cards.contains(&jc.card_id))
+                } else {
+                    None
+                };
+
+                if let Some(jc) = next_trick {
+                    let _ = frame.judged_cards.try_push(jc.card_id);
+                    if let Some(slot) = state.stack.last_mut() {
+                        slot.frame = Frame::Phase(frame);
+                    }
+                    push_delayed_trick_resolve(state, seat, jc);
+                } else {
+                    frame.stage = PhaseStage::Exit;
+                    if let Some(slot) = state.stack.last_mut() {
+                        slot.frame = Frame::Phase(frame);
+                    }
                 }
                 false
             }
