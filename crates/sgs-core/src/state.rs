@@ -18,6 +18,7 @@ pub struct PlayerState {
     pub role: Role,
     pub role_revealed: bool,
     pub general: GeneralId,
+    pub general_picked: bool,
     pub general_revealed: bool,
     pub kingdom: Kingdom,
     pub gender: Gender,
@@ -56,6 +57,7 @@ impl PlayerState {
             role,
             role_revealed: role == Role::Lord,
             general,
+            general_picked: true,
             general_revealed: true,
             kingdom: def.kingdom,
             gender: def.gender,
@@ -78,11 +80,41 @@ impl PlayerState {
         }
     }
 
+    pub fn new_undrafted(seat: Seat, role: Role) -> Self {
+        Self {
+            seat,
+            role,
+            role_revealed: role == Role::Lord,
+            general: GeneralId(0),
+            general_picked: false,
+            general_revealed: false,
+            kingdom: Kingdom::Wei,
+            gender: Gender::Male,
+            hp: 0,
+            max_hp: 0,
+            alive: true,
+            chained: false,
+            turned_over: false,
+            drunk: false,
+            alcohol_used_in_play: 0,
+            slash_used_in_play: 0,
+            skills_sealed_until_turn_end: false,
+            limited_used_mask: 0,
+            phase_skill_used_mask: 0,
+            turn_skill_used_mask: 0,
+            hand_limit_turn_delta: 0,
+            exempt_from_hand_limit: CardMask::EMPTY,
+            skip_phases_mask: 0,
+            extra_skills: FixedVec::new(),
+        }
+    }
+
     pub fn hash_into(&self, h: &mut StableHasher) {
         h.write_u8(self.seat.0);
         h.write_u8(self.role as u8);
         h.write_bool(self.role_revealed);
         h.write_u8(self.general.0);
+        h.write_bool(self.general_picked);
         h.write_bool(self.general_revealed);
         h.write_u8(self.kingdom as u8);
         h.write_u8(self.gender as u8);
@@ -388,6 +420,24 @@ impl MoveBatch {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum DraftStage {
+    #[default]
+    LordPick,
+    OthersPick {
+        next_seat: u8,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraftFrame {
+    pub stage: DraftStage,
+    pub lord_candidates: [GeneralId; 5],
+    pub lord_general: GeneralId,
+    pub other_pools: [[GeneralId; 3]; 7],
+    pub picked_mask: u8,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum TurnStage {
     #[default]
     Start,
@@ -486,6 +536,7 @@ pub struct CleanupBarrierFrame {
 /// Explicit continuation stack frame (ADR-0004: pure data, `Copy`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
+    Draft(DraftFrame),
     Turn(TurnFrame),
     Phase(PhaseFrame),
     MoveCards(MoveCardsFrame),
@@ -529,6 +580,26 @@ impl StackEntry {
         h.write_bool(self.interrupted);
         h.write_bool(self.is_boundary);
         match self.frame {
+            Frame::Draft(f) => {
+                h.write_u8(0);
+                match f.stage {
+                    DraftStage::LordPick => h.write_u8(0),
+                    DraftStage::OthersPick { next_seat } => {
+                        h.write_u8(1);
+                        h.write_u8(next_seat);
+                    }
+                }
+                for g in f.lord_candidates {
+                    h.write_u8(g.0);
+                }
+                h.write_u8(f.lord_general.0);
+                for pool in f.other_pools {
+                    for g in pool {
+                        h.write_u8(g.0);
+                    }
+                }
+                h.write_u8(f.picked_mask);
+            }
             Frame::Turn(f) => {
                 h.write_u8(1);
                 h.write_u8(f.seat.0);
@@ -608,6 +679,13 @@ impl StackEntry {
 pub enum PendingDecisionKind {
     #[default]
     None,
+    DraftLord {
+        candidates: [GeneralId; 5],
+    },
+    DraftOther {
+        candidates: [GeneralId; 3],
+        lord_general: GeneralId,
+    },
     PlayPhase,
     DiscardPhase {
         required_count: u8,
@@ -645,6 +723,22 @@ impl PendingDecision {
         h.write_u8(self.seat.0);
         match self.kind {
             PendingDecisionKind::None => h.write_u8(0),
+            PendingDecisionKind::DraftLord { candidates } => {
+                h.write_u8(6);
+                for g in candidates {
+                    h.write_u8(g.0);
+                }
+            }
+            PendingDecisionKind::DraftOther {
+                candidates,
+                lord_general,
+            } => {
+                h.write_u8(7);
+                for g in candidates {
+                    h.write_u8(g.0);
+                }
+                h.write_u8(lord_general.0);
+            }
             PendingDecisionKind::PlayPhase => h.write_u8(1),
             PendingDecisionKind::DiscardPhase { required_count } => {
                 h.write_u8(2);
@@ -730,69 +824,16 @@ pub struct GameState {
     /// Deterministic blind-pick permutation table for the active `ChooseZoneCard` prompt:
     /// `HiddenHandSlot(i)` maps to `pending_blind_map[i]`.
     pub pending_blind_map: FixedVec<CardId, CARD_COUNT>,
+    /// General picks archived in `Seat Order` (populated during two-stage `Drafting`).
+    pub draft_picks: [GeneralId; SEAT_COUNT as usize],
 }
 
 impl GameState {
-    /// Construct a deterministic 8-player match initialized with shuffled roles (Lord at Seat 0),
-    /// 8 placeholder generals, shuffled 160-card deck, 4 starting hand cards per seat,
-    /// and the Lord's first `TurnFrame` queued on the continuation stack.
+    /// Construct a deterministic 8-player match initialized with shuffled roles (Lord at Seat 0)
+    /// and a two-stage secret general draft (`DraftLord` -> `DraftOther`) before dealing 4 cards
+    /// per seat and entering Lord's Turn 1.
     pub fn new_match(config: MatchConfig, seed: u64) -> Self {
-        let mut rng = GameRng::from_u64_seed(seed);
-
-        // Assign 7 non-Lord roles randomly: 2 Loyalists, 4 Rebels, 1 Renegade
-        let mut other_roles = [
-            Role::Loyalist,
-            Role::Loyalist,
-            Role::Rebel,
-            Role::Rebel,
-            Role::Rebel,
-            Role::Rebel,
-            Role::Renegade,
-        ];
-        rng.shuffle(&mut other_roles);
-
-        // Assign 8 distinct placeholder generals (Lord general at Seat 0)
-        let mut players = [PlayerState::default(); SEAT_COUNT as usize];
-        players[0] = PlayerState::new(Seat(0), Role::Lord, GeneralId(0));
-        for i in 1..usize::from(SEAT_COUNT) {
-            players[i] = PlayerState::new(Seat(i as u8), other_roles[i - 1], GeneralId(i as u8));
-        }
-
-        let mut zones = CardZones::new_all_in_draw_pile();
-        rng.shuffle(zones.draw_pile.as_mut_slice());
-
-        // Deal 4 initial hand cards to each seat from top of draw pile
-        for s in 0..SEAT_COUNT {
-            for _ in 0..4 {
-                let top = zones.draw_pile.as_slice()[0];
-                zones.relocate_card_raw(top, Zone::Hand(Seat(s)), None);
-            }
-        }
-
-        let mut stack = FixedVec::new();
-        stack.push(StackEntry::boundary(Frame::Turn(TurnFrame {
-            seat: Seat::LORD,
-            stage: TurnStage::Start,
-        })));
-
-        Self {
-            config,
-            status: MatchStatus::Playing,
-            result: None,
-            frame_seq: 0,
-            next_prompt_id: 1,
-            turn_count: 0,
-            round: 1,
-            active_turn_seat: Seat::LORD,
-            active_phase: None,
-            rng,
-            players,
-            zones,
-            stack,
-            move_batches: [MoveBatch::default(); MOVE_BATCH_POOL_CAP],
-            pending: PendingDecision::default(),
-            pending_blind_map: FixedVec::new(),
-        }
+        crate::engine::draft::init_new_match(config, seed)
     }
 
     /// Setup helper for tests and `ScenarioBuilder`: places a specific physical card into `to`
@@ -897,6 +938,9 @@ impl GameState {
         for &c in self.pending_blind_map.iter() {
             h.write_u8(c.0);
         }
+        for &g in &self.draft_picks {
+            h.write_u8(g.0);
+        }
         h.finish()
     }
 
@@ -987,7 +1031,9 @@ impl GameState {
             }
         }
 
-        if self.status == MatchStatus::Playing && self.stack.is_empty() {
+        if matches!(self.status, MatchStatus::Drafting | MatchStatus::Playing)
+            && self.stack.is_empty()
+        {
             return Err(InvariantError::StackEmptyWhilePlaying);
         }
 
