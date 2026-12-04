@@ -1,4 +1,5 @@
 mod tier1_combat;
+mod tier1_compound;
 mod tier1_equip;
 mod tier1_judge;
 mod tier1_multi_tricks;
