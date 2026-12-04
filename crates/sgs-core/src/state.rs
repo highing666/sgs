@@ -1,4 +1,5 @@
 use crate::deck::{card_def, general_def};
+use crate::protocol::RespondKind;
 use crate::rng::{GameRng, StableHasher};
 use crate::skills::{SkillBucket, SkillId, Timing};
 use crate::types::{
@@ -477,6 +478,7 @@ pub enum MoveStage {
     BeforeTrigger,
     ExecuteMove,
     AfterTrigger,
+    Cleanup,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -564,6 +566,7 @@ pub struct SlashFrame {
     pub jinks_used: u8,
     pub dodged: bool,
     pub cancel_current_target: bool,
+    pub eight_diagram_checked: bool,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -749,6 +752,33 @@ pub struct DelayedTrickFrame {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum EightDiagramStage {
+    #[default]
+    AskTrigger,
+    Resolve,
+}
+
+/// Reusable continuation frame for optional `EightDiagram` armor trigger (`Use` or `Respond` Jink).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EightDiagramFrame {
+    pub seat: Seat,
+    pub respond_kind: RespondKind,
+    pub stage: EightDiagramStage,
+    pub judge_result: Option<JudgeResult>,
+}
+
+impl Default for EightDiagramFrame {
+    fn default() -> Self {
+        Self {
+            seat: Seat(0),
+            respond_kind: RespondKind::Use,
+            stage: EightDiagramStage::AskTrigger,
+            judge_result: None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum MultiTrickStage {
     #[default]
     MoveToProcessing,
@@ -770,6 +800,7 @@ pub struct MultiTrickFrame {
     pub stage: MultiTrickStage,
     pub current_target_nullified: bool,
     pub cancel_current_target: bool,
+    pub eight_diagram_checked: bool,
     /// Revealed public cards in `ProcessingZone` for `AmazingGrace`.
     pub amazing_grace_pool: FixedVec<CardId, 8>,
 }
@@ -806,6 +837,7 @@ pub enum Frame {
     Judge(JudgeFrame),
     Retrial(RetrialFrame),
     DelayedTrick(DelayedTrickFrame),
+    EightDiagram(EightDiagramFrame),
     MultiTrick(MultiTrickFrame),
     ChainPropagate(ChainPropagateFrame),
 }
@@ -956,6 +988,7 @@ impl StackEntry {
                 h.write_u8(f.jinks_used);
                 h.write_bool(f.dodged);
                 h.write_bool(f.cancel_current_target);
+                h.write_bool(f.eight_diagram_checked);
             }
             Frame::BasicEffect(f) => {
                 h.write_u8(8);
@@ -1105,8 +1138,23 @@ impl StackEntry {
                     None => h.write_u8(0),
                 }
             }
-            Frame::MultiTrick(f) => {
+            Frame::EightDiagram(f) => {
                 h.write_u8(17);
+                h.write_u8(f.seat.0);
+                h.write_u8(f.respond_kind as u8);
+                h.write_u8(f.stage as u8);
+                match f.judge_result {
+                    Some(r) => {
+                        h.write_u8(1);
+                        h.write_u8(r.card_id.0);
+                        h.write_u8(r.suit as u8);
+                        h.write_u8(r.rank.0);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+            Frame::MultiTrick(f) => {
+                h.write_u8(18);
                 h.write_u8(f.user.0);
                 hash_card_play(&f.card_play, h);
                 h.write_u8(f.targets.len() as u8);
@@ -1117,13 +1165,14 @@ impl StackEntry {
                 h.write_u8(f.stage as u8);
                 h.write_bool(f.current_target_nullified);
                 h.write_bool(f.cancel_current_target);
+                h.write_bool(f.eight_diagram_checked);
                 h.write_u8(f.amazing_grace_pool.len() as u8);
                 for &c in f.amazing_grace_pool.iter() {
                     h.write_u8(c.0);
                 }
             }
             Frame::ChainPropagate(f) => {
-                h.write_u8(18);
+                h.write_u8(19);
                 match f.source {
                     Some(s) => {
                         h.write_u8(1);
@@ -1422,6 +1471,8 @@ pub struct GameState {
     pub last_nullify_outcome: Option<NullifyOutcome>,
     /// Result of the most recently resolved `JudgeFrame` window (`None` on empty-deck skip).
     pub last_judge_result: Option<JudgeResult>,
+    /// Outcome of the most recently resolved `EightDiagramFrame` (`Some(true)` = virtual Jink succeeded).
+    pub last_eight_diagram_succeeded: Option<bool>,
 }
 
 impl GameState {
@@ -1551,6 +1602,13 @@ impl GameState {
                 h.write_u8(r.card_id.0);
                 h.write_u8(r.suit as u8);
                 h.write_u8(r.rank.0);
+            }
+            None => h.write_u8(0),
+        }
+        match self.last_eight_diagram_succeeded {
+            Some(v) => {
+                h.write_u8(1);
+                h.write_bool(v);
             }
             None => h.write_u8(0),
         }

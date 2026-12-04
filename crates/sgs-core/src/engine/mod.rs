@@ -23,6 +23,7 @@ use crate::types::{
 use crate::view::{build_blind_hand_slots, current_prompt, resolve_blind_hand_slot};
 
 pub use combat::{push_damage, push_lose_hp, push_slash};
+pub use equip::{active_armor, armor_blocks_slash, armor_blocks_trick, push_eight_diagram};
 pub use judge::{apply_judge_retrial, push_judge, push_nullify_window};
 pub use movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
 pub use tricks_multi::{apply_iron_chain_recast, push_multi_trick};
@@ -32,6 +33,7 @@ pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<Playa
     let mut hints = combat::compute_playable_basic_cards(state, seat);
     hints.extend(judge::compute_playable_delayed_tricks(state, seat));
     hints.extend(tricks_multi::compute_playable_multi_tricks(state, seat));
+    hints.extend(equip::compute_playable_equipment_cards(state, seat));
     hints
 }
 
@@ -68,6 +70,17 @@ fn validate_play_phase_use_card(
                 state, actor, cards[0], targets, as_card, recast,
             );
         }
+        if !recast && def.kind.equip_slot().is_some() {
+            if let Some(k) = as_card
+                && k != def.kind
+            {
+                return Err(ActionError::InvalidCardSelection(format!(
+                    "cannot treat {:?} as {k:?} without a conversion skill",
+                    def.kind
+                )));
+            }
+            return equip::validate_play_phase_equipment(state, actor, cards[0], targets);
+        }
     }
     combat::validate_play_phase_use_card(state, actor, cards, targets, as_card, recast, skill_id)
 }
@@ -88,6 +101,8 @@ fn apply_play_phase_use_card<S: EventSink>(
         judge::apply_play_phase_delayed_trick(state, actor, cards[0], &targets, sink);
     } else if tricks_multi::is_multi_trick_kind(kind) {
         tricks_multi::apply_play_phase_multi_trick(state, actor, cards[0], &targets, recast, sink);
+    } else if kind.equip_slot().is_some() {
+        equip::apply_play_phase_equipment(state, actor, cards[0], sink);
     } else {
         combat::apply_play_phase_use_card(state, actor, cards, targets, sink);
     }
@@ -236,6 +251,13 @@ pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                 }
             }
             Frame::DelayedTrick(_) => judge::step_delayed_trick(state, sink),
+            Frame::EightDiagram(_) => {
+                if equip::step_eight_diagram(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
             Frame::MultiTrick(_) => {
                 if tricks_multi::step_multi_trick(state, sink)
                     && let Some(prompt) = current_prompt(state)
@@ -438,6 +460,11 @@ fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S
             combat::cleanup_processing_cards_raw(state, &[f.card_id], sink);
             sink.emit(GameEvent::CascadeCleanupExecuted {
                 frame_label: "delayed_trick".to_owned(),
+            });
+        }
+        Frame::EightDiagram(_) => {
+            sink.emit(GameEvent::CascadeCleanupExecuted {
+                frame_label: "eight_diagram".to_owned(),
             });
         }
         Frame::MultiTrick(f) => {
@@ -1050,11 +1077,25 @@ pub fn apply_action<S: EventSink>(
         }
         (PendingDecisionKind::ChooseTriggerSkill { .. }, Action::Pass) => {
             state.pending = PendingDecision::default();
-            triggers::apply_trigger_choice(state, None, sink);
+            if matches!(
+                state.stack.last().map(|e| &e.frame),
+                Some(Frame::EightDiagram(_))
+            ) {
+                equip::apply_eight_diagram_choice(state, None, sink);
+            } else {
+                triggers::apply_trigger_choice(state, None, sink);
+            }
         }
         (PendingDecisionKind::ChooseTriggerSkill { .. }, Action::TriggerSkill { skill_id }) => {
             state.pending = PendingDecision::default();
-            triggers::apply_trigger_choice(state, Some(skill_id), sink);
+            if matches!(
+                state.stack.last().map(|e| &e.frame),
+                Some(Frame::EightDiagram(_))
+            ) {
+                equip::apply_eight_diagram_choice(state, Some(skill_id), sink);
+            } else {
+                triggers::apply_trigger_choice(state, Some(skill_id), sink);
+            }
         }
         (PendingDecisionKind::ChooseZoneCard { target, .. }, Action::PickZoneCard { pick }) => {
             let resolved_card = match pick {

@@ -92,7 +92,7 @@ pub fn current_prompt(state: &GameState) -> Option<Prompt> {
                     TriggerSkillOption {
                         skill_id,
                         source,
-                        equip_slot: None,
+                        equip_slot: crate::engine::equip::skill_equip_slot(skill_id),
                     }
                 })
                 .collect();

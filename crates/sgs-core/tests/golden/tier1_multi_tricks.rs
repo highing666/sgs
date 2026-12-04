@@ -1574,3 +1574,95 @@ fn t1_chain_06_dead_source_keeps_attribution_and_peach_garden_playable_at_full_h
             .any(|e| matches!(e, GameEvent::HpRecovered { .. }))
     );
 }
+
+#[test]
+fn t1_chain_07_real_silver_lion_clamps_origin_and_vine_armor_adds_independently_plus_aoe_blocks() {
+    // Iconic OL §3.2 #2 scenario with real equipment from #26:
+    // Seat(0) drinks Alcohol + FireSlash on chained Seat(1) wearing SilverLion:
+    // - 2 Fire damage clamped to 1 by SilverLion on Seat(1)
+    // - Conducts 1 Fire damage to chained Seat(2) wearing VineArmor -> VineArmor independently adds +1 -> 2 Fire damage!
+    // - Conducts 1 Fire damage to chained Seat(3) (no armor) -> 1 Fire damage!
+    let mut runner = ScenarioBuilder::new(2518)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .seat_chained(Seat(1))
+        .seat_chained(Seat(2))
+        .seat_chained(Seat(3))
+        .seat_equip(Seat(1), CardSpec::kind(CardKind::SilverLion))
+        .seat_equip(Seat(2), CardSpec::kind(CardKind::VineArmor))
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Alcohol),
+                CardSpec::kind(CardKind::FireSlash),
+                CardSpec::kind(CardKind::SavageAssault),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+
+    let alc = find_hand_card(&runner, Seat(0), CardKind::Alcohol);
+    let fslash = find_hand_card(&runner, Seat(0), CardKind::FireSlash);
+    let sa = find_hand_card(&runner, Seat(0), CardKind::SavageAssault);
+    let hp1 = runner.state().players[1].hp;
+    let hp2 = runner.state().players[2].hp;
+    let hp3 = runner.state().players[3].hp;
+
+    runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![alc],
+            targets: vec![],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![fslash],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    // Seat(1) passes Jink
+    runner.act(Seat(1), Action::Pass);
+
+    let _ = runner.expect_prompt(Seat(0));
+    assert_eq!(runner.state().players[1].hp, hp1 - 1); // SilverLion clamped 2 -> 1!
+    assert_eq!(runner.state().players[2].hp, hp2 - 2); // Conducted 1 + VineArmor +1 = 2!
+    assert_eq!(runner.state().players[3].hp, hp3 - 1); // Conducted 1 (independent of Seat 2's VineArmor)!
+
+    // Now Seat(0) uses SavageAssault: Seat(2) wearing VineArmor automatically blocks it without a Respond prompt!
+    runner
+        .apply(Action::UseCard {
+            cards: vec![sa],
+            targets: vec![],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        })
+        .expect("use SavageAssault");
+    // Seat(1): pass nullify, pass Slash -> takes 1 damage
+    pass_nullify_for_target(&mut runner, Seat(1));
+    runner.act(Seat(1), Action::Pass);
+    // Seat(2): pass nullify -> VineArmor auto-blocks SavageAssault (NO Respond prompt for Seat 2!)
+    pass_nullify_for_target(&mut runner, Seat(2));
+    // Seat(3): pass nullify, pass Slash -> takes 1 damage
+    pass_nullify_for_target(&mut runner, Seat(3));
+    runner.act(Seat(3), Action::Pass);
+
+    let _ = runner.expect_prompt(Seat(0));
+    assert_eq!(runner.state().players[1].hp, hp1 - 2);
+    assert_eq!(runner.state().players[2].hp, hp2 - 2); // blocked by VineArmor!
+    assert_eq!(runner.state().players[3].hp, hp3 - 2);
+}

@@ -5,10 +5,11 @@ use crate::deck::card_def;
 use crate::engine::combat::{
     push_damage, push_processing_cards_to_discard, push_propagated_damage,
 };
+use crate::engine::equip;
 use crate::engine::judge::push_nullify_window;
 use crate::engine::movement::{push_move_cards, reshuffle_discard_into_draw_pile};
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{ActionError, PlayableCardHint};
+use crate::protocol::{ActionError, PlayableCardHint, RespondKind};
 use crate::queries::{alive_seats_in_order, is_valid_card_target};
 use crate::skills::Timing;
 use crate::state::{
@@ -281,6 +282,7 @@ pub fn push_multi_trick<S: EventSink>(
             stage: MultiTrickStage::MoveToProcessing,
             current_target_nullified: false,
             cancel_current_target: false,
+            eight_diagram_checked: false,
             amazing_grace_pool: FixedVec::new(),
         })));
 
@@ -417,6 +419,7 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
 
             frame.current_target_nullified = false;
             frame.cancel_current_target = false;
+            frame.eight_diagram_checked = false;
             frame.stage = MultiTrickStage::Nullify;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::MultiTrick(frame);
@@ -468,6 +471,32 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
 
             match frame.card_play.kind {
                 CardKind::SavageAssault | CardKind::ArcheryAttack => {
+                    if let Some(armor_skill) =
+                        equip::armor_blocks_trick(state, target, frame.card_play.kind, false)
+                    {
+                        sink.emit(GameEvent::SkillTriggered {
+                            seat: target,
+                            skill_id: armor_skill,
+                            timing: Timing::TargetConfirmed,
+                        });
+                        frame.target_idx += 1;
+                        frame.stage = MultiTrickStage::TargetConfirmed;
+                        if let Some(slot) = state.stack.last_mut() {
+                            slot.frame = Frame::MultiTrick(frame);
+                        }
+                        return false;
+                    }
+                    if frame.card_play.kind == CardKind::ArcheryAttack
+                        && !frame.eight_diagram_checked
+                        && equip::active_armor(state, target, false) == Some(CardKind::EightDiagram)
+                    {
+                        frame.eight_diagram_checked = true;
+                        if let Some(slot) = state.stack.last_mut() {
+                            slot.frame = Frame::MultiTrick(frame);
+                        }
+                        equip::push_eight_diagram(state, target, RespondKind::Respond);
+                        return false;
+                    }
                     let prompt_id = state.alloc_prompt_id();
                     state.pending = PendingDecision {
                         prompt_id,
