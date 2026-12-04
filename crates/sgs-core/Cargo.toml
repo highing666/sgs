@@ -9,5 +9,7 @@ default = []
 ts-rs = ["dep:ts-rs"]
 
 [dependencies]
+rand_chacha.workspace = true
+rand_core.workspace = true
 serde.workspace = true
 ts-rs = { workspace = true, optional = true }

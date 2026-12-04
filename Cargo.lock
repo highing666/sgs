@@ -864,6 +864,8 @@ dependencies = [
 name = "sgs-core"
 version = "0.1.0"
 dependencies = [
+ "rand_chacha",
+ "rand_core",
  "serde",
  "ts-rs",
 ]

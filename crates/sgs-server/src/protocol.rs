@@ -1,12 +1,8 @@
 use serde::{Deserialize, Serialize};
 use sgs_core::Action;
+pub use sgs_core::PromptId;
 
 pub const PROTOCOL_VERSION: u32 = 1;
-
-/// Monotonic anti-replay identifier for a single active `Prompt`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-pub struct PromptId(#[cfg_attr(feature = "ts-rs", ts(type = "number"))] pub u64);
 
 /// Response body for `GET /api/health`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,15 +56,12 @@ pub enum ServerMessage {
 pub fn render_protocol_ts() -> String {
     use ts_rs::TS;
 
-    let declarations = [
-        sgs_core::Seat::decl(),
-        sgs_core::Role::decl(),
-        sgs_core::Action::decl(),
-        PromptId::decl(),
+    let mut declarations = sgs_core::protocol::ts_declarations();
+    declarations.extend([
         HealthResponse::decl(),
         ClientMessage::decl(),
         ServerMessage::decl(),
-    ];
+    ]);
 
     let rendered: Vec<String> = declarations
         .into_iter()
@@ -93,27 +86,43 @@ mod ts_export_tests {
     use super::*;
 
     #[test]
-    fn renders_all_smoke_protocol_types_as_exported_typescript_without_bigint() {
+    fn renders_all_protocol_types_as_exported_typescript_without_bigint() {
         let ts = render_protocol_ts();
-        assert!(ts.contains("export type Seat ="), "missing Seat:\n{ts}");
-        assert!(ts.contains("export type Role ="), "missing Role:\n{ts}");
-        assert!(ts.contains("export type Action ="), "missing Action:\n{ts}");
-        assert!(
-            ts.contains("export type PromptId = number;"),
-            "missing PromptId:\n{ts}"
-        );
-        assert!(
-            ts.contains("export type HealthResponse ="),
-            "missing HealthResponse:\n{ts}"
-        );
-        assert!(
-            ts.contains("export type ClientMessage ="),
-            "missing ClientMessage:\n{ts}"
-        );
-        assert!(
-            ts.contains("export type ServerMessage ="),
-            "missing ServerMessage:\n{ts}"
-        );
+        for expected in [
+            "export type Seat =",
+            "export type Role =",
+            "export type PromptId = number;",
+            "export type HiddenHandSlot =",
+            "export type PlayerView =",
+            "export type GodView =",
+            "export type Prompt =",
+            "export type PromptKind =",
+            "export type Action =",
+            "export type GameEvent =",
+            "export type HealthResponse =",
+            "export type ClientMessage =",
+            "export type ServerMessage =",
+        ] {
+            assert!(ts.contains(expected), "missing `{expected}`:\n{ts}");
+        }
+        for prompt_variant in [
+            "\"DraftLord\"",
+            "\"DraftOther\"",
+            "\"PlayPhase\"",
+            "\"RespondCard\"",
+            "\"ChooseZoneCard\"",
+            "\"GuanxingArrange\"",
+            "\"DistributeCards\"",
+            "\"SelectCards\"",
+            "\"SelectTargets\"",
+            "\"ChooseTriggerSkill\"",
+            "\"ChooseOption\"",
+        ] {
+            assert!(
+                ts.contains(prompt_variant),
+                "missing PromptKind variant `{prompt_variant}`"
+            );
+        }
         assert!(
             !ts.contains("bigint"),
             "JSON wire protocol should not emit bigint:\n{ts}"
