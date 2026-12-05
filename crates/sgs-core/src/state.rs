@@ -1079,13 +1079,137 @@ impl StackEntry {
             is_boundary: true,
         }
     }
+}
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum FrameTag {
+    Draft = 0,
+    Turn = 1,
+    Phase = 2,
+    MoveCards = 3,
+    TriggerWindow = 4,
+    ChooseZoneCard = 5,
+    CleanupBarrier = 6,
+    Slash = 7,
+    BasicEffect = 8,
+    Damage = 9,
+    LoseHp = 10,
+    Dying = 11,
+    Death = 12,
+    Nullify = 13,
+    Judge = 14,
+    Retrial = 15,
+    DelayedTrick = 16,
+    EightDiagram = 17,
+    MultiTrick = 18,
+    ChainPropagate = 19,
+    SingleTrick = 20,
+    Pindian = 21,
+    RespondSlash = 22,
+    DoubleSwords = 23,
+    Blade = 24,
+    Axe = 25,
+    IceSword = 26,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum BasicEffectTag {
+    CleanupOnly = 0,
+    Heal = 1,
+    DrinkDrunk = 2,
+    Draw = 3,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SingleTrickStageTag {
+    CardUsing = 0,
+    TargetSpecified = 1,
+    TargetConfirmed = 2,
+    Nullify = 3,
+    Resolve = 4,
+    DuelAwaitSlash = 5,
+    CollateralAwaitSlash = 6,
+    FireAttackAwaitShow = 7,
+    FireAttackAwaitDiscard = 8,
+    FireAttackApplyDamage = 9,
+    Cleanup = 10,
+}
+
+impl Frame {
+    const fn tag(&self) -> FrameTag {
+        match self {
+            Frame::Draft(_) => FrameTag::Draft,
+            Frame::Turn(_) => FrameTag::Turn,
+            Frame::Phase(_) => FrameTag::Phase,
+            Frame::MoveCards(_) => FrameTag::MoveCards,
+            Frame::TriggerWindow(_) => FrameTag::TriggerWindow,
+            Frame::ChooseZoneCard(_) => FrameTag::ChooseZoneCard,
+            Frame::CleanupBarrier(_) => FrameTag::CleanupBarrier,
+            Frame::Slash(_) => FrameTag::Slash,
+            Frame::BasicEffect(_) => FrameTag::BasicEffect,
+            Frame::Damage(_) => FrameTag::Damage,
+            Frame::LoseHp(_) => FrameTag::LoseHp,
+            Frame::Dying(_) => FrameTag::Dying,
+            Frame::Death(_) => FrameTag::Death,
+            Frame::Nullify(_) => FrameTag::Nullify,
+            Frame::Judge(_) => FrameTag::Judge,
+            Frame::Retrial(_) => FrameTag::Retrial,
+            Frame::DelayedTrick(_) => FrameTag::DelayedTrick,
+            Frame::EightDiagram(_) => FrameTag::EightDiagram,
+            Frame::MultiTrick(_) => FrameTag::MultiTrick,
+            Frame::ChainPropagate(_) => FrameTag::ChainPropagate,
+            Frame::SingleTrick(_) => FrameTag::SingleTrick,
+            Frame::Pindian(_) => FrameTag::Pindian,
+            Frame::RespondSlash(_) => FrameTag::RespondSlash,
+            Frame::DoubleSwords(_) => FrameTag::DoubleSwords,
+            Frame::Blade(_) => FrameTag::Blade,
+            Frame::Axe(_) => FrameTag::Axe,
+            Frame::IceSword(_) => FrameTag::IceSword,
+        }
+    }
+}
+
+impl BasicEffectKind {
+    const fn tag(&self) -> BasicEffectTag {
+        match self {
+            BasicEffectKind::CleanupOnly => BasicEffectTag::CleanupOnly,
+            BasicEffectKind::Heal { .. } => BasicEffectTag::Heal,
+            BasicEffectKind::DrinkDrunk => BasicEffectTag::DrinkDrunk,
+            BasicEffectKind::Draw { .. } => BasicEffectTag::Draw,
+        }
+    }
+}
+
+impl SingleTrickStage {
+    const fn tag(&self) -> SingleTrickStageTag {
+        match self {
+            SingleTrickStage::CardUsing => SingleTrickStageTag::CardUsing,
+            SingleTrickStage::TargetSpecified => SingleTrickStageTag::TargetSpecified,
+            SingleTrickStage::TargetConfirmed => SingleTrickStageTag::TargetConfirmed,
+            SingleTrickStage::Nullify => SingleTrickStageTag::Nullify,
+            SingleTrickStage::Resolve => SingleTrickStageTag::Resolve,
+            SingleTrickStage::DuelAwaitSlash { .. } => SingleTrickStageTag::DuelAwaitSlash,
+            SingleTrickStage::CollateralAwaitSlash => SingleTrickStageTag::CollateralAwaitSlash,
+            SingleTrickStage::FireAttackAwaitShow => SingleTrickStageTag::FireAttackAwaitShow,
+            SingleTrickStage::FireAttackAwaitDiscard { .. } => {
+                SingleTrickStageTag::FireAttackAwaitDiscard
+            }
+            SingleTrickStage::FireAttackApplyDamage => SingleTrickStageTag::FireAttackApplyDamage,
+            SingleTrickStage::Cleanup => SingleTrickStageTag::Cleanup,
+        }
+    }
+}
+
+impl StackEntry {
     pub fn hash_into(&self, h: &mut StableHasher) {
         h.write_bool(self.interrupted);
         h.write_bool(self.is_boundary);
+        h.write_u8(self.frame.tag() as u8);
         match self.frame {
             Frame::Draft(f) => {
-                h.write_u8(0);
                 match f.stage {
                     DraftStage::LordPick => h.write_u8(0),
                     DraftStage::OthersPick { next_seat } => {
@@ -1105,7 +1229,6 @@ impl StackEntry {
                 h.write_u8(f.picked_mask);
             }
             Frame::Turn(f) => {
-                h.write_u8(1);
                 h.write_u8(f.seat.0);
                 match f.stage {
                     TurnStage::Start => h.write_u8(0),
@@ -1117,7 +1240,6 @@ impl StackEntry {
                 }
             }
             Frame::Phase(f) => {
-                h.write_u8(2);
                 h.write_u8(f.seat.0);
                 h.write_u8(f.phase as u8);
                 h.write_u8(f.stage as u8);
@@ -1128,12 +1250,10 @@ impl StackEntry {
                 }
             }
             Frame::MoveCards(f) => {
-                h.write_u8(3);
                 h.write_u8(f.batch_idx);
                 h.write_u8(f.stage as u8);
             }
             Frame::TriggerWindow(f) => {
-                h.write_u8(4);
                 h.write_u8(f.timing as u8);
                 h.write_u8(f.origin_seat.0);
                 h.write_u8(f.stage as u8);
@@ -1149,7 +1269,6 @@ impl StackEntry {
                 }
             }
             Frame::ChooseZoneCard(f) => {
-                h.write_u8(5);
                 h.write_u8(f.chooser.0);
                 h.write_u8(f.target.0);
                 h.write_bool(f.allow_hand);
@@ -1169,7 +1288,6 @@ impl StackEntry {
                 }
             }
             Frame::CleanupBarrier(f) => {
-                h.write_u8(6);
                 h.write_u8(f.label_id);
                 h.write_bool(f.flush_processing);
                 match f.return_qianxun_seat {
@@ -1181,7 +1299,6 @@ impl StackEntry {
                 }
             }
             Frame::Slash(f) => {
-                h.write_u8(7);
                 h.write_u8(f.user.0);
                 h.write_u8(f.targets.len() as u8);
                 for &t in f.targets.iter() {
@@ -1201,18 +1318,15 @@ impl StackEntry {
                 h.write_bool(f.offset_checked);
             }
             Frame::BasicEffect(f) => {
-                h.write_u8(8);
                 h.write_u8(f.actor.0);
                 h.write_u8(f.target.0);
+                h.write_u8(f.kind.tag() as u8);
                 match f.kind {
-                    BasicEffectKind::CleanupOnly => h.write_u8(0),
+                    BasicEffectKind::CleanupOnly | BasicEffectKind::DrinkDrunk => {}
                     BasicEffectKind::Heal { amount } => {
-                        h.write_u8(1);
                         h.write_u8(amount);
                     }
-                    BasicEffectKind::DrinkDrunk => h.write_u8(2),
                     BasicEffectKind::Draw { count } => {
-                        h.write_u8(3);
                         h.write_u8(count);
                     }
                 }
@@ -1222,7 +1336,6 @@ impl StackEntry {
                 }
             }
             Frame::Damage(f) => {
-                h.write_u8(9);
                 match f.source {
                     Some(s) => {
                         h.write_u8(1);
@@ -1247,12 +1360,10 @@ impl StackEntry {
                 }
             }
             Frame::LoseHp(f) => {
-                h.write_u8(10);
                 h.write_u8(f.target.0);
                 h.write_u8(f.amount);
             }
             Frame::Dying(f) => {
-                h.write_u8(11);
                 h.write_u8(f.dying_seat.0);
                 match f.damage_source {
                     Some(s) => {
@@ -1266,7 +1377,6 @@ impl StackEntry {
                 h.write_u8(f.stage as u8);
             }
             Frame::Death(f) => {
-                h.write_u8(12);
                 h.write_u8(f.dead_seat.0);
                 match f.killer {
                     Some(k) => {
@@ -1278,7 +1388,6 @@ impl StackEntry {
                 h.write_u8(f.stage as u8);
             }
             Frame::Nullify(f) => {
-                h.write_u8(13);
                 h.write_u8(f.trick_kind as u8);
                 match f.source_seat {
                     Some(s) => {
@@ -1304,7 +1413,6 @@ impl StackEntry {
                 }
             }
             Frame::Judge(f) => {
-                h.write_u8(14);
                 h.write_u8(f.seat.0);
                 h.write_u8(f.stage as u8);
                 match f.card_id {
@@ -1326,13 +1434,11 @@ impl StackEntry {
                 }
             }
             Frame::Retrial(f) => {
-                h.write_u8(15);
                 h.write_u8(f.retrier.0);
                 h.write_u8(f.mode as u8);
                 h.write_bool(f.black_only);
             }
             Frame::DelayedTrick(f) => {
-                h.write_u8(16);
                 h.write_u8(f.seat.0);
                 h.write_u8(f.card_id.0);
                 h.write_u8(f.virtual_as as u8);
@@ -1349,7 +1455,6 @@ impl StackEntry {
                 }
             }
             Frame::EightDiagram(f) => {
-                h.write_u8(17);
                 h.write_u8(f.seat.0);
                 h.write_u8(f.respond_kind as u8);
                 h.write_u8(f.stage as u8);
@@ -1364,7 +1469,6 @@ impl StackEntry {
                 }
             }
             Frame::MultiTrick(f) => {
-                h.write_u8(18);
                 h.write_u8(f.user.0);
                 hash_card_play(&f.card_play, h);
                 h.write_u8(f.targets.len() as u8);
@@ -1382,7 +1486,6 @@ impl StackEntry {
                 }
             }
             Frame::ChainPropagate(f) => {
-                h.write_u8(19);
                 match f.source {
                     Some(s) => {
                         h.write_u8(1);
@@ -1403,7 +1506,6 @@ impl StackEntry {
                 h.write_u8(f.seat_offset);
             }
             Frame::SingleTrick(f) => {
-                h.write_u8(20);
                 h.write_u8(f.user.0);
                 h.write_u8(f.target.0);
                 match f.secondary_target {
@@ -1414,37 +1516,35 @@ impl StackEntry {
                     None => h.write_u8(0),
                 }
                 hash_card_play(&f.card_play, h);
+                h.write_u8(f.stage.tag() as u8);
                 match f.stage {
-                    SingleTrickStage::CardUsing => h.write_u8(0),
-                    SingleTrickStage::TargetSpecified => h.write_u8(1),
-                    SingleTrickStage::TargetConfirmed => h.write_u8(2),
-                    SingleTrickStage::Nullify => h.write_u8(3),
-                    SingleTrickStage::Resolve => h.write_u8(4),
+                    SingleTrickStage::CardUsing
+                    | SingleTrickStage::TargetSpecified
+                    | SingleTrickStage::TargetConfirmed
+                    | SingleTrickStage::Nullify
+                    | SingleTrickStage::Resolve
+                    | SingleTrickStage::CollateralAwaitSlash
+                    | SingleTrickStage::FireAttackAwaitShow
+                    | SingleTrickStage::FireAttackApplyDamage
+                    | SingleTrickStage::Cleanup => {}
                     SingleTrickStage::DuelAwaitSlash {
                         responder,
                         opponent,
                         slashes_responded,
                     } => {
-                        h.write_u8(5);
                         h.write_u8(responder.0);
                         h.write_u8(opponent.0);
                         h.write_u8(slashes_responded);
                     }
-                    SingleTrickStage::CollateralAwaitSlash => h.write_u8(6),
-                    SingleTrickStage::FireAttackAwaitShow => h.write_u8(7),
                     SingleTrickStage::FireAttackAwaitDiscard { shown_suit } => {
-                        h.write_u8(8);
                         h.write_u8(shown_suit as u8);
                     }
-                    SingleTrickStage::FireAttackApplyDamage => h.write_u8(9),
-                    SingleTrickStage::Cleanup => h.write_u8(10),
                 }
                 h.write_bool(f.nullified);
                 h.write_u8(f.duel_slashes_required_by_target);
                 h.write_u8(f.duel_slashes_required_by_user);
             }
             Frame::Pindian(f) => {
-                h.write_u8(21);
                 h.write_u8(f.initiator.0);
                 h.write_u8(f.target.0);
                 match f.initiator_card {
@@ -1464,7 +1564,6 @@ impl StackEntry {
                 h.write_u8(f.stage as u8);
             }
             Frame::RespondSlash(f) => {
-                h.write_u8(22);
                 h.write_u8(f.responder.0);
                 h.write_u8(f.respond_kind as u8);
                 match f.source_seat {
@@ -1483,25 +1582,21 @@ impl StackEntry {
                 }
             }
             Frame::DoubleSwords(f) => {
-                h.write_u8(23);
                 h.write_u8(f.attacker.0);
                 h.write_u8(f.target.0);
                 h.write_u8(f.stage as u8);
             }
             Frame::Blade(f) => {
-                h.write_u8(24);
                 h.write_u8(f.user.0);
                 h.write_u8(f.target.0);
                 h.write_u8(f.stage as u8);
             }
             Frame::Axe(f) => {
-                h.write_u8(25);
                 h.write_u8(f.user.0);
                 h.write_u8(f.target.0);
                 h.write_u8(f.stage as u8);
             }
             Frame::IceSword(f) => {
-                h.write_u8(26);
                 h.write_u8(f.chooser.0);
                 h.write_u8(f.target.0);
                 h.write_u8(f.remaining_discards);
@@ -1635,6 +1730,72 @@ pub struct PendingDecision {
     pub kind: PendingDecisionKind,
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PendingDecisionTag {
+    None = 0,
+    PlayPhase = 1,
+    DiscardPhase = 2,
+    ChooseTriggerSkill = 3,
+    ChooseZoneCard = 4,
+    ChooseOption = 5,
+    DraftLord = 6,
+    DraftOther = 7,
+    RespondSlashJink = 8,
+    RespondDying = 9,
+    RespondNullify = 10,
+    SelectRetrialCard = 11,
+    RespondMultiTrick = 12,
+    SelectAmazingGraceCard = 13,
+    RespondDuelSlash = 14,
+    RespondCollateralSlash = 15,
+    FireAttackShow = 16,
+    FireAttackDiscard = 17,
+    SelectPindianCard = 18,
+    RespondSlash = 19,
+    DoubleSwordsChoice = 20,
+    DoubleSwordsDiscard = 21,
+    BladeSlash = 22,
+    AxeDiscard = 23,
+}
+
+impl PendingDecisionKind {
+    const fn tag(&self) -> PendingDecisionTag {
+        match self {
+            PendingDecisionKind::None => PendingDecisionTag::None,
+            PendingDecisionKind::PlayPhase => PendingDecisionTag::PlayPhase,
+            PendingDecisionKind::DiscardPhase { .. } => PendingDecisionTag::DiscardPhase,
+            PendingDecisionKind::ChooseTriggerSkill { .. } => {
+                PendingDecisionTag::ChooseTriggerSkill
+            }
+            PendingDecisionKind::ChooseZoneCard { .. } => PendingDecisionTag::ChooseZoneCard,
+            PendingDecisionKind::ChooseOption { .. } => PendingDecisionTag::ChooseOption,
+            PendingDecisionKind::DraftLord { .. } => PendingDecisionTag::DraftLord,
+            PendingDecisionKind::DraftOther { .. } => PendingDecisionTag::DraftOther,
+            PendingDecisionKind::RespondSlashJink { .. } => PendingDecisionTag::RespondSlashJink,
+            PendingDecisionKind::RespondDying { .. } => PendingDecisionTag::RespondDying,
+            PendingDecisionKind::RespondNullify { .. } => PendingDecisionTag::RespondNullify,
+            PendingDecisionKind::SelectRetrialCard { .. } => PendingDecisionTag::SelectRetrialCard,
+            PendingDecisionKind::RespondMultiTrick { .. } => PendingDecisionTag::RespondMultiTrick,
+            PendingDecisionKind::SelectAmazingGraceCard => {
+                PendingDecisionTag::SelectAmazingGraceCard
+            }
+            PendingDecisionKind::RespondDuelSlash { .. } => PendingDecisionTag::RespondDuelSlash,
+            PendingDecisionKind::RespondCollateralSlash { .. } => {
+                PendingDecisionTag::RespondCollateralSlash
+            }
+            PendingDecisionKind::FireAttackShow { .. } => PendingDecisionTag::FireAttackShow,
+            PendingDecisionKind::FireAttackDiscard { .. } => PendingDecisionTag::FireAttackDiscard,
+            PendingDecisionKind::SelectPindianCard { .. } => PendingDecisionTag::SelectPindianCard,
+            PendingDecisionKind::RespondSlash { .. } => PendingDecisionTag::RespondSlash,
+            PendingDecisionKind::DoubleSwordsChoice => PendingDecisionTag::DoubleSwordsChoice,
+            PendingDecisionKind::DoubleSwordsDiscard => PendingDecisionTag::DoubleSwordsDiscard,
+            PendingDecisionKind::BladeSlash { .. } => PendingDecisionTag::BladeSlash,
+            PendingDecisionKind::AxeDiscard => PendingDecisionTag::AxeDiscard,
+        }
+    }
+}
+
 impl PendingDecision {
     pub fn is_active(&self) -> bool {
         !matches!(self.kind, PendingDecisionKind::None)
@@ -1643,10 +1804,15 @@ impl PendingDecision {
     pub fn hash_into(&self, h: &mut StableHasher) {
         h.write_u64(self.prompt_id.0);
         h.write_u8(self.seat.0);
+        h.write_u8(self.kind.tag() as u8);
         match self.kind {
-            PendingDecisionKind::None => h.write_u8(0),
+            PendingDecisionKind::None
+            | PendingDecisionKind::PlayPhase
+            | PendingDecisionKind::SelectAmazingGraceCard
+            | PendingDecisionKind::DoubleSwordsChoice
+            | PendingDecisionKind::DoubleSwordsDiscard
+            | PendingDecisionKind::AxeDiscard => {}
             PendingDecisionKind::DraftLord { candidates } => {
-                h.write_u8(6);
                 for g in candidates {
                     h.write_u8(g.0);
                 }
@@ -1655,15 +1821,12 @@ impl PendingDecision {
                 candidates,
                 lord_general,
             } => {
-                h.write_u8(7);
                 for g in candidates {
                     h.write_u8(g.0);
                 }
                 h.write_u8(lord_general.0);
             }
-            PendingDecisionKind::PlayPhase => h.write_u8(1),
             PendingDecisionKind::DiscardPhase { required_count } => {
-                h.write_u8(2);
                 h.write_u8(required_count);
             }
             PendingDecisionKind::ChooseTriggerSkill {
@@ -1671,7 +1834,6 @@ impl PendingDecision {
                 bucket,
                 options,
             } => {
-                h.write_u8(3);
                 h.write_u8(timing as u8);
                 h.write_u8(bucket as u8);
                 h.write_u8(options.len() as u8);
@@ -1687,7 +1849,6 @@ impl PendingDecision {
                 equip_slot_mask,
                 reason,
             } => {
-                h.write_u8(4);
                 h.write_u8(target.0);
                 h.write_bool(allow_hand);
                 h.write_bool(allow_equip);
@@ -1696,11 +1857,9 @@ impl PendingDecision {
                 h.write_u8(reason as u8);
             }
             PendingDecisionKind::ChooseOption { option_count } => {
-                h.write_u8(5);
                 h.write_u8(option_count);
             }
             PendingDecisionKind::RespondSlashJink { slash_user, target } => {
-                h.write_u8(8);
                 h.write_u8(slash_user.0);
                 h.write_u8(target.0);
             }
@@ -1709,7 +1868,6 @@ impl PendingDecision {
                 allow_alcohol,
                 damage_source,
             } => {
-                h.write_u8(9);
                 h.write_u8(dying_seat.0);
                 h.write_bool(allow_alcohol);
                 match damage_source {
@@ -1727,7 +1885,6 @@ impl PendingDecision {
                 depth,
                 currently_effective,
             } => {
-                h.write_u8(10);
                 h.write_u8(trick_kind as u8);
                 match source_seat {
                     Some(s) => {
@@ -1747,7 +1904,6 @@ impl PendingDecision {
                 h.write_bool(currently_effective);
             }
             PendingDecisionKind::SelectRetrialCard { black_only } => {
-                h.write_u8(11);
                 h.write_bool(black_only);
             }
             PendingDecisionKind::RespondMultiTrick {
@@ -1755,35 +1911,27 @@ impl PendingDecision {
                 user,
                 target,
             } => {
-                h.write_u8(12);
                 h.write_u8(trick_kind as u8);
                 h.write_u8(user.0);
                 h.write_u8(target.0);
             }
-            PendingDecisionKind::SelectAmazingGraceCard => {
-                h.write_u8(13);
-            }
             PendingDecisionKind::RespondDuelSlash { opponent } => {
-                h.write_u8(14);
                 h.write_u8(opponent.0);
             }
             PendingDecisionKind::RespondCollateralSlash {
                 trick_user,
                 victim_seat,
             } => {
-                h.write_u8(15);
                 h.write_u8(trick_user.0);
                 h.write_u8(victim_seat.0);
             }
             PendingDecisionKind::FireAttackShow { trick_user } => {
-                h.write_u8(16);
                 h.write_u8(trick_user.0);
             }
             PendingDecisionKind::FireAttackDiscard {
                 target,
                 required_suit,
             } => {
-                h.write_u8(17);
                 h.write_u8(target.0);
                 h.write_u8(required_suit as u8);
             }
@@ -1791,7 +1939,6 @@ impl PendingDecision {
                 opponent,
                 is_initiator,
             } => {
-                h.write_u8(18);
                 h.write_u8(opponent.0);
                 h.write_bool(is_initiator);
             }
@@ -1800,7 +1947,6 @@ impl PendingDecision {
                 source_seat,
                 target_seat,
             } => {
-                h.write_u8(19);
                 h.write_u8(respond_kind as u8);
                 match source_seat {
                     Some(s) => {
@@ -1817,13 +1963,9 @@ impl PendingDecision {
                     None => h.write_u8(0),
                 }
             }
-            PendingDecisionKind::DoubleSwordsChoice => h.write_u8(20),
-            PendingDecisionKind::DoubleSwordsDiscard => h.write_u8(21),
             PendingDecisionKind::BladeSlash { target } => {
-                h.write_u8(22);
                 h.write_u8(target.0);
             }
-            PendingDecisionKind::AxeDiscard => h.write_u8(23),
         }
     }
 }

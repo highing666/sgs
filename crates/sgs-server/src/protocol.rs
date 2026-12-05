@@ -138,4 +138,18 @@ mod ts_export_tests {
             "PlayerView/GodView must expose match_id: number:\n{ts}"
         );
     }
+
+    #[test]
+    fn generated_protocol_ts_has_no_drift() {
+        if sgs_core::skills::TEST_HOOKS_ENABLED {
+            // Production protocol.ts intentionally excludes test-only Hook* variants.
+            return;
+        }
+        let expected = render_protocol_ts();
+        let committed = include_str!("../../../web/src/generated/protocol.ts");
+        assert_eq!(
+            committed, expected,
+            "web/src/generated/protocol.ts is out of sync with Rust ts-rs types; run `make gen-ts`"
+        );
+    }
 }
