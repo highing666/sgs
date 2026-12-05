@@ -32,7 +32,7 @@ pub(crate) fn reset_turn_scoped_flags_for_seat(state: &mut GameState, seat: Seat
     p.yijue_heart_slash_from_mask = 0;
     p.paoxiao_pending_bonus = 0;
     p.zhaxiang_slash_bonus = 0;
-    p.tianyi_state = 0;
+    p.tianyi_state = crate::state::TianyiState::None;
     p.rende_given_targets_mask = 0;
     p.rende_given_count = 0;
     p.rende_virtual_used = false;

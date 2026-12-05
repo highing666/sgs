@@ -295,6 +295,77 @@ pub(crate) fn enumerate_response_conversions(
     );
 }
 
+/// Pick up to one representative pair per distinct 2-card virtual color outcome
+/// (`Red+Red -> Red`, `Black+Black -> Black`, `Red+Black -> Colorless`) in a single O(n) pass.
+fn representative_two_card_pairs(pool: &[CardId]) -> crate::types::FixedVec<[CardId; 2], 3> {
+    let mut red1 = None;
+    let mut red2 = None;
+    let mut blk1 = None;
+    let mut blk2 = None;
+    for &c in pool {
+        match card_def(c).suit.color() {
+            CardColor::Red => {
+                if red1.is_none() {
+                    red1 = Some(c);
+                } else if red2.is_none() {
+                    red2 = Some(c);
+                }
+            }
+            CardColor::Black | CardColor::Colorless => {
+                if blk1.is_none() {
+                    blk1 = Some(c);
+                } else if blk2.is_none() {
+                    blk2 = Some(c);
+                }
+            }
+        }
+        if red2.is_some() && blk2.is_some() {
+            break;
+        }
+    }
+    let mut pairs = crate::types::FixedVec::new();
+    if let (Some(a), Some(b)) = (red1, red2) {
+        pairs.push([a, b]);
+    }
+    if let (Some(a), Some(b)) = (blk1, blk2) {
+        pairs.push([a, b]);
+    }
+    if let (Some(a), Some(b)) = (red1, blk1) {
+        pairs.push([a, b]);
+    }
+    pairs
+}
+
+fn targets_for_conversion_play(state: &GameState, seat: Seat, play: &CardPlay) -> Vec<Vec<Seat>> {
+    let Some(rule) = play_spec_for_card(state, seat, play, false) else {
+        return Vec::new();
+    };
+    match rule {
+        TargetRule::SelfOnly | TargetRule::AutoAll => {
+            if play_spec_has_legal_play(state, seat, play, false) {
+                vec![Vec::new()]
+            } else {
+                Vec::new()
+            }
+        }
+        TargetRule::Explicit { .. } => alive_seats_in_order(state, seat)
+            .iter()
+            .copied()
+            .filter(|&t| is_valid_card_target(state, seat, play, t))
+            .map(|t| vec![t])
+            .collect(),
+        TargetRule::CollateralPair => collateral_target_hints(state, seat, play)
+            .1
+            .into_iter()
+            .flat_map(|col| {
+                col.valid_slash_targets
+                    .into_iter()
+                    .map(move |victim| vec![col.weapon_holder, victim])
+            })
+            .collect(),
+    }
+}
+
 /// Compute all usable active/conversion skills for `seat` during `Phase::Play`.
 pub(crate) fn compute_usable_skills(state: &GameState, seat: Seat) -> Vec<UsableSkillHint> {
     let mut hints = Vec::new();
@@ -302,11 +373,26 @@ pub(crate) fn compute_usable_skills(state: &GameState, seat: Seat) -> Vec<Usable
         if !spec.allow_play_phase || !seat_owns_conversion_skill(state, seat, spec) {
             continue;
         }
-        if eligible_conversion_cards(state, seat, spec).len() < usize::from(spec.card_count) {
+        let pool = eligible_conversion_cards(state, seat, spec);
+        let need = usize::from(spec.card_count);
+        if pool.len() < need {
             continue;
         }
-        let dummy = CardPlay::from_virtual(spec.output_kind, &[], Some(spec.skill_id));
-        if play_spec_has_legal_play(state, seat, &dummy, false) {
+        let has_legal = match need {
+            1 => pool.iter().any(|&c| {
+                let play = CardPlay::from_virtual(spec.output_kind, &[c], Some(spec.skill_id));
+                play_spec_has_legal_play(state, seat, &play, false)
+            }),
+            2 => representative_two_card_pairs(&pool).iter().any(|pair| {
+                let play = CardPlay::from_virtual(spec.output_kind, pair, Some(spec.skill_id));
+                play_spec_has_legal_play(state, seat, &play, false)
+            }),
+            _ => {
+                let dummy = CardPlay::from_virtual(spec.output_kind, &[], Some(spec.skill_id));
+                play_spec_has_legal_play(state, seat, &dummy, false)
+            }
+        };
+        if has_legal {
             hints.push(UsableSkillHint {
                 skill_id: spec.skill_id,
                 source: spec.source,
@@ -434,45 +520,16 @@ fn enumerate_play_phase_conversions(
         if pool.len() < need {
             continue;
         }
-        let dummy = CardPlay::from_virtual(spec.output_kind, &[], Some(spec.skill_id));
-        let Some(rule) = play_spec_for_card(state, seat, &dummy, false) else {
-            continue;
-        };
-        let target_sets: Vec<Vec<Seat>> = match rule {
-            TargetRule::SelfOnly | TargetRule::AutoAll => {
-                if play_spec_has_legal_play(state, seat, &dummy, false) {
-                    vec![Vec::new()]
-                } else {
-                    Vec::new()
-                }
-            }
-            TargetRule::Explicit { .. } => alive_seats_in_order(state, seat)
-                .iter()
-                .copied()
-                .filter(|&t| is_valid_card_target(state, seat, &dummy, t))
-                .map(|t| vec![t])
-                .collect(),
-            TargetRule::CollateralPair => collateral_target_hints(state, seat, &dummy)
-                .1
-                .into_iter()
-                .flat_map(|col| {
-                    col.valid_slash_targets
-                        .into_iter()
-                        .map(move |victim| vec![col.weapon_holder, victim])
-                })
-                .collect(),
-        };
-        if target_sets.is_empty() {
-            continue;
-        }
         let mut added = 0usize;
         match need {
             1 => {
                 'single: for &c in &pool {
-                    for targets in &target_sets {
+                    let play = CardPlay::from_virtual(spec.output_kind, &[c], Some(spec.skill_id));
+                    let target_sets = targets_for_conversion_play(state, seat, &play);
+                    for targets in target_sets {
                         out.push(Action::UseCard {
                             cards: vec![c],
-                            targets: targets.clone(),
+                            targets,
                             as_card: Some(spec.output_kind),
                             recast: false,
                             skill_id: Some(spec.skill_id),
@@ -485,19 +542,51 @@ fn enumerate_play_phase_conversions(
                 }
             }
             2 => {
-                'pair: for i in 0..pool.len() {
-                    for j in (i + 1)..pool.len() {
-                        for targets in &target_sets {
-                            out.push(Action::UseCard {
-                                cards: vec![pool[i], pool[j]],
-                                targets: targets.clone(),
-                                as_card: Some(spec.output_kind),
-                                recast: false,
-                                skill_id: Some(spec.skill_id),
-                            });
-                            added += 1;
-                            if added >= 32 {
-                                break 'pair;
+                // Emit representative color pairs first so Red+Red (e.g. Zhaxiang no-distance Red Slash)
+                // is never starved out of the bounded 32-action cap by earlier Black pairs.
+                let reps = representative_two_card_pairs(&pool);
+                'reps: for &pair in reps.iter() {
+                    let play = CardPlay::from_virtual(spec.output_kind, &pair, Some(spec.skill_id));
+                    let target_sets = targets_for_conversion_play(state, seat, &play);
+                    for targets in target_sets {
+                        out.push(Action::UseCard {
+                            cards: vec![pair[0], pair[1]],
+                            targets,
+                            as_card: Some(spec.output_kind),
+                            recast: false,
+                            skill_id: Some(spec.skill_id),
+                        });
+                        added += 1;
+                        if added >= 32 {
+                            break 'reps;
+                        }
+                    }
+                }
+                if added < 32 {
+                    'pair: for i in 0..pool.len() {
+                        for j in (i + 1)..pool.len() {
+                            let pair = [pool[i], pool[j]];
+                            if reps.iter().any(|&r| r == pair) {
+                                continue;
+                            }
+                            let play = CardPlay::from_virtual(
+                                spec.output_kind,
+                                &pair,
+                                Some(spec.skill_id),
+                            );
+                            let target_sets = targets_for_conversion_play(state, seat, &play);
+                            for targets in target_sets {
+                                out.push(Action::UseCard {
+                                    cards: vec![pair[0], pair[1]],
+                                    targets,
+                                    as_card: Some(spec.output_kind),
+                                    recast: false,
+                                    skill_id: Some(spec.skill_id),
+                                });
+                                added += 1;
+                                if added >= 32 {
+                                    break 'pair;
+                                }
                             }
                         }
                     }
@@ -1001,9 +1090,13 @@ pub(crate) fn apply_play_phase_use_card<S: EventSink>(
             state.players[actor.index()].slash_used_in_play = state.players[actor.index()]
                 .slash_used_in_play
                 .saturating_add(1);
+            let base_max_without_halberd = 1usize
+                + usize::from(crate::engine::skills::slash_extra_targets(
+                    state, actor, &play,
+                ));
             if skill_id.is_none()
-                && targets.len() > 1
-                && equip::active_weapon(state, actor) == Some(CardKind::Halberd)
+                && targets.len() > base_max_without_halberd
+                && equip::halberd_active(state, actor, &play)
             {
                 sink.emit(GameEvent::SkillTriggered {
                     seat: actor,

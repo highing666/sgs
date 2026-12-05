@@ -122,13 +122,13 @@ export type NullifyContext = { trick_kind: CardKind, target_seat: Seat | null, d
 
 export type DyingContext = { dying_seat: Seat, peaches_needed: number, allow_alcohol: boolean, };
 
-export type ChooseZoneReason = "Snatch" | "Dismantlement" | "IceSword" | "KylinBow" | "SkillPick" | "Fankui" | "Tuxi" | "QiaobianDraw" | "QiaobianMove" | "GuoseDiscard" | "Liyu";
+export type ChooseZoneReason = "Snatch" | "Dismantlement" | "IceSword" | "KylinBow" | "SkillPick" | "Fankui" | "Tuxi" | "QiaobianDraw" | "QiaobianMove" | "Liyu";
 
-export type SelectCardsReason = "DiscardPhase" | "Pindian" | "FireAttackShow" | "FireAttackDiscard" | "AxeForceHit" | "DoubleSwordsDiscard" | "AmazingGrace" | "SkillDiscard" | "Retrial" | "QiaobianSkip" | "YijueShow" | "TieqiDiscard" | "LiuliDiscard" | "JizhiDiscard" | "FanjianDiscard";
+export type SelectCardsReason = "DiscardPhase" | "Pindian" | "FireAttackShow" | "FireAttackDiscard" | "AxeForceHit" | "DoubleSwordsDiscard" | "AmazingGrace" | "SkillDiscard" | "Retrial" | "QiaobianSkip" | "YijueShow" | "TieqiDiscard" | "LiuliDiscard" | "JizhiDiscard";
 
 export type SelectTargetsReason = "SkillTarget" | "ExtraTargets" | "TransferTarget" | "CancelTarget" | "Fangzhu" | "Jieming" | "Tuxi" | "QiaobianDraw" | "QiaobianMoveSource" | "QiaobianMoveDest" | "YajiaoGive" | "Lianying" | "QuhuDamage" | "LiyuDuel" | "Leiji" | "LuanwuSlash";
 
-export type ChooseOptionReason = "DoubleSwordsChoice" | "BladeFollowUp" | "FanConvertFire" | "IceSwordPrevent" | "FanjianChoice" | "LuanwuChoice" | "GenericChoice" | "RendeVirtualBasic" | "YijueHeal" | "YajiaoDiscard" | "QiaobianMode" | "GuoseMode" | "LiyuChoice";
+export type ChooseOptionReason = "DoubleSwordsChoice" | "BladeFollowUp" | "FanConvertFire" | "IceSwordPrevent" | "FanjianChoice" | "LuanwuChoice" | "GenericChoice" | "RendeVirtualBasic" | "YijueHeal" | "YajiaoDiscard";
 
 export type TriggerSkillOption = { skill_id: SkillId, source: SkillSource, equip_slot: EquipSlot | null, };
 

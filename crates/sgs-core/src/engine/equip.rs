@@ -29,17 +29,22 @@ pub fn active_weapon(state: &GameState, seat: Seat) -> Option<CardKind> {
         .map(|id| card_def(id).kind)
 }
 
+/// Returns `true` when `actor` has `Halberd` equipped and `play.cards` consumes all remaining
+/// cards in `Hand` (the OL condition for `Halberd` adding +2 Slash target capacity).
+pub(crate) fn halberd_active(state: &GameState, actor: Seat, play: &CardPlay) -> bool {
+    if active_weapon(state, actor) != Some(CardKind::Halberd) || play.cards.is_empty() {
+        return false;
+    }
+    let hand = state.zones.hand(actor);
+    !hand.is_empty() && hand.iter().all(|c| play.cards.contains(c))
+}
+
 /// Pure uncached maximum number of targets `actor` may designate for a `Slash` `play`.
 /// `Halberd` expands base targets to 3 when `play.cards` consumes all remaining cards in `Hand`;
 /// `Tianyi` (won) stacks `+1` extra target on top.
 pub(crate) fn slash_max_targets(state: &GameState, actor: Seat, play: &CardPlay) -> usize {
-    let base = if active_weapon(state, actor) == Some(CardKind::Halberd) && !play.cards.is_empty() {
-        let hand = state.zones.hand(actor);
-        if !hand.is_empty() && hand.iter().all(|c| play.cards.contains(c)) {
-            3
-        } else {
-            1
-        }
+    let base = if halberd_active(state, actor, play) {
+        3
     } else {
         1
     };

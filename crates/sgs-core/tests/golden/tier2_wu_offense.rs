@@ -1301,6 +1301,105 @@ fn t2_wu_06_jie_huanggai_zhaxiang_red_slash_undodgeable_distance_quota_and_black
     assert!(matches!(p_ed.kind, PromptKind::ChooseTriggerSkill { .. }));
 }
 
+#[test]
+fn t2_wu_06b_jie_huanggai_zhaxiang_spear_red_slash_hints_and_legal_actions() {
+    // Jie Huanggai (Seat 0) equips Spear (range 3) and activates Kurou -> Zhaxiang.
+    // All seats 1,2,3,5,6,7 are Kongcheng (empty hand, immune to Slash); only Seat(4) at distance 4
+    // is targetable — OUT of Spear's range 3 for Black/Colorless Slash, IN range ONLY for Red Slash!
+    let mut b = ScenarioBuilder::new(25299)
+        .seat_general(Seat(0), GEN_JIE_HUANGGAI)
+        .seat_hp(Seat(0), 4, 4)
+        .seat_hp(Seat(4), 4, 4)
+        .seat_equip(Seat(0), CardSpec::kind(CardKind::Spear))
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::with_suit(CardKind::Alcohol, Suit::Spade),
+                CardSpec::with_suit(CardKind::Jink, Suit::Heart),
+                CardSpec::with_suit(CardKind::Jink, Suit::Diamond),
+            ],
+        )
+        .seat_hand(Seat(4), &[CardSpec::kind(CardKind::Jink)])
+        .draw_pile_top(&[
+            CardSpec::with_suit(CardKind::Dismantlement, Suit::Spade),
+            CardSpec::with_suit(CardKind::Alcohol, Suit::Club),
+            CardSpec::with_suit(CardKind::Nullification, Suit::Spade),
+        ]);
+    for s in [1u8, 2, 3, 5, 6, 7] {
+        b = b.seat_general(Seat(s), GEN_ZHUGELIANG);
+    }
+    let mut runner = b.start_at(Seat(0), Phase::Play).build();
+
+    let kurou_cost = find_hand_card(runner.state(), Seat(0), CardKind::Alcohol);
+    let red1 = runner.state().zones.hand(Seat(0))[1];
+    let red2 = runner.state().zones.hand(Seat(0))[2];
+
+    runner.act(
+        Seat(0),
+        Action::UseActiveSkill {
+            skill_id: SkillId::Kurou,
+            cards: vec![kurou_cost],
+            targets: vec![],
+            option: None,
+        },
+    );
+
+    let p_play = runner.expect_prompt(Seat(0));
+    match &p_play.kind {
+        PromptKind::PlayPhase { usable_skills, .. } => {
+            assert!(
+                usable_skills.iter().any(|u| u.skill_id == SkillId::Spear),
+                "PlayPhase usable_skills must include Spear when 2 Red hand cards can form a Zhaxiang no-distance Red Slash, got {usable_skills:?}"
+            );
+        }
+        other => panic!("expected PlayPhase, got {other:?}"),
+    }
+
+    let mut actions = Vec::new();
+    legal_actions(runner.state(), &p_play, &mut actions);
+    let red_spear_action = actions.iter().find(|a| {
+        matches!(
+            a,
+            Action::UseCard {
+                cards,
+                targets,
+                as_card: Some(CardKind::Slash),
+                recast: false,
+                skill_id: Some(SkillId::Spear),
+            } if targets == &[Seat(4)]
+                && cards.len() == 2
+                && cards.contains(&red1)
+                && cards.contains(&red2)
+        )
+    });
+    assert!(
+        red_spear_action.is_some(),
+        "legal_actions must include Red Spear Slash targeting out-of-range Seat(4), got Spear actions: {:?}",
+        actions
+            .iter()
+            .filter(|a| matches!(
+                a,
+                Action::UseCard {
+                    skill_id: Some(SkillId::Spear),
+                    ..
+                }
+            ))
+            .collect::<Vec<_>>()
+    );
+    let chosen = red_spear_action.unwrap().clone();
+    assert!(validate_action(runner.state(), &p_play, &chosen).is_ok());
+
+    // Applying the Red Spear Slash hits Seat(4) directly (undodgeable via Zhaxiang despite Seat(4) holding Jink!)
+    runner.act(Seat(0), chosen);
+    let back = runner.expect_prompt(Seat(0));
+    assert!(matches!(back.kind, PromptKind::PlayPhase { .. }));
+    assert_eq!(
+        runner.state().players[4].hp,
+        3,
+        "Zhaxiang Red Spear Slash must ignore distance and be undodgeable"
+    );
+}
+
 // =============================================================================
 // 4. 界周瑜 (Yingzi / Fanjian)
 // =============================================================================

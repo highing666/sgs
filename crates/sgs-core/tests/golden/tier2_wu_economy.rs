@@ -1462,6 +1462,156 @@ fn t2_30_lusu_dimeng_diff_equip_discard_zero_diff_lianying_and_negatives() {
 }
 
 #[test]
+fn t2_30b_lusu_dimeng_over_32_cards_atomic_swap_preserves_lianying() {
+    // Sub-case A: 34 vs 34 swap (68 combined cards, diff = 0, Seat(1) = Jie Luxun).
+    // Swap MUST execute in ONE atomic MoveBatch so:
+    // 1. Before AfterCardsMove (Lianying prompt), ALL 68 cards have already swapped;
+    // 2. Lianying observes all 34 lost cards (max_count == 8 alive seats, NOT chunk-tail 2!).
+    {
+        let s1_specs: Vec<CardSpec> = sgs_core::DECK_CARDS[0..34]
+            .iter()
+            .map(|c| CardSpec::exact(c.kind, c.suit, c.rank))
+            .collect();
+        let s2_specs: Vec<CardSpec> = sgs_core::DECK_CARDS[34..68]
+            .iter()
+            .map(|c| CardSpec::exact(c.kind, c.suit, c.rank))
+            .collect();
+        let mut runner = ScenarioBuilder::new(26031)
+            .seat_general(Seat(0), GEN_LUSU)
+            .seat_general(Seat(1), GEN_JIE_LUXUN)
+            .seat_hand(Seat(1), &s1_specs)
+            .seat_hand(Seat(2), &s2_specs)
+            .start_at(Seat(0), Phase::Play)
+            .build();
+
+        let s1_before: Vec<CardId> = runner.state().zones.hand(Seat(1)).to_vec();
+        let s2_before: Vec<CardId> = runner.state().zones.hand(Seat(2)).to_vec();
+        assert_eq!(s1_before.len(), 34);
+        assert_eq!(s2_before.len(), 34);
+
+        runner.act(
+            Seat(0),
+            Action::UseActiveSkill {
+                skill_id: SkillId::Dimeng,
+                cards: vec![],
+                targets: vec![Seat(1), Seat(2)],
+                option: None,
+            },
+        );
+        // Lianying triggers on Seat(1) AFTER the entire 68-card swap completes atomically!
+        let p_ly_trig = runner.expect_prompt(Seat(1));
+        assert!(matches!(
+            p_ly_trig.kind,
+            PromptKind::ChooseTriggerSkill { ref options, .. }
+            if options.iter().any(|o| o.skill_id == SkillId::Lianying)
+        ));
+        assert_eq!(
+            runner.state().zones.hand(Seat(1)).len(),
+            34,
+            "All 34 of Seat(2)'s cards must already be in Seat(1)'s hand before AfterCardsMove fires"
+        );
+        assert_eq!(
+            runner.state().zones.hand(Seat(2)).len(),
+            34,
+            "All 34 of Seat(1)'s cards must already be in Seat(2)'s hand before AfterCardsMove fires"
+        );
+        for &c in &s1_before {
+            assert_eq!(runner.state().zones.zone_of(c), Zone::Hand(Seat(2)));
+        }
+        for &c in &s2_before {
+            assert_eq!(runner.state().zones.zone_of(c), Zone::Hand(Seat(1)));
+        }
+        runner.act(
+            Seat(1),
+            Action::TriggerSkill {
+                skill_id: SkillId::Lianying,
+            },
+        );
+        let p_ly_targets = runner.expect_prompt(Seat(1));
+        match &p_ly_targets.kind {
+            PromptKind::SelectTargets {
+                max_count, reason, ..
+            } => {
+                assert_eq!(*reason, SelectTargetsReason::Lianying);
+                assert_eq!(
+                    *max_count, 8,
+                    "Atomic 68-card Dimeng swap must preserve full lianying_lost_hand_count (34 -> capped at 8), not chunk tail 2"
+                );
+            }
+            other => panic!("expected Lianying SelectTargets, got {other:?}"),
+        }
+        runner.act(Seat(1), Action::Pass);
+        let back = runner.expect_prompt(Seat(0));
+        assert!(matches!(back.kind, PromptKind::PlayPhase { .. }));
+    }
+
+    // Sub-case B: 34 vs 0 swap (Seat(1) = Jie Luxun loses all 34 cards to Seat(2) in one atomic batch).
+    // Lianying MUST observe all 34 lost cards (max_count == 8 alive seats, NOT chunk-tail 2!).
+    {
+        let s0_specs: Vec<CardSpec> = sgs_core::DECK_CARDS[0..34]
+            .iter()
+            .map(|c| CardSpec::exact(c.kind, c.suit, c.rank))
+            .collect();
+        let s1_specs: Vec<CardSpec> = sgs_core::DECK_CARDS[34..68]
+            .iter()
+            .map(|c| CardSpec::exact(c.kind, c.suit, c.rank))
+            .collect();
+        let mut runner = ScenarioBuilder::new(26032)
+            .seat_general(Seat(0), GEN_LUSU)
+            .seat_general(Seat(1), GEN_JIE_LUXUN)
+            .seat_hand(Seat(0), &s0_specs)
+            .seat_hand(Seat(1), &s1_specs)
+            .start_at(Seat(0), Phase::Play)
+            .build();
+
+        let discard_cards: Vec<CardId> = runner.state().zones.hand(Seat(0)).to_vec();
+        let s1_before: Vec<CardId> = runner.state().zones.hand(Seat(1)).to_vec();
+        assert_eq!(discard_cards.len(), 34);
+        assert_eq!(s1_before.len(), 34);
+
+        runner.act(
+            Seat(0),
+            Action::UseActiveSkill {
+                skill_id: SkillId::Dimeng,
+                cards: discard_cards,
+                targets: vec![Seat(1), Seat(2)],
+                option: None,
+            },
+        );
+        let p_ly_trig = runner.expect_prompt(Seat(1));
+        assert!(matches!(
+            p_ly_trig.kind,
+            PromptKind::ChooseTriggerSkill { ref options, .. }
+            if options.iter().any(|o| o.skill_id == SkillId::Lianying)
+        ));
+        runner.act(
+            Seat(1),
+            Action::TriggerSkill {
+                skill_id: SkillId::Lianying,
+            },
+        );
+        let p_ly_targets = runner.expect_prompt(Seat(1));
+        match &p_ly_targets.kind {
+            PromptKind::SelectTargets {
+                max_count, reason, ..
+            } => {
+                assert_eq!(*reason, SelectTargetsReason::Lianying);
+                assert_eq!(
+                    *max_count, 8,
+                    "Atomic 34-card loss must preserve full lianying_lost_hand_count (capped at 8 alive seats), not chunk tail 2"
+                );
+            }
+            other => panic!("expected Lianying SelectTargets, got {other:?}"),
+        }
+        runner.act(Seat(1), Action::Pass);
+        let back = runner.expect_prompt(Seat(0));
+        assert!(matches!(back.kind, PromptKind::PlayPhase { .. }));
+        assert_eq!(runner.state().zones.hand(Seat(1)).len(), 0);
+        assert_eq!(runner.state().zones.hand(Seat(2)).len(), 34);
+    }
+}
+
+#[test]
 fn t2_31_taishici_tianyi_win_unlimited_distance_extra_slash_double_target_and_halberd_stack() {
     // Sub-case A: Unarmed Taishi Ci wins Tianyi Pindian (KING > FIVE) ->
     // +1 Slash quota (2 total), unlimited distance (hits Seat(4) with DefensiveHorse at dist 5!),
@@ -1586,7 +1736,10 @@ fn t2_31_taishici_tianyi_win_unlimited_distance_extra_slash_double_target_and_ha
     runner.act(Seat(0), Action::EndPlayPhase);
     let next_turn = runner.expect_prompt(Seat(1));
     assert!(matches!(next_turn.kind, PromptKind::PlayPhase { .. }));
-    assert_eq!(runner.state().players[0].tianyi_state, 0);
+    assert_eq!(
+        runner.state().players[0].tianyi_state,
+        sgs_core::TianyiState::None
+    );
 
     // Sub-case B: Tianyi win stacks with Halberd (3 + 1 = 4 targets on last hand card Slash!)
     let mut runner_halberd = ScenarioBuilder::new(26020)
@@ -1657,6 +1810,102 @@ fn t2_31_taishici_tianyi_win_unlimited_distance_extra_slash_double_target_and_ha
     assert_eq!(runner_halberd.state().players[2].hp, 3);
     assert_eq!(runner_halberd.state().players[3].hp, 3);
     assert_eq!(runner_halberd.state().players[4].hp, 3);
+    assert!(
+        runner_halberd.events().iter().any(|e| matches!(
+            e,
+            sgs_core::GameEvent::SkillTriggered {
+                seat: Seat(0),
+                skill_id: SkillId::Halberd,
+                ..
+            }
+        )),
+        "4-target Slash using last hand card with Halberd + Tianyi must emit SkillTriggered(Halberd)"
+    );
+}
+
+#[test]
+fn t2_31b_taishici_tianyi_halberd_not_emitted_when_not_last_hand_card() {
+    // Taishici (Seat 0) equipped with Halberd wins Tianyi while still holding 2 hand cards
+    // (Slash + Peach), then uses a 2-target Slash via Tianyi's +1 target.
+    // Halberd is NOT active (not last hand card), so SkillTriggered(Halberd) MUST NOT be emitted!
+    let mut runner = ScenarioBuilder::new(26029)
+        .seat_general(Seat(0), GEN_TAISHICI)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hp(Seat(2), 4, 4)
+        .seat_equip(Seat(0), CardSpec::kind(CardKind::Halberd))
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Heart, Rank::KING),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Peach),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::exact(CardKind::Peach, Suit::Heart, Rank::THREE)],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+
+    let hk = find_hand_card(runner.state(), Seat(0), CardKind::Jink);
+    let h3 = find_hand_card(runner.state(), Seat(1), CardKind::Peach);
+    runner.act(
+        Seat(0),
+        Action::UseActiveSkill {
+            skill_id: SkillId::Tianyi,
+            cards: vec![],
+            targets: vec![Seat(1)],
+            option: None,
+        },
+    );
+    runner.act(Seat(0), Action::ConfirmCards { cards: vec![hk] });
+    runner.act(Seat(1), Action::ConfirmCards { cards: vec![h3] });
+
+    let p_play = runner.expect_prompt(Seat(0));
+    let slash = find_hand_card(runner.state(), Seat(0), CardKind::Slash);
+    assert_eq!(
+        runner.state().zones.hand(Seat(0)).len(),
+        2,
+        "Taishici still holds 2 hand cards (Slash + Peach), so Halberd is inactive"
+    );
+    match &p_play.kind {
+        PromptKind::PlayPhase { playable_cards, .. } => {
+            let hint = playable_cards
+                .iter()
+                .find(|h| h.card_id == slash)
+                .expect("Slash playable");
+            assert_eq!(hint.max_targets, 2, "Only Tianyi (+1) applies, not Halberd");
+        }
+        other => panic!("expected PlayPhase, got {other:?}"),
+    }
+
+    runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![slash],
+            targets: vec![Seat(1), Seat(2)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    runner.act(Seat(1), Action::Pass);
+    runner.act(Seat(2), Action::Pass);
+    let _ = runner.expect_prompt(Seat(0));
+
+    assert_eq!(runner.state().players[1].hp, 3);
+    assert_eq!(runner.state().players[2].hp, 3);
+    assert!(
+        !runner.events().iter().any(|e| matches!(
+            e,
+            sgs_core::GameEvent::SkillTriggered {
+                skill_id: SkillId::Halberd,
+                ..
+            }
+        )),
+        "SkillTriggered(Halberd) MUST NOT be emitted when Taishici has >1 hand cards and only uses Tianyi's +1 target"
+    );
 }
 
 #[test]

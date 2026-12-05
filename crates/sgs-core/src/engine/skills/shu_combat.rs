@@ -7,9 +7,12 @@
 
 use crate::deck::card_def;
 use crate::engine::judge::push_judge;
-use crate::engine::movement::{push_move_cards, reshuffle_discard_into_draw_pile};
+use crate::engine::movement::{
+    push_move_cards, push_move_cards_to_draw_top, reshuffle_discard_into_draw_pile,
+};
 use crate::engine::skills::{
-    is_phase_once_used, mark_phase_once_used, push_skill_action, seat_has_active_skill,
+    is_hand_or_equip, is_phase_once_used, mark_phase_once_used, push_skill_action,
+    seat_has_active_skill, subject_slash_frame, subject_slash_frame_mut,
 };
 use crate::engine::{FrameReturn, combat, equip, request_card};
 use crate::events::{EventSink, GameEvent};
@@ -23,7 +26,6 @@ use crate::queries::{
 use crate::skills::{SkillId, Timing};
 use crate::state::{
     Frame, GameState, MOVE_BATCH_MAX_CARDS, RequestCardFrame, RequestCardKind, SkillActionFrame,
-    SlashFrame,
 };
 use crate::types::{
     CardCategory, CardColor, CardId, CardKind, CardPlay, EquipSlot, FixedVec, Kingdom, MoveReason,
@@ -67,35 +69,6 @@ const fn u8_to_suit(v: u8) -> Suit {
         1 => Suit::Heart,
         2 => Suit::Club,
         _ => Suit::Diamond,
-    }
-}
-
-#[inline]
-fn subject_slash_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&SlashFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Slash(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_slash_frame_mut(
-    state: &mut GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&mut SlashFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.as_mut_slice().get_mut(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &mut entry.frame {
-        Frame::Slash(f) => Some(f),
-        _ => None,
     }
 }
 
@@ -188,19 +161,14 @@ fn yajiao_eligible_targets(state: &GameState, owner: Seat) -> FixedVec<Seat, 8> 
     out
 }
 
-fn return_yajiao_card_to_draw_top<S: EventSink>(
-    state: &mut GameState,
-    card_id: CardId,
-    sink: &mut S,
-) {
+fn return_yajiao_card_to_draw_top(state: &mut GameState, card_id: CardId, actor: Option<Seat>) {
     if state.zones.zone_of(card_id) == Zone::ProcessingZone {
-        state.zones.pin_to_draw_pile_top(card_id);
-        sink.emit_with(|| GameEvent::CardsMoved {
-            cards: vec![card_id],
-            from: Zone::ProcessingZone,
-            to: Zone::DrawPile,
-            reason: MoveReason::Rule,
-        });
+        push_move_cards_to_draw_top(
+            state,
+            &[(card_id, Zone::DrawPile, None)],
+            MoveReason::Rule,
+            actor,
+        );
     }
 }
 
@@ -380,15 +348,6 @@ fn validate_slash_targets(
         }
     }
     Ok(())
-}
-
-#[inline]
-fn is_hand_or_equip(state: &GameState, seat: Seat, card_id: CardId) -> bool {
-    match state.zones.zone_of(card_id) {
-        Zone::Hand(s) => s == seat,
-        Zone::EquipmentZone(s, _) => s == seat,
-        _ => false,
-    }
 }
 
 fn has_other_alive_shu(state: &GameState, seat: Seat) -> bool {
@@ -1185,7 +1144,7 @@ pub(crate) fn enumerate_active_skill_actions(state: &GameState, seat: Seat, out:
     }
 }
 
-pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, sink: &mut S) -> bool {
+pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, _sink: &mut S) -> bool {
     let Some(&top) = state.stack.last() else {
         return false;
     };
@@ -1264,14 +1223,14 @@ pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, sink: &mut 
             }
             if !state.players[frame.owner.index()].alive {
                 state.stack.pop();
-                return_yajiao_card_to_draw_top(state, card_id, sink);
+                return_yajiao_card_to_draw_top(state, card_id, Some(frame.owner));
                 return false;
             }
             match frame.stage {
                 YAJIAO_SAME_GIVE => {
                     if yajiao_eligible_targets(state, frame.owner).is_empty() {
                         state.stack.pop();
-                        return_yajiao_card_to_draw_top(state, card_id, sink);
+                        return_yajiao_card_to_draw_top(state, card_id, Some(frame.owner));
                         return false;
                     }
                     state.open_decision(frame.owner);
@@ -1283,7 +1242,7 @@ pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, sink: &mut 
                 }
                 _ => {
                     state.stack.pop();
-                    return_yajiao_card_to_draw_top(state, card_id, sink);
+                    return_yajiao_card_to_draw_top(state, card_id, Some(frame.owner));
                     false
                 }
             }
@@ -1658,7 +1617,7 @@ pub(crate) fn apply_skill_action<S: EventSink>(
                         }
                     }
                     _ => {
-                        return_yajiao_card_to_draw_top(state, card_id, sink);
+                        return_yajiao_card_to_draw_top(state, card_id, Some(frame.owner));
                     }
                 }
             }
@@ -1677,7 +1636,7 @@ pub(crate) fn apply_skill_action<S: EventSink>(
                         }
                     }
                     _ => {
-                        return_yajiao_card_to_draw_top(state, card_id, sink);
+                        return_yajiao_card_to_draw_top(state, card_id, Some(frame.owner));
                     }
                 }
             }
@@ -1791,23 +1750,28 @@ pub(crate) fn on_slash_dodged(state: &mut GameState, user: Seat) {
     }
 }
 
-pub(crate) fn consume_slash_damage_bonus(
-    state: &mut GameState,
+pub(crate) fn slash_damage_bonus(
+    state: &GameState,
     user: Seat,
     target: Seat,
     play: &CardPlay,
 ) -> u8 {
-    let mut bonus = 0u8;
-    if seat_has_active_skill(state, user, SkillId::Paoxiao) {
-        let pending = state.players[user.index()].paoxiao_pending_bonus;
-        state.players[user.index()].paoxiao_pending_bonus = 0;
-        bonus = bonus.saturating_add(pending);
-    }
     if play.kind.is_slash()
         && play.suit == Some(Suit::Heart)
         && (state.players[target.index()].yijue_heart_slash_from_mask & (1u8 << user.0)) != 0
     {
-        bonus = bonus.saturating_add(1);
+        1
+    } else {
+        0
     }
-    bonus
+}
+
+pub(crate) fn consume_paoxiao_damage_bonus(state: &mut GameState, source: Seat) -> u8 {
+    if seat_has_active_skill(state, source, SkillId::Paoxiao) {
+        let pending = state.players[source.index()].paoxiao_pending_bonus;
+        state.players[source.index()].paoxiao_pending_bonus = 0;
+        pending
+    } else {
+        0
+    }
 }

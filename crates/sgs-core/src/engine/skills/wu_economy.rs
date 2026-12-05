@@ -8,6 +8,7 @@ use crate::engine::FrameReturn;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
     is_phase_once_used, mark_phase_once_used, push_skill_action, seat_has_active_skill,
+    subject_phase_frame, subject_phase_frame_mut,
 };
 use crate::engine::tricks_single::{can_pindian, push_pindian};
 use crate::events::{EventSink, GameEvent};
@@ -16,7 +17,7 @@ use crate::protocol::{
 };
 use crate::queries::alive_seats_in_order;
 use crate::skills::{SkillId, Timing};
-use crate::state::{Frame, GameState, PhaseFrame, SkillActionFrame};
+use crate::state::{Frame, GameState, PhaseFrame, SkillActionFrame, TianyiState};
 use crate::types::{
     CARD_COUNT, CardId, CardKind, CardMask, CardPlay, EquipSlot, FixedVec, Gender, MoveReason,
     Phase, SEAT_COUNT, Seat, SpecialPileKind, Zone,
@@ -40,14 +41,14 @@ fn lianying_lost_hand_count(state: &GameState, seat: Seat, move_batch_idx: Optio
     let lost = batch
         .entries
         .iter()
-        .filter(|e| e.expected_from == Zone::Hand(seat) && e.to != Zone::Hand(seat))
+        .filter(|e| e.expected_from() == Zone::Hand(seat) && e.to() != Zone::Hand(seat))
         .count();
     if lost == 0 {
         return 0;
     }
     let lost_last_hand_card = state.zones.hand(seat).iter().all(|&c| {
         batch.entries.iter().any(|e| {
-            e.card_id == c && e.expected_from != Zone::Hand(seat) && e.to == Zone::Hand(seat)
+            e.card_id == c && e.expected_from() != Zone::Hand(seat) && e.to() == Zone::Hand(seat)
         })
     });
     if !lost_last_hand_card {
@@ -91,8 +92,8 @@ fn xiaoji_lost_equip_count(state: &GameState, seat: Seat, move_batch_idx: Option
         .entries
         .iter()
         .filter(|e| {
-            matches!(e.expected_from, Zone::EquipmentZone(s, _) if s == seat)
-                && e.to != e.expected_from
+            let from = e.expected_from();
+            matches!(from, Zone::EquipmentZone(s, _) if s == seat) && e.to() != from
         })
         .count()
         .min(u8::MAX as usize) as u8
@@ -104,15 +105,8 @@ fn subject_draw_phase_frame(
     seat: Seat,
     subject_frame_idx: Option<u8>,
 ) -> Option<&PhaseFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Phase(f) if f.phase == Phase::Draw && f.seat == seat => Some(f),
-        _ => None,
-    }
+    subject_phase_frame(state, subject_frame_idx)
+        .filter(|f| f.phase == Phase::Draw && f.seat == seat)
 }
 
 #[inline]
@@ -121,15 +115,8 @@ fn subject_draw_phase_frame_mut(
     seat: Seat,
     subject_frame_idx: Option<u8>,
 ) -> Option<&mut PhaseFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.as_mut_slice().get_mut(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &mut entry.frame {
-        Frame::Phase(f) if f.phase == Phase::Draw && f.seat == seat => Some(f),
-        _ => None,
-    }
+    subject_phase_frame_mut(state, subject_frame_idx)
+        .filter(|f| f.phase == Phase::Draw && f.seat == seat)
 }
 
 pub(crate) fn trigger_condition_met(
@@ -967,7 +954,11 @@ pub(crate) fn on_skill_action_return<S: EventSink>(
     if frame.skill_id == SkillId::Tianyi
         && let FrameReturn::Pindian(outcome) = ret
     {
-        state.players[frame.owner.index()].tianyi_state = if outcome.initiator_won { 1 } else { 2 };
+        state.players[frame.owner.index()].tianyi_state = if outcome.initiator_won {
+            TianyiState::Won
+        } else {
+            TianyiState::Lost
+        };
     }
 }
 
@@ -979,17 +970,17 @@ pub(crate) fn cleanup_skill_action<S: EventSink>(
 }
 
 pub(crate) fn is_slash_banned_this_turn(state: &GameState, seat: Seat) -> bool {
-    state.players[seat.index()].tianyi_state == 2
+    state.players[seat.index()].tianyi_state == TianyiState::Lost
 }
 
 pub(crate) fn slash_quota_bonus(state: &GameState, seat: Seat) -> u8 {
-    u8::from(state.players[seat.index()].tianyi_state == 1)
+    u8::from(state.players[seat.index()].tianyi_state == TianyiState::Won)
 }
 
 pub(crate) fn slash_ignores_distance(state: &GameState, user: Seat, _play: &CardPlay) -> bool {
-    state.players[user.index()].tianyi_state == 1
+    state.players[user.index()].tianyi_state == TianyiState::Won
 }
 
 pub(crate) fn slash_extra_targets(state: &GameState, user: Seat, _play: &CardPlay) -> u8 {
-    u8::from(state.players[user.index()].tianyi_state == 1)
+    u8::from(state.players[user.index()].tianyi_state == TianyiState::Won)
 }

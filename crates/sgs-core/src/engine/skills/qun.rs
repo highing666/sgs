@@ -11,7 +11,9 @@ use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::request_card::{CardRequest, push_request_card};
 use crate::engine::skills::{
     SlashLimitMod, find_lord_with_skill, is_phase_once_used, mark_limited_skill_used,
-    mark_phase_once_used, push_skill_action, seat_has_active_skill, slash_limit_modifier,
+    mark_phase_once_used, push_skill_action, seat_has_active_skill, seat_has_hand_or_equip,
+    slash_limit_modifier, subject_basic_effect_frame, subject_damage_frame, subject_judge_frame,
+    subject_phase_frame,
 };
 use crate::engine::tricks_multi;
 use crate::engine::{ChooseZoneRequest, FrameReturn, push_choose_zone_card};
@@ -25,8 +27,8 @@ use crate::queries::{
 };
 use crate::skills::{SkillId, Timing};
 use crate::state::{
-    BasicEffectFrame, BasicEffectKind, DamageFrame, Frame, GameState, JudgeFrame, PhaseFrame,
-    RequestCardKind, RetrialMode, SingleTrickFrame, SingleTrickStage, SkillActionFrame, StackEntry,
+    BasicEffectFrame, BasicEffectKind, Frame, GameState, RequestCardKind, RetrialMode,
+    SingleTrickFrame, SingleTrickStage, SkillActionFrame, StackEntry,
 };
 use crate::types::{
     CardCategory, CardColor, CardId, CardKind, CardPlay, DamageElement, EquipSlot, FixedVec,
@@ -44,61 +46,6 @@ const LEIJI_STAGE_AFTER_JUDGE: u8 = 1;
 
 const LUANWU_STAGE_NEXT_SEAT: u8 = 0;
 const LUANWU_STAGE_SELECT_TARGET: u8 = 1;
-
-#[inline]
-fn subject_damage_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&DamageFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Damage(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_phase_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&PhaseFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Phase(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_basic_effect_frame(
-    state: &GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&BasicEffectFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::BasicEffect(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_judge_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&JudgeFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Judge(f) => Some(f),
-        _ => None,
-    }
-}
 
 fn push_virtual_duel<S: EventSink>(
     state: &mut GameState,
@@ -191,13 +138,6 @@ fn is_lijian_target_pair_valid(state: &GameState, actor: Seat, t1: Seat, t2: Sea
     }
     let virtual_duel = CardPlay::from_virtual(CardKind::Duel, &[], Some(SkillId::Lijian));
     is_valid_card_target(state, t2, &virtual_duel, t1)
-}
-
-fn seat_has_hand_or_equip(state: &GameState, seat: Seat) -> bool {
-    !state.zones.hand(seat).is_empty()
-        || EquipSlot::ALL
-            .iter()
-            .any(|&slot| state.zones.equip(seat, slot).is_some())
 }
 
 fn can_use_lijian(state: &GameState, seat: Seat) -> bool {

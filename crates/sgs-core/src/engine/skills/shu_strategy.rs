@@ -4,7 +4,10 @@
 
 use crate::deck::card_def;
 use crate::engine::movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
-use crate::engine::skills::{mark_limited_skill_used, push_skill_action, seat_has_active_skill};
+use crate::engine::skills::{
+    mark_limited_skill_used, push_skill_action, seat_has_active_skill, subject_dying_frame,
+    subject_phase_frame,
+};
 use crate::engine::{FrameReturn, tricks_multi, tricks_single};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
@@ -13,26 +16,11 @@ use crate::protocol::{
 };
 use crate::queries::{alive_seats_in_order, is_valid_card_target};
 use crate::skills::{SkillId, Timing};
-use crate::state::{
-    DyingFrame, Frame, GameState, MOVE_BATCH_MAX_CARDS, PhaseFrame, SkillActionFrame,
-};
+use crate::state::{Frame, GameState, MOVE_BATCH_MAX_CARDS, SkillActionFrame};
 use crate::types::{
     CardCategory, CardColor, CardId, CardKind, CardMask, CardPlay, EquipSlot, FixedVec, MoveReason,
     Phase, Seat, Suit, Zone,
 };
-
-#[inline]
-fn subject_phase_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&PhaseFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Phase(f) => Some(f),
-        _ => None,
-    }
-}
 
 #[inline]
 fn is_normal_trick_use_by(state: &GameState, subject_frame_idx: Option<u8>, seat: Seat) -> bool {
@@ -54,19 +42,6 @@ fn is_normal_trick_use_by(state: &GameState, subject_frame_idx: Option<u8>, seat
         }
         Frame::Nullify(f) => f.last_user == Some(seat),
         _ => false,
-    }
-}
-
-#[inline]
-fn subject_dying_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&DyingFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Dying(f) => Some(f),
-        _ => None,
     }
 }
 

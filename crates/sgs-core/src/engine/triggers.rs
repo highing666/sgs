@@ -229,8 +229,8 @@ fn collect_matching_skills(
                 .iter()
                 .any(|e| {
                     card_def(e.card_id).kind == CardKind::SilverLion
-                        && e.expected_from == Zone::EquipmentZone(seat, EquipSlot::Armor)
-                        && e.to != Zone::EquipmentZone(seat, EquipSlot::Armor)
+                        && e.expected_from() == Zone::EquipmentZone(seat, EquipSlot::Armor)
+                        && e.to() != Zone::EquipmentZone(seat, EquipSlot::Armor)
                 })
         {
             try_add(12, SkillId::SilverLion, true);
@@ -323,8 +323,8 @@ fn skill_condition_met(
                         .iter()
                         .any(|e| {
                             card_def(e.card_id).kind == CardKind::SilverLion
-                                && e.expected_from == Zone::EquipmentZone(seat, EquipSlot::Armor)
-                                && e.to != Zone::EquipmentZone(seat, EquipSlot::Armor)
+                                && e.expected_from() == Zone::EquipmentZone(seat, EquipSlot::Armor)
+                                && e.to() != Zone::EquipmentZone(seat, EquipSlot::Armor)
                         })
                 })
         }
@@ -335,7 +335,7 @@ fn skill_condition_met(
             };
             let batch = &state.move_batches[usize::from(idx)];
             batch.entries.first().is_some_and(|e| {
-                e.to != Zone::Hand(seat) && state.zones.zone_of(e.card_id) == e.expected_from
+                e.to() != Zone::Hand(seat) && state.zones.zone_of(e.card_id) == e.expected_from()
             })
         }
         #[cfg(any(test, feature = "test-hooks"))]
@@ -498,7 +498,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
                     .entries
                     .first()
                     .copied()
-                && state.zones.zone_of(first.card_id) == first.expected_from
+                && state.zones.zone_of(first.card_id) == first.expected_from()
             {
                 // Directly relocate the intercepted card to `seat`'s hand so the outer MoveCards
                 // re-validation step detects the changed zone and skips it safely.
@@ -507,7 +507,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
                     .relocate_card_raw(first.card_id, Zone::Hand(seat), None);
                 sink.emit_with(|| GameEvent::CardsMoved {
                     cards: vec![first.card_id],
-                    from: first.expected_from,
+                    from: first.expected_from(),
                     to: Zone::Hand(seat),
                     reason: MoveReason::Obtain,
                 });

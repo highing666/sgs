@@ -232,6 +232,216 @@ fn t2_shu_02_jie_zhangfei_paoxiao_bonus_clears_across_turn_end() {
 }
 
 #[test]
+fn t2_shu_02b_jie_zhangfei_paoxiao_blade_followup_and_icesword_prevent() {
+    // Sub-case A: Blade follow-up Slash after Jink MUST receive the +1 Paoxiao pending bonus!
+    {
+        let mut runner = ScenarioBuilder::new(23091)
+            .seat_general(Seat(0), GEN_JIE_ZHANGFEI)
+            .seat_hp(Seat(1), 4, 4)
+            .seat_equip(Seat(0), CardSpec::kind(CardKind::Blade))
+            .seat_hand(
+                Seat(0),
+                &[
+                    CardSpec::kind(CardKind::Slash),
+                    CardSpec::kind(CardKind::Slash),
+                ],
+            )
+            .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+            .start_at(Seat(0), Phase::Play)
+            .build();
+
+        let s1 = runner.state().zones.hand(Seat(0))[0];
+        let s2 = runner.state().zones.hand(Seat(0))[1];
+        let j1 = find_hand_card(runner.state(), Seat(1), CardKind::Jink);
+
+        runner.act(
+            Seat(0),
+            Action::UseCard {
+                cards: vec![s1],
+                targets: vec![Seat(1)],
+                as_card: None,
+                recast: false,
+                skill_id: None,
+            },
+        );
+        // Target Jinks Slash 1
+        runner.act(
+            Seat(1),
+            Action::SubmitResponse {
+                cards: vec![j1],
+                as_card: None,
+                skill_id: None,
+            },
+        );
+        // Trigger Blade follow-up Slash with s2
+        let p_blade = runner.expect_prompt(Seat(0));
+        assert!(matches!(
+            p_blade.kind,
+            PromptKind::ChooseTriggerSkill { ref options, .. }
+            if options.iter().any(|o| o.skill_id == SkillId::Blade)
+        ));
+        runner.act(
+            Seat(0),
+            Action::TriggerSkill {
+                skill_id: SkillId::Blade,
+            },
+        );
+        runner.act(
+            Seat(0),
+            Action::SubmitResponse {
+                cards: vec![s2],
+                as_card: None,
+                skill_id: None,
+            },
+        );
+        // Target has no Jink -> Pass -> Blade follow-up hits for 1 + 1 = 2 Damage!
+        runner.act(Seat(1), Action::Pass);
+        let back = runner.expect_prompt(Seat(0));
+        assert!(matches!(back.kind, PromptKind::PlayPhase { .. }));
+        assert_eq!(
+            runner.state().players[1].hp,
+            2,
+            "Blade follow-up Slash after dodged Slash must deal 1 + 1 (Paoxiao) = 2 Damage"
+        );
+        assert_eq!(
+            runner.state().players[0].paoxiao_pending_bonus,
+            0,
+            "Paoxiao pending bonus must be 0 after Blade follow-up consumes it (no double-credit)"
+        );
+    }
+
+    // Sub-case B: IceSword damage prevention MUST preserve paoxiao_pending_bonus for the next hitting Slash!
+    {
+        let mut runner = ScenarioBuilder::new(23092)
+            .seat_general(Seat(0), GEN_JIE_ZHANGFEI)
+            .seat_hp(Seat(1), 4, 4)
+            .seat_equip(Seat(0), CardSpec::kind(CardKind::IceSword))
+            .seat_hand(
+                Seat(0),
+                &[
+                    CardSpec::kind(CardKind::Slash),
+                    CardSpec::kind(CardKind::Slash),
+                    CardSpec::kind(CardKind::Slash),
+                ],
+            )
+            .seat_hand(
+                Seat(1),
+                &[
+                    CardSpec::kind(CardKind::Jink),
+                    CardSpec::kind(CardKind::Peach),
+                    CardSpec::kind(CardKind::Peach),
+                    CardSpec::kind(CardKind::Peach),
+                ],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+
+        let s1 = runner.state().zones.hand(Seat(0))[0];
+        let s2 = runner.state().zones.hand(Seat(0))[1];
+        let s3 = runner.state().zones.hand(Seat(0))[2];
+        let j1 = find_hand_card(runner.state(), Seat(1), CardKind::Jink);
+
+        // Slash 1 -> dodged -> paoxiao_pending_bonus = 1
+        runner.act(
+            Seat(0),
+            Action::UseCard {
+                cards: vec![s1],
+                targets: vec![Seat(1)],
+                as_card: None,
+                recast: false,
+                skill_id: None,
+            },
+        );
+        runner.act(
+            Seat(1),
+            Action::SubmitResponse {
+                cards: vec![j1],
+                as_card: None,
+                skill_id: None,
+            },
+        );
+
+        // Slash 2 -> hits -> IceSword prevents damage and discards 2 cards from Seat(1)
+        runner.act(
+            Seat(0),
+            Action::UseCard {
+                cards: vec![s2],
+                targets: vec![Seat(1)],
+                as_card: None,
+                recast: false,
+                skill_id: None,
+            },
+        );
+        runner.act(Seat(1), Action::Pass);
+        let p_ice = runner.expect_prompt(Seat(0));
+        assert!(matches!(
+            p_ice.kind,
+            PromptKind::ChooseTriggerSkill { ref options, .. }
+            if options.iter().any(|o| o.skill_id == SkillId::IceSword)
+        ));
+        runner.act(
+            Seat(0),
+            Action::TriggerSkill {
+                skill_id: SkillId::IceSword,
+            },
+        );
+        // Discard 2 cards from Seat(1)'s hand via IceSword
+        for _ in 0..2 {
+            let p_pick = runner.expect_prompt(Seat(0));
+            let PromptKind::ChooseZoneCard { hand_slots, .. } = p_pick.kind else {
+                panic!("expected IceSword ChooseZoneCard, got {:?}", p_pick.kind);
+            };
+            runner.act(
+                Seat(0),
+                Action::PickZoneCard {
+                    pick: sgs_core::ZoneCardPick::Hand {
+                        slot: hand_slots[0],
+                    },
+                },
+            );
+        }
+        let back_mid = runner.expect_prompt(Seat(0));
+        assert!(matches!(back_mid.kind, PromptKind::PlayPhase { .. }));
+        assert_eq!(runner.state().players[1].hp, 4, "IceSword prevented damage");
+        assert_eq!(
+            runner.state().players[0].paoxiao_pending_bonus,
+            1,
+            "IceSword prevention must NOT consume Paoxiao pending bonus"
+        );
+
+        // Slash 3 -> hits -> decline IceSword -> deals 1 + 1 = 2 Damage!
+        runner.act(
+            Seat(0),
+            Action::UseCard {
+                cards: vec![s3],
+                targets: vec![Seat(1)],
+                as_card: None,
+                recast: false,
+                skill_id: None,
+            },
+        );
+        runner.act(Seat(1), Action::Pass);
+        // Decline IceSword (Seat 1 still has 1 Peach in hand)
+        let p_ice2 = runner.expect_prompt(Seat(0));
+        assert!(matches!(
+            p_ice2.kind,
+            PromptKind::ChooseTriggerSkill { ref options, .. }
+            if options.iter().any(|o| o.skill_id == SkillId::IceSword)
+        ));
+        runner.act(Seat(0), Action::Pass);
+
+        let back_end = runner.expect_prompt(Seat(0));
+        assert!(matches!(back_end.kind, PromptKind::PlayPhase { .. }));
+        assert_eq!(
+            runner.state().players[1].hp,
+            2,
+            "Next hitting Slash after IceSword prevention must still get +1 Paoxiao bonus (2 Damage)"
+        );
+        assert_eq!(runner.state().players[0].paoxiao_pending_bonus, 0);
+    }
+}
+
+#[test]
 fn t2_shu_03_jie_machao_mashu_distance_and_locked_under_seal() {
     // Jie Machao (Seat 0) with NO weapon/horse:
     // - distance(0 -> 1) == 1 (clamped min 1)
@@ -1361,6 +1571,83 @@ fn t2_shu_09_jie_zhaoyun_yajiao_same_category_trick_delayed_and_diff_keep_on_top
     // Red Peach judged -> Slash dodged, NO Yajiao prompt, straight back to Seat(0) PlayPhase!
     let back_ed = runner_ed.expect_prompt(Seat(0));
     assert!(matches!(back_ed.kind, PromptKind::PlayPhase { .. }));
+}
+
+#[test]
+fn t2_shu_09b_jie_zhaoyun_yajiao_return_to_draw_top_uses_unified_move_cards() {
+    // Returning a Yajiao-revealed card to DrawPile top MUST go through the unified MoveCards
+    // pipeline so BeforeCardsMove hooks and per-card zone re-validation are NEVER bypassed!
+    let mut runner = ScenarioBuilder::new(23098)
+        .seat_general(Seat(1), GEN_JIE_ZHAOYUN)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .draw_pile_top(&[CardSpec::kind(CardKind::Spear)]) // Equip != Basic -> YajiaoDiscard choice
+        .start_at(Seat(0), Phase::Play)
+        .build();
+
+    let sl = find_hand_card(runner.state(), Seat(0), CardKind::Slash);
+    let jink = find_hand_card(runner.state(), Seat(1), CardKind::Jink);
+    let top_spear = runner.state().zones.draw_pile()[0];
+
+    runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![sl],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    runner.act(
+        Seat(1),
+        Action::SubmitResponse {
+            cards: vec![jink],
+            as_card: None,
+            skill_id: None,
+        },
+    );
+    runner.act(
+        Seat(1),
+        Action::TriggerSkill {
+            skill_id: SkillId::Yajiao,
+        },
+    );
+    let p_opt = runner.expect_prompt(Seat(1));
+    assert!(matches!(
+        p_opt.kind,
+        PromptKind::ChooseOption {
+            reason: ChooseOptionReason::YajiaoDiscard,
+            ..
+        }
+    ));
+    // Attach BeforeCardsMove intercept hook on Seat(4) right before Yajiao returns top_spear to DrawPile top.
+    runner.state_mut().players[4]
+        .extra_skills
+        .push(SkillId::HookInterceptBeforeMove);
+    let _ = runner.take_events();
+
+    // Option 1: keep on top of DrawPile -> must route through MoveCards (BeforeCardsMove + re-validation)!
+    runner.act(Seat(1), Action::SelectOption { option_index: 1 });
+    let back = runner.expect_prompt(Seat(0));
+    assert!(matches!(back.kind, PromptKind::PlayPhase { .. }));
+    assert_eq!(
+        runner.state().zones.zone_of(top_spear),
+        Zone::Hand(Seat(4)),
+        "BeforeCardsMove hook must intercept Yajiao ProcessingZone -> DrawPile top move"
+    );
+    assert!(
+        runner.events().iter().any(|e| matches!(
+            e,
+            sgs_core::GameEvent::CardMoveSkipped {
+                card_id,
+                expected_from: Zone::ProcessingZone,
+                actual_zone: Zone::Hand(Seat(4)),
+                ..
+            } if *card_id == top_spear
+        )),
+        "Unified MoveCards must re-validate zone and emit CardMoveSkipped after BeforeCardsMove intercept"
+    );
 }
 
 #[test]
