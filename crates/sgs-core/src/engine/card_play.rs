@@ -612,7 +612,7 @@ fn play_spec_has_legal_play(
             is_valid_card_target(state, actor, play, armed)
                 && alive_seats_in_order(state, actor)
                     .iter()
-                    .any(|&victim| in_attack_range(state, armed, victim))
+                    .any(|&victim| is_valid_collateral_victim(state, armed, victim))
         }),
     }
 }
@@ -708,6 +708,17 @@ pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<Playa
     hints
 }
 
+#[inline]
+fn is_valid_collateral_victim(state: &GameState, armed: Seat, victim: Seat) -> bool {
+    in_attack_range(state, armed, victim)
+        && !crate::engine::skills::is_card_target_immune(
+            state,
+            armed,
+            &CardPlay::from_virtual(CardKind::Slash, &[], None),
+            victim,
+        )
+}
+
 fn collateral_target_hints(
     state: &GameState,
     seat: Seat,
@@ -722,7 +733,7 @@ fn collateral_target_hints(
         let slash_targets: Vec<Seat> = alive_seats_in_order(state, seat)
             .iter()
             .copied()
-            .filter(|&victim| in_attack_range(state, armed, victim))
+            .filter(|&victim| is_valid_collateral_victim(state, armed, victim))
             .collect();
         if !slash_targets.is_empty() {
             valid_targets.push(armed);
@@ -890,9 +901,9 @@ pub(crate) fn validate_play_phase_use_card(
                     "{armed:?} is not a valid armed Collateral target for {actor:?}"
                 )));
             }
-            if !in_attack_range(state, armed, victim) {
+            if !is_valid_collateral_victim(state, armed, victim) {
                 return Err(ActionError::InvalidTargetSelection(format!(
-                    "{victim:?} is not in {armed:?}'s attack range"
+                    "{victim:?} is not a valid Collateral Slash target for {armed:?}"
                 )));
             }
             Ok(())
