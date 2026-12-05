@@ -395,10 +395,13 @@ pub(crate) fn step_judge<S: EventSink>(state: &mut GameState, sink: &mut S) {
             let card_id = frame.card_id;
             let result = frame.result;
             state.stack.pop();
+            let stack_len_before = state.stack.len();
             deliver_return_to_parent(state, FrameReturn::Judge(result), sink);
-            // Move resolved judge card to DiscardPile unless already captured (e.g. Tiandu).
+            // Move resolved judge card to DiscardPile unless already captured (e.g. Tiandu)
+            // or scheduled to be moved by the parent frame (e.g. Luoshen).
             if let Some(c) = card_id
                 && state.zones.zone_of(c) == Zone::ProcessingZone
+                && !has_pending_move_above(state, stack_len_before, c)
             {
                 push_move_cards(
                     state,
@@ -409,6 +412,17 @@ pub(crate) fn step_judge<S: EventSink>(state: &mut GameState, sink: &mut S) {
             }
         }
     }
+}
+
+fn has_pending_move_above(state: &GameState, from_idx: usize, card_id: CardId) -> bool {
+    state.stack.as_slice()[from_idx..].iter().any(|entry| {
+        !entry.interrupted
+            && matches!(entry.frame, Frame::MoveCards(mf)
+                if state.move_batches[usize::from(mf.batch_idx)]
+                    .entries
+                    .iter()
+                    .any(|e| e.card_id == card_id))
+    })
 }
 
 /// Eligible retrial cards for `seat` (respecting `black_only`, `allow_equip`, and Yijue hand ban).

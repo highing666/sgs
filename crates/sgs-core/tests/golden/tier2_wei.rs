@@ -451,7 +451,10 @@ fn t2_03_jie_caocao_hujia_seat_order_nested_eight_diagram_and_fallback() {
         },
     );
 
-    // Red Heart Peach judged -> Slash dodged immediately! Seat(5) is NOT asked, returns to Seat(7) PlayPhase!
+    // Red Heart Peach judged -> Jie Guojia (Seat 4) may trigger Tiandu on EightDiagram judge; pass it.
+    runner.act(Seat(4), Action::Pass);
+
+    // Slash dodged immediately! Seat(5) is NOT asked, returns to Seat(7) PlayPhase!
     let back = runner.expect_prompt(Seat(7));
     assert!(matches!(back.kind, PromptKind::PlayPhase { .. }));
     assert_eq!(
