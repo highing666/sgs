@@ -10,7 +10,17 @@ use crate::types::{
 
 pub const CONTINUATION_STACK_CAP: usize = 64;
 pub const MOVE_BATCH_POOL_CAP: usize = 4;
-pub const MOVE_BATCH_MAX_CARDS: usize = 32;
+pub const MOVE_BATCH_MAX_CARDS: usize = CARD_COUNT;
+
+/// Taishi Ci `Tianyi` turn-scoped Pindian outcome state.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TianyiState {
+    #[default]
+    None = 0,
+    Won = 1,
+    Lost = 2,
+}
 
 /// Per-seat mutable runtime state (zero heap, `Copy`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -40,8 +50,8 @@ pub struct PlayerState {
     pub paoxiao_pending_bonus: u8,
     /// Jie Huanggai Zhaxiang: accumulated Play-phase Slash quota bonus (`> 0` => red Slash no-dist & undodgeable).
     pub zhaxiang_slash_bonus: u8,
-    /// Taishici Tianyi: `0` = none, `1` = won (+1 quota, no-dist, +1 target), `2` = lost (cannot Use Slash).
-    pub tianyi_state: u8,
+    /// Taishici Tianyi turn-scoped Pindian outcome (`None` / `Won` / `Lost`).
+    pub tianyi_state: TianyiState,
     /// Jie Liubei Rende (phase-scoped): bitmask of seats already given cards in this Play phase.
     pub rende_given_targets_mask: u8,
     /// Jie Liubei Rende (phase-scoped): total cards given in this Play phase.
@@ -93,7 +103,7 @@ impl PlayerState {
             yijue_heart_slash_from_mask: 0,
             paoxiao_pending_bonus: 0,
             zhaxiang_slash_bonus: 0,
-            tianyi_state: 0,
+            tianyi_state: TianyiState::None,
             rende_given_targets_mask: 0,
             rende_given_count: 0,
             rende_virtual_used: false,
@@ -131,7 +141,7 @@ impl PlayerState {
             yijue_heart_slash_from_mask: 0,
             paoxiao_pending_bonus: 0,
             zhaxiang_slash_bonus: 0,
-            tianyi_state: 0,
+            tianyi_state: TianyiState::None,
             rende_given_targets_mask: 0,
             rende_given_count: 0,
             rende_virtual_used: false,
@@ -168,7 +178,7 @@ impl PlayerState {
         h.write_u8(self.yijue_heart_slash_from_mask);
         h.write_u8(self.paoxiao_pending_bonus);
         h.write_u8(self.zhaxiang_slash_bonus);
-        h.write_u8(self.tianyi_state);
+        h.write_u8(self.tianyi_state as u8);
         h.write_u8(self.rende_given_targets_mask);
         h.write_u8(self.rende_given_count);
         h.write_bool(self.rende_virtual_used);
@@ -547,13 +557,82 @@ pub(crate) fn hash_zone(zone: Zone, h: &mut StableHasher) {
     }
 }
 
-/// Entry in a unified `MoveCards` batch.
+/// Compact 1-byte bijective encoding of `Zone` so `MoveEntry` fits in 4 bytes and
+/// `MoveBatch` can hold all `CARD_COUNT` (160) cards atomically within the 10 KiB `GameState` budget.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackedZone(u8);
+
+impl PackedZone {
+    #[inline]
+    pub const fn pack(zone: Zone) -> Self {
+        let code = match zone {
+            Zone::DrawPile => 0,
+            Zone::DiscardPile => 1,
+            Zone::ProcessingZone => 2,
+            Zone::Hand(s) => 3 + s.0,
+            Zone::EquipmentZone(s, slot) => 11 + s.0 * 4 + (slot.index() as u8),
+            Zone::JudgeZone(s) => 43 + s.0,
+            Zone::SpecialPile(s, SpecialPileKind::Qianxun) => 51 + s.0,
+            Zone::SpecialPile(s, SpecialPileKind::PublicPile) => 59 + s.0,
+        };
+        Self(code)
+    }
+
+    #[inline]
+    pub const fn unpack(self) -> Zone {
+        match self.0 {
+            0 => Zone::DrawPile,
+            1 => Zone::DiscardPile,
+            2 => Zone::ProcessingZone,
+            3..=10 => Zone::Hand(Seat(self.0 - 3)),
+            11..=42 => {
+                let rel = self.0 - 11;
+                let seat = Seat(rel / 4);
+                let slot = EquipSlot::ALL[(rel % 4) as usize];
+                Zone::EquipmentZone(seat, slot)
+            }
+            43..=50 => Zone::JudgeZone(Seat(self.0 - 43)),
+            51..=58 => Zone::SpecialPile(Seat(self.0 - 51), SpecialPileKind::Qianxun),
+            59..=66 => Zone::SpecialPile(Seat(self.0 - 59), SpecialPileKind::PublicPile),
+            _ => Zone::DrawPile,
+        }
+    }
+}
+
+/// Entry in a unified `MoveCards` batch (4 bytes compact POD).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct MoveEntry {
     pub card_id: CardId,
-    pub expected_from: Zone,
-    pub to: Zone,
+    expected_from: PackedZone,
+    to: PackedZone,
     pub judge_virtual_as: Option<CardKind>,
+}
+
+impl MoveEntry {
+    #[inline]
+    pub const fn new(
+        card_id: CardId,
+        expected_from: Zone,
+        to: Zone,
+        judge_virtual_as: Option<CardKind>,
+    ) -> Self {
+        Self {
+            card_id,
+            expected_from: PackedZone::pack(expected_from),
+            to: PackedZone::pack(to),
+            judge_virtual_as,
+        }
+    }
+
+    #[inline]
+    pub const fn expected_from(&self) -> Zone {
+        self.expected_from.unpack()
+    }
+
+    #[inline]
+    pub const fn to(&self) -> Zone {
+        self.to.unpack()
+    }
 }
 
 /// Pooled `MoveBatch` stored on `GameState` so `MoveCardsFrame` stays compact.
@@ -562,6 +641,9 @@ pub struct MoveBatch {
     pub in_use: bool,
     pub reason: MoveReason,
     pub actor: Option<Seat>,
+    /// When `true`, entries targeting `Zone::DrawPile` are placed at the TOP of `DrawPile`
+    /// (`draw_pile[0]`) instead of the bottom.
+    pub to_draw_pile_top: bool,
     pub entries: FixedVec<MoveEntry, MOVE_BATCH_MAX_CARDS>,
 }
 
@@ -579,11 +661,12 @@ impl MoveBatch {
             }
             None => h.write_u8(0),
         }
+        h.write_bool(self.to_draw_pile_top);
         h.write_u8(self.entries.len() as u8);
         for e in self.entries.iter() {
             h.write_u8(e.card_id.0);
-            hash_zone(e.expected_from, h);
-            hash_zone(e.to, h);
+            hash_zone(e.expected_from(), h);
+            hash_zone(e.to(), h);
             match e.judge_virtual_as {
                 Some(k) => {
                     h.write_u8(1);
@@ -2157,6 +2240,7 @@ impl GameState {
                     in_use: true,
                     reason,
                     actor,
+                    to_draw_pile_top: false,
                     entries: FixedVec::new(),
                 };
                 return idx as u8;

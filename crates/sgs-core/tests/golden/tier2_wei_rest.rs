@@ -2073,3 +2073,128 @@ fn t2_18_zhanghe_qiaobian_skip_play_move_equip_silver_lion_heal_and_slot_duplica
         p_none.kind
     );
 }
+
+#[test]
+fn t2_18b_zhanghe_qiaobian_filtered_judge_zone_index_contract() {
+    // Only Seat(0) (Zhanghe) and Seat(1) are alive.
+    // Seat(0) already has Indulgence in its JudgeZone.
+    // Seat(1)'s JudgeZone has [0: Indulgence (unmovable!), 1: SupplyShortage (movable to Seat(0)!)].
+    // prompt.judge_zone MUST expose ONLY [SupplyShortage] at prompt index 0, and
+    // legal_actions, validate_action, and apply_action MUST all agree on prompt index 0!
+    let mut b = ScenarioBuilder::new(21506)
+        .seat_general(Seat(0), GEN_ZHANGHE)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_judge(Seat(0), CardSpec::kind(CardKind::Indulgence), None)
+        .seat_judge(Seat(1), CardSpec::kind(CardKind::Indulgence), None)
+        .seat_judge(Seat(1), CardSpec::kind(CardKind::SupplyShortage), None);
+    for s in 2..8 {
+        b = b.seat_dead(Seat(s));
+    }
+    let mut runner = b.start_at(Seat(0), Phase::Play).build();
+
+    let ind_on_1 = runner.state().zones.judge_zone(Seat(1))[0].card_id;
+    let ss_on_1 = runner.state().zones.judge_zone(Seat(1))[1].card_id;
+    assert_eq!(
+        runner.state().zones.judge_zone(Seat(1))[0].virtual_as,
+        CardKind::Indulgence
+    );
+    assert_eq!(
+        runner.state().zones.judge_zone(Seat(1))[1].virtual_as,
+        CardKind::SupplyShortage
+    );
+
+    let h = find_hand_card(runner.state(), Seat(0), CardKind::Slash);
+    runner.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Qiaobian,
+        },
+    );
+    runner.act(Seat(0), Action::ConfirmCards { cards: vec![h] });
+    runner.act(
+        Seat(0),
+        Action::ConfirmTargets {
+            targets: vec![Seat(1)],
+        },
+    );
+
+    let p_pick = runner.expect_prompt(Seat(0));
+    match &p_pick.kind {
+        PromptKind::ChooseZoneCard {
+            target,
+            allow_judge,
+            judge_zone,
+            reason,
+            ..
+        } => {
+            assert_eq!(*target, Seat(1));
+            assert!(*allow_judge);
+            assert_eq!(*reason, ChooseZoneReason::QiaobianMove);
+            assert_eq!(
+                judge_zone.len(),
+                1,
+                "unmovable Indulgence must be filtered from prompt.judge_zone"
+            );
+            assert_eq!(judge_zone[0].card.id, ss_on_1);
+            assert_eq!(judge_zone[0].virtual_as, CardKind::SupplyShortage);
+        }
+        other => panic!("expected QiaobianMove ChooseZoneCard, got {other:?}"),
+    }
+
+    let pick_0 = Action::PickZoneCard {
+        pick: ZoneCardPick::Judge { index: 0 },
+    };
+    let pick_1 = Action::PickZoneCard {
+        pick: ZoneCardPick::Judge { index: 1 },
+    };
+
+    let mut legals = Vec::new();
+    legal_actions(runner.state(), &p_pick, &mut legals);
+    assert!(
+        legals.contains(&pick_0),
+        "legal_actions must include prompt index 0, got {legals:?}"
+    );
+    assert!(
+        !legals.contains(&pick_1),
+        "legal_actions must NOT include out-of-prompt index 1, got {legals:?}"
+    );
+    assert!(
+        validate_action(runner.state(), &p_pick, &pick_0).is_ok(),
+        "validate_action must accept prompt index 0"
+    );
+    assert!(
+        validate_action(runner.state(), &p_pick, &pick_1).is_err(),
+        "validate_action must reject out-of-prompt index 1"
+    );
+
+    runner.act(Seat(0), pick_0);
+    runner.act(
+        Seat(0),
+        Action::ConfirmTargets {
+            targets: vec![Seat(0)],
+        },
+    );
+    // Seat(0) still has 1 hand card so Phase::Discard triggers Qiaobian prompt before Seat(1)'s turn starts.
+    let p_discard = runner.expect_prompt(Seat(0));
+    assert!(matches!(
+        p_discard.kind,
+        PromptKind::ChooseTriggerSkill { .. }
+    ));
+
+    assert_eq!(
+        runner.state().zones.zone_of(ss_on_1),
+        Zone::JudgeZone(Seat(0)),
+        "SupplyShortage must have moved to Seat(0)'s JudgeZone"
+    );
+    assert_eq!(
+        runner.state().zones.zone_of(ind_on_1),
+        Zone::JudgeZone(Seat(1)),
+        "Unmovable Indulgence must remain in Seat(1)'s JudgeZone"
+    );
+}

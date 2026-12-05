@@ -1148,19 +1148,48 @@ pub fn validate_action(
             allow_equip,
             allow_judge,
             ..
-        } => validate_pick_zone_card_with(
-            state,
-            action,
-            ZonePickRule {
-                target: *target,
-                allow_hand: *allow_hand,
-                allow_equip: *allow_equip,
-                allow_judge: *allow_judge,
-            },
-            |slot| hand_slots.contains(&slot),
-            |_, equip_id| equips.iter().any(|cv| cv.id == equip_id),
-            |_, card_id| judge_zone.iter().any(|jv| jv.card.id == card_id),
-        ),
+        } => match action {
+            // `ZoneCardPick::Judge { index }` indexes directly into `prompt.judge_zone`
+            // (which equals `state.zones.judge_zone(target)` when unfiltered, and matches the
+            // filtered prompt list for skills like Qiaobian).
+            Action::PickZoneCard {
+                pick: ZoneCardPick::Judge { index },
+            } => {
+                if !*allow_judge {
+                    return Err(ActionError::InvalidZonePick(
+                        "judge pick not allowed".into(),
+                    ));
+                }
+                let Some(jv) = judge_zone.get(usize::from(*index)) else {
+                    return Err(ActionError::InvalidZonePick(format!(
+                        "judge index {index} out of bounds"
+                    )));
+                };
+                if state.zones.zone_of(jv.card.id) != Zone::JudgeZone(*target) {
+                    return Err(ActionError::InvalidZonePick(format!(
+                        "judge card at index {index} is no longer in {target:?}'s judge zone"
+                    )));
+                }
+                Ok(())
+            }
+            _ => validate_pick_zone_card_with(
+                state,
+                action,
+                ZonePickRule {
+                    target: *target,
+                    allow_hand: *allow_hand,
+                    allow_equip: *allow_equip,
+                    allow_judge: *allow_judge,
+                },
+                |slot| hand_slots.contains(&slot),
+                |_, equip_id| equips.iter().any(|cv| cv.id == equip_id),
+                |idx, card_id| {
+                    judge_zone
+                        .get(usize::from(idx))
+                        .is_some_and(|jv| jv.card.id == card_id)
+                },
+            ),
+        },
         PromptKind::ChooseOption { options, .. } => match action {
             Action::SelectOption { option_index } => {
                 if options.iter().any(|o| o.index == *option_index) {
@@ -1358,12 +1387,10 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
                 }
             }
             if *allow_judge {
-                for (idx, jc) in state.zones.judge_zone(*target).iter().enumerate() {
-                    if judge_zone.iter().any(|jv| jv.card.id == jc.card_id) {
-                        out.push(Action::PickZoneCard {
-                            pick: ZoneCardPick::Judge { index: idx as u8 },
-                        });
-                    }
+                for idx in 0..judge_zone.len() {
+                    out.push(Action::PickZoneCard {
+                        pick: ZoneCardPick::Judge { index: idx as u8 },
+                    });
                 }
             }
         }

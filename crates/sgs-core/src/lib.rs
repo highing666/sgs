@@ -47,7 +47,7 @@ pub use skills::{
 };
 pub use state::{
     CONTINUATION_STACK_CAP, CardZones, GameState, InvariantError, MOVE_BATCH_MAX_CARDS,
-    MOVE_BATCH_POOL_CAP, PlayerState,
+    MOVE_BATCH_POOL_CAP, PlayerState, TianyiState,
 };
 #[cfg(feature = "test-hooks")]
 pub use state::{Frame, JudgeResult, NullifyOutcome, PendingDecision, PindianOutcome, StackEntry};

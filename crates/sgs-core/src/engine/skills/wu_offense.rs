@@ -8,8 +8,10 @@
 use crate::deck::card_def;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
-    is_phase_once_used, mark_limited_skill_used, mark_phase_once_used, push_skill_action,
-    seat_has_active_skill,
+    is_hand_or_equip, is_phase_once_used, mark_limited_skill_used, mark_phase_once_used,
+    push_skill_action, seat_has_active_skill, seat_has_hand_or_equip, subject_lose_hp_frame,
+    subject_multi_trick_frame, subject_multi_trick_frame_mut, subject_phase_frame,
+    subject_phase_frame_mut, subject_slash_frame, subject_slash_frame_mut,
 };
 use crate::engine::{FrameReturn, combat, judge, tricks_single};
 use crate::events::{EventSink, GameEvent};
@@ -22,132 +24,13 @@ use crate::queries::{
 };
 use crate::skills::{SkillId, Timing};
 use crate::state::{
-    BasicEffectFrame, BasicEffectKind, Frame, GameState, LoseHpFrame, MOVE_BATCH_MAX_CARDS,
-    MultiTrickFrame, PhaseFrame, SkillActionFrame, SlashFrame, StackEntry,
+    BasicEffectFrame, BasicEffectKind, Frame, GameState, MOVE_BATCH_MAX_CARDS, SkillActionFrame,
+    SlashFrame, StackEntry,
 };
 use crate::types::{
     CardColor, CardId, CardKind, CardPlay, EquipSlot, FixedVec, Kingdom, MoveReason, Phase, Seat,
     Suit, Zone,
 };
-
-#[inline]
-fn is_hand_or_equip(state: &GameState, seat: Seat, card_id: CardId) -> bool {
-    matches!(
-        state.zones.zone_of(card_id),
-        Zone::Hand(s) | Zone::EquipmentZone(s, _) if s == seat
-    )
-}
-
-#[inline]
-fn seat_has_hand_or_equip(state: &GameState, seat: Seat) -> bool {
-    !state.zones.hand(seat).is_empty()
-        || EquipSlot::ALL
-            .iter()
-            .any(|&slot| state.zones.equip(seat, slot).is_some())
-}
-
-#[inline]
-fn subject_multi_trick_frame(
-    state: &GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&MultiTrickFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::MultiTrick(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_multi_trick_frame_mut(
-    state: &mut GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&mut MultiTrickFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.as_mut_slice().get_mut(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &mut entry.frame {
-        Frame::MultiTrick(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_lose_hp_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&LoseHpFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::LoseHp(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_phase_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&PhaseFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Phase(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_phase_frame_mut(
-    state: &mut GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&mut PhaseFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.as_mut_slice().get_mut(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &mut entry.frame {
-        Frame::Phase(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_slash_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&SlashFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Slash(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_slash_frame_mut(
-    state: &mut GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&mut SlashFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.as_mut_slice().get_mut(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &mut entry.frame {
-        Frame::Slash(f) => Some(f),
-        _ => None,
-    }
-}
 
 #[inline]
 fn is_guose_card(state: &GameState, seat: Seat, card_id: CardId, for_use: bool) -> bool {
@@ -171,10 +54,6 @@ fn liuli_eligible_targets(state: &GameState, owner: Seat, slash: &SlashFrame) ->
             continue;
         }
         if crate::engine::skills::is_card_target_immune(state, slash.user, &slash.card_play, t) {
-            continue;
-        }
-        // Guard Kongcheng immunity cleanly even before parallel M2-4 merges.
-        if seat_has_active_skill(state, t, SkillId::Kongcheng) && state.zones.hand(t).is_empty() {
             continue;
         }
         let _ = out.try_push(t);

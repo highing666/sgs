@@ -13,7 +13,8 @@ use crate::engine::judge::push_judge;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
     find_lord_with_skill, is_phase_once_used, mark_phase_once_used, push_skill_action,
-    seat_has_active_skill,
+    seat_has_active_skill, subject_damage_frame, subject_death_frame, subject_judge_frame,
+    subject_phase_frame, subject_phase_frame_mut,
 };
 use crate::engine::tricks_single::{can_pindian, push_pindian};
 use crate::engine::triggers::trigger_skill_option;
@@ -25,9 +26,7 @@ use crate::protocol::{
 };
 use crate::queries::{alive_seats_in_order, has_delayed_trick, in_attack_range};
 use crate::skills::{SkillId, Timing};
-use crate::state::{
-    DamageFrame, DeathFrame, Frame, GameState, JudgeFrame, PhaseFrame, PhaseStage, SkillActionFrame,
-};
+use crate::state::{Frame, GameState, PhaseStage, SkillActionFrame};
 use crate::types::{
     CARD_COUNT, CardColor, CardId, CardKind, CardMask, DamageElement, EquipSlot, FixedVec,
     MoveReason, Phase, Seat, Zone,
@@ -59,74 +58,6 @@ const QIAOBIAN_PHASE_DISCARD: u8 = 3;
 
 const QIAOBIAN_KIND_EQUIP: u8 = 0;
 const QIAOBIAN_KIND_JUDGE: u8 = 1;
-
-#[inline]
-fn subject_damage_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&DamageFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Damage(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_judge_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&JudgeFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Judge(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_death_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&DeathFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Death(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_phase_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&PhaseFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Phase(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_phase_frame_mut(
-    state: &mut GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&mut PhaseFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.as_mut_slice().get_mut(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &mut entry.frame {
-        Frame::Phase(f) => Some(f),
-        _ => None,
-    }
-}
 
 fn other_alive_seats_in_order(state: &GameState, owner: Seat) -> FixedVec<Seat, 8> {
     let mut out = FixedVec::new();
@@ -258,6 +189,20 @@ fn qiaobian_equip_slot_movable(state: &GameState, src: Seat, slot: EquipSlot) ->
 
 fn qiaobian_judge_card_movable(state: &GameState, src: Seat, virtual_as: CardKind) -> bool {
     !qiaobian_judge_dests(state, src, virtual_as).is_empty()
+}
+
+fn qiaobian_movable_judge_card(
+    state: &GameState,
+    src: Seat,
+    prompt_index: u8,
+) -> Option<crate::types::JudgeCard> {
+    state
+        .zones
+        .judge_zone(src)
+        .iter()
+        .copied()
+        .filter(|jc| qiaobian_judge_card_movable(state, src, jc.virtual_as))
+        .nth(usize::from(prompt_index))
 }
 
 fn qiaobian_movable_sources(state: &GameState, origin: Seat) -> FixedVec<Seat, 8> {
@@ -1435,17 +1380,11 @@ pub(crate) fn validate_skill_action(
                             }
                         }
                         ZoneCardPick::Judge { index } => {
-                            let Some(jc) = state.zones.judge_zone(src).get(usize::from(*index))
-                            else {
-                                return Err(ActionError::InvalidZonePick(format!(
-                                    "judge index {index} out of bounds"
-                                )));
-                            };
-                            if qiaobian_judge_card_movable(state, src, jc.virtual_as) {
+                            if qiaobian_movable_judge_card(state, src, *index).is_some() {
                                 Ok(())
                             } else {
                                 Err(ActionError::InvalidZonePick(format!(
-                                    "judge card at index {index} on {src:?} has no valid destination"
+                                    "judge index {index} out of bounds for movable judge cards on {src:?}"
                                 )))
                             }
                         }
@@ -1657,8 +1596,7 @@ pub(crate) fn apply_skill_action<S: EventSink>(
                     }
                 }
                 ZoneCardPick::Judge { index } => {
-                    let Some(jc) = state.zones.judge_zone(src).get(usize::from(index)).copied()
-                    else {
+                    let Some(jc) = qiaobian_movable_judge_card(state, src, index) else {
                         state.stack.pop();
                         return;
                     };

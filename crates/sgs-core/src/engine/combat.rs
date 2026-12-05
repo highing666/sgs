@@ -918,6 +918,14 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) {
                         Some(CardKind::Blade)
                             if equip::seat_has_slash_in_hand(state, frame.user) =>
                         {
+                            // First Slash is definitively dodged; credit Paoxiao before the Blade
+                            // follow-up Slash resolves and advance past AfterJink so it is not double-credited.
+                            frame.target_idx += 1;
+                            frame.stage = SlashStage::TargetSpecified;
+                            if let Some(slot) = state.stack.last_mut() {
+                                slot.frame = Frame::Slash(frame);
+                            }
+                            crate::engine::skills::on_slash_dodged(state, frame.user);
                             equip::push_blade(state, frame.user, target);
                             return;
                         }
@@ -934,7 +942,7 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) {
             if dodged {
                 crate::engine::skills::on_slash_dodged(state, frame.user);
             } else if state.players[target.index()].alive {
-                let skill_bonus = crate::engine::skills::consume_slash_damage_bonus(
+                let skill_bonus = crate::engine::skills::slash_damage_bonus(
                     state,
                     frame.user,
                     target,
@@ -1033,6 +1041,14 @@ pub(crate) fn step_damage<S: EventSink>(state: &mut GameState, sink: &mut S) {
             push_trigger_window(state, Timing::BeforeDamage, state.active_turn_seat, None);
         }
         DamageStage::Modify => {
+            if !frame.is_chained_propagation
+                && frame.from_card.is_some_and(|cp| cp.kind.is_slash())
+                && let Some(source) = frame.source
+            {
+                let paoxiao_bonus =
+                    crate::engine::skills::consume_paoxiao_damage_bonus(state, source);
+                frame.amount = frame.amount.saturating_add(paoxiao_bonus);
+            }
             frame.stage = DamageStage::Taken;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Damage(frame);

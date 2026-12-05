@@ -268,7 +268,6 @@ pub enum ChooseZoneReason {
     Tuxi,
     QiaobianDraw,
     QiaobianMove,
-    GuoseDiscard,
     Liyu,
 }
 
@@ -289,7 +288,6 @@ pub enum SelectCardsReason {
     TieqiDiscard,
     LiuliDiscard,
     JizhiDiscard,
-    FanjianDiscard,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -326,9 +324,6 @@ pub enum ChooseOptionReason {
     RendeVirtualBasic,
     YijueHeal,
     YajiaoDiscard,
-    QiaobianMode,
-    GuoseMode,
-    LiyuChoice,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

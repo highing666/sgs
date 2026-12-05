@@ -3,41 +3,13 @@
 use crate::engine::equip;
 use crate::engine::judge::{can_seat_retrial, has_eligible_retrial_card, push_retrial_select};
 use crate::engine::movement::{push_draw_cards, push_move_cards};
-use crate::engine::skills::seat_has_active_skill;
+use crate::engine::skills::{seat_has_active_skill, subject_damage_frame, subject_judge_frame};
 use crate::engine::{ChooseZoneRequest, FrameReturn, push_choose_zone_card};
 use crate::events::EventSink;
 use crate::protocol::{Action, ActionError, ChooseZoneReason, PromptKind};
 use crate::skills::{SkillId, Timing};
-use crate::state::{
-    DamageFrame, Frame, GameState, JudgeFrame, RequestCardFrame, RetrialMode, SkillActionFrame,
-};
+use crate::state::{GameState, RequestCardFrame, RetrialMode, SkillActionFrame};
 use crate::types::{CardId, CardKind, FixedVec, Kingdom, MoveReason, SEAT_COUNT, Seat, Zone};
-
-#[inline]
-fn subject_damage_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&DamageFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Damage(f) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-fn subject_judge_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&JudgeFrame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
-        Frame::Judge(f) => Some(f),
-        _ => None,
-    }
-}
 
 pub(crate) fn trigger_condition_met(
     state: &GameState,
