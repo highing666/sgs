@@ -1,12 +1,15 @@
 use crate::engine::judge::push_delayed_trick_resolve;
-use crate::engine::movement::push_draw_cards;
+use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::{compute_playable_cards, compute_usable_skills, push_trigger_window};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{PromptKind, SelectCardsReason};
 use crate::queries::{countable_hand_size, max_hand_size, next_alive_seat};
 use crate::skills::Timing;
 use crate::state::{Frame, GameState, PhaseFrame, PhaseStage, StackEntry, TurnFrame, TurnStage};
-use crate::types::{CardId, FixedVec, MatchResult, MatchStatus, Phase};
+use crate::types::{
+    CARD_COUNT, CardId, FixedVec, MatchResult, MatchStatus, MoveReason, Phase, SEAT_COUNT, Seat,
+    SpecialPileKind, Zone,
+};
 
 fn phase_start_timing(phase: Phase) -> Timing {
     match phase {
@@ -19,17 +22,86 @@ fn phase_start_timing(phase: Phase) -> Timing {
     }
 }
 
-pub(crate) fn reset_turn_scoped_flags(state: &mut GameState, seat: crate::Seat) {
+pub(crate) fn reset_turn_scoped_flags_for_seat(state: &mut GameState, seat: Seat) {
     let p = &mut state.players[seat.index()];
     p.drunk = false;
     p.alcohol_used_in_play = 0;
     p.slash_used_in_play = 0;
     p.skills_sealed_until_turn_end = false;
+    p.hand_cards_banned_until_turn_end = false;
+    p.yijue_heart_slash_from_mask = 0;
+    p.paoxiao_pending_bonus = 0;
+    p.zhaxiang_slash_bonus = 0;
+    p.tianyi_state = 0;
+    p.rende_given_targets_mask = 0;
+    p.rende_given_count = 0;
+    p.rende_virtual_used = false;
+    p.jijiang_locked_in_play = false;
     p.phase_skill_used_mask = 0;
     p.turn_skill_used_mask = 0;
     p.hand_limit_turn_delta = 0;
     p.exempt_from_hand_limit.clear();
     p.skip_phases_mask = 0;
+}
+
+/// Reset turn-scoped temporary flags across ALL 8 seats at `TurnEnd` / `Frame::Turn` cleanup,
+/// preventing cross-seat effects (`Skill Seal`, Yijue hand ban, etc.) from leaking across turns.
+pub(crate) fn reset_all_turn_scoped_flags(state: &mut GameState) {
+    for s in 0..SEAT_COUNT {
+        reset_turn_scoped_flags_for_seat(state, Seat(s));
+    }
+}
+
+/// Return any alive seat's `SpecialPile(seat, Qianxun)` cards to `Hand(seat)` raw without pushing
+/// continuation frames (used during interrupted LIFO `Frame::Turn` cleanup).
+pub(crate) fn return_all_qianxun_cards_raw<S: EventSink>(state: &mut GameState, sink: &mut S) {
+    for s in 0..SEAT_COUNT {
+        let seat = Seat(s);
+        if !state.players[seat.index()].alive {
+            continue;
+        }
+        let mut qx_cards = FixedVec::<CardId, CARD_COUNT>::new();
+        for c in state
+            .zones
+            .special_pile_iter(seat, SpecialPileKind::Qianxun)
+        {
+            qx_cards.push(c);
+        }
+        if !qx_cards.is_empty() {
+            for &c in qx_cards.iter() {
+                state.zones.relocate_card_raw(c, Zone::Hand(seat), None);
+            }
+            sink.emit_with(|| GameEvent::CardsMoved {
+                cards: qx_cards.as_slice().to_vec(),
+                from: Zone::SpecialPile(seat, SpecialPileKind::Qianxun),
+                to: Zone::Hand(seat),
+                reason: MoveReason::Cleanup,
+            });
+        }
+    }
+}
+
+/// Push `MoveCards` batches returning any alive seat's `SpecialPile(seat, Qianxun)` cards to `Hand(seat)`
+/// at normal `TurnStage::End`.
+fn push_return_all_qianxun_cards(state: &mut GameState) {
+    for s in (0..SEAT_COUNT).rev() {
+        let seat = Seat(s);
+        if !state.players[seat.index()].alive {
+            continue;
+        }
+        let mut moves = FixedVec::<(CardId, Zone, Option<crate::CardKind>), 32>::new();
+        for c in state
+            .zones
+            .special_pile_iter(seat, SpecialPileKind::Qianxun)
+        {
+            if moves.len() < 32 {
+                moves.push((c, Zone::Hand(seat), None));
+            }
+        }
+        if !moves.is_empty() {
+            push_move_cards(state, moves.as_slice(), MoveReason::Rule, Some(seat));
+        }
+    }
 }
 
 /// Advance the top `TurnFrame` through Start -> 6 Phases -> End -> next alive seat.
@@ -69,7 +141,7 @@ pub(crate) fn step_turn<S: EventSink>(state: &mut GameState, sink: &mut S) {
             state.turn_count += 1;
             state.active_turn_seat = seat;
             state.active_phase = None;
-            reset_turn_scoped_flags(state, seat);
+            reset_turn_scoped_flags_for_seat(state, seat);
 
             // Turned Over check: skip entire turn and flip face-up
             if state.players[seat.index()].turned_over {
@@ -120,12 +192,31 @@ pub(crate) fn step_turn<S: EventSink>(state: &mut GameState, sink: &mut S) {
                     phase,
                     stage: PhaseStage::Enter,
                     draw_count: 2,
+                    draw_count_checked: false,
                     discard_required: 0,
                     judged_cards: FixedVec::new(),
                 })));
         }
         TurnStage::End => {
-            reset_turn_scoped_flags(state, seat);
+            if !frame.turn_end_triggered {
+                frame.turn_end_triggered = true;
+                push_trigger_window(state, Timing::TurnEnd, seat, None);
+                push_return_all_qianxun_cards(state);
+                return;
+            }
+            // Handle any remaining Qianxun cards if >32 were stored in a single pile
+            let has_more_qianxun = (0..SEAT_COUNT).any(|s| {
+                state.players[usize::from(s)].alive
+                    && state
+                        .zones
+                        .special_pile_count(Seat(s), SpecialPileKind::Qianxun)
+                        > 0
+            });
+            if has_more_qianxun {
+                push_return_all_qianxun_cards(state);
+                return;
+            }
+            reset_all_turn_scoped_flags(state);
             state.active_phase = None;
             sink.emit(GameEvent::TurnEnded { seat });
             state.stack.pop();
@@ -140,6 +231,7 @@ pub(crate) fn step_turn<S: EventSink>(state: &mut GameState, sink: &mut S) {
                     .push(StackEntry::boundary(Frame::Turn(TurnFrame {
                         seat: next_seat,
                         stage: TurnStage::Start,
+                        turn_end_triggered: false,
                     })));
             }
         }
@@ -161,7 +253,12 @@ pub(crate) fn step_phase<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
     match frame.stage {
         PhaseStage::Enter => {
             state.active_phase = Some(phase);
-            state.players[seat.index()].phase_skill_used_mask = 0;
+            let p = &mut state.players[seat.index()];
+            p.phase_skill_used_mask = 0;
+            p.rende_given_targets_mask = 0;
+            p.rende_given_count = 0;
+            p.rende_virtual_used = false;
+            p.jijiang_locked_in_play = false;
             sink.emit(GameEvent::PhaseStarted { seat, phase });
             frame.stage = PhaseStage::Execute;
             if let Some(slot) = state.stack.last_mut() {
@@ -207,11 +304,21 @@ pub(crate) fn step_phase<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
                 false
             }
             Phase::Draw => {
+                if !frame.draw_count_checked {
+                    frame.draw_count_checked = true;
+                    if let Some(slot) = state.stack.last_mut() {
+                        slot.frame = Frame::Phase(frame);
+                    }
+                    push_trigger_window(state, Timing::PhaseDrawCount, seat, None);
+                    return false;
+                }
                 frame.stage = PhaseStage::Exit;
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::Phase(frame);
                 }
-                push_draw_cards(state, seat, draw_count, sink);
+                if draw_count > 0 {
+                    push_draw_cards(state, seat, draw_count, sink);
+                }
                 false
             }
             Phase::Play => {

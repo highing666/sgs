@@ -103,12 +103,16 @@ fn card_matches_conversion(
     spec: &VirtualConversionSpec,
     card_id: CardId,
 ) -> bool {
+    let hand_banned = state.players[seat.index()].hand_cards_banned_until_turn_end;
     let in_zone = match spec.zone_rule {
-        SourceZoneRule::HandOnly => state.zones.zone_of(card_id) == Zone::Hand(seat),
-        SourceZoneRule::HandOrEquip => matches!(
-            state.zones.zone_of(card_id),
-            Zone::Hand(s) | Zone::EquipmentZone(s, _) if s == seat
-        ),
+        SourceZoneRule::HandOnly => {
+            !hand_banned && state.zones.zone_of(card_id) == Zone::Hand(seat)
+        }
+        SourceZoneRule::HandOrEquip => match state.zones.zone_of(card_id) {
+            Zone::Hand(s) => s == seat && !hand_banned,
+            Zone::EquipmentZone(s, _) => s == seat,
+            _ => false,
+        },
     };
     if !in_zone {
         return false;
@@ -195,6 +199,17 @@ pub(crate) fn validate_response_conversion(
     cards: &[CardId],
     as_card: Option<CardKind>,
 ) -> Result<(), ActionError> {
+    if let Some(res) = crate::engine::skills::validate_general_conversion_response(
+        state,
+        seat,
+        skill_id,
+        respond_kind,
+        required_cards,
+        cards,
+        as_card,
+    ) {
+        return res;
+    }
     let Some(spec) = conversion_spec(skill_id) else {
         return Err(ActionError::InvalidSkillChoice(skill_id));
     };
@@ -271,6 +286,13 @@ pub(crate) fn enumerate_response_conversions(
             _ => {}
         }
     }
+    crate::engine::skills::enumerate_general_conversion_response(
+        state,
+        seat,
+        respond_kind,
+        required_cards,
+        out,
+    );
 }
 
 /// Compute all usable active/conversion skills for `seat` during `Phase::Play`.
@@ -292,6 +314,8 @@ pub(crate) fn compute_usable_skills(state: &GameState, seat: Seat) -> Vec<Usable
             });
         }
     }
+    crate::engine::skills::collect_general_conversion_hints(state, seat, &mut hints);
+    crate::engine::skills::collect_active_skill_hints(state, seat, &mut hints);
     hints
 }
 
@@ -389,6 +413,8 @@ pub(crate) fn enumerate_play_phase_legal_actions(
         }
     }
     enumerate_play_phase_conversions(state, seat, usable_skills, out);
+    crate::engine::skills::enumerate_general_conversion_play(state, seat, out);
+    crate::engine::skills::enumerate_active_skill_actions(state, seat, out);
     out.push(Action::EndPlayPhase);
 }
 
@@ -513,9 +539,11 @@ fn play_spec_for_card(
                 return None;
             }
             let max = if allow_halberd {
-                equip::slash_max_targets(state, actor, play.cards.as_slice()) as u8
+                equip::slash_max_targets(state, actor, play) as u8
             } else {
-                1
+                1u8.saturating_add(crate::engine::skills::slash_extra_targets(
+                    state, actor, play,
+                ))
             };
             Some(TargetRule::Explicit {
                 min: 1,
@@ -593,7 +621,9 @@ fn play_spec_has_legal_play(
 /// (preserves exact `Hand` order).
 pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<PlayableCardHint> {
     let mut hints = Vec::new();
-    if !state.players[seat.index()].alive {
+    if !state.players[seat.index()].alive
+        || state.players[seat.index()].hand_cards_banned_until_turn_end
+    {
         return hints;
     }
 
@@ -716,6 +746,11 @@ pub(crate) fn validate_play_phase_use_card(
     skill_id: Option<SkillId>,
 ) -> Result<(), ActionError> {
     let (play, allow_halberd) = if let Some(sid) = skill_id {
+        if let Some(res) = crate::engine::skills::validate_general_conversion_use(
+            state, actor, sid, cards, targets, as_card, recast,
+        ) {
+            return res;
+        }
         if recast {
             return Err(ActionError::InvalidCardSelection(
                 "recast cannot be combined with a conversion skill".into(),
@@ -730,6 +765,11 @@ pub(crate) fn validate_play_phase_use_card(
         let play = validate_conversion_cards(state, actor, spec, cards, as_card)?;
         (play, false)
     } else {
+        if state.players[actor.index()].hand_cards_banned_until_turn_end {
+            return Err(ActionError::InvalidCardSelection(
+                "hand cards are banned until TurnEnd".into(),
+            ));
+        }
         if cards.len() != 1 {
             return Err(ActionError::CardCountOutOfRange {
                 min: 1,
@@ -860,7 +900,7 @@ pub(crate) fn validate_play_phase_use_card(
     }
 }
 
-/// Unified validation for `Action::UseActiveSkill` in `Phase::Play` (delegates conversion skills).
+/// Unified validation for `Action::UseActiveSkill` in `Phase::Play`.
 pub(crate) fn validate_play_phase_active_skill(
     state: &GameState,
     actor: Seat,
@@ -869,6 +909,11 @@ pub(crate) fn validate_play_phase_active_skill(
     targets: &[Seat],
     option: Option<u8>,
 ) -> Result<(), ActionError> {
+    if let Some(res) =
+        crate::engine::skills::validate_active_skill(state, actor, skill_id, cards, targets, option)
+    {
+        return res;
+    }
     if option.is_some() {
         return Err(ActionError::InvalidSkillChoice(skill_id));
     }
@@ -886,6 +931,30 @@ pub(crate) fn validate_play_phase_active_skill(
     )
 }
 
+/// Apply a validated `Action::UseActiveSkill` in `Phase::Play`.
+pub(crate) fn apply_play_phase_active_skill<S: EventSink>(
+    state: &mut GameState,
+    actor: Seat,
+    skill_id: SkillId,
+    cards: Vec<CardId>,
+    targets: Vec<Seat>,
+    option: Option<u8>,
+    sink: &mut S,
+) {
+    if crate::engine::skills::apply_active_skill(
+        state,
+        actor,
+        skill_id,
+        cards.clone(),
+        targets.clone(),
+        option,
+        sink,
+    ) {
+        return;
+    }
+    apply_play_phase_use_card(state, actor, cards, targets, false, Some(skill_id), sink);
+}
+
 /// Apply a validated `Action::UseCard` or conversion `Action::UseActiveSkill` in `Phase::Play`.
 pub(crate) fn apply_play_phase_use_card<S: EventSink>(
     state: &mut GameState,
@@ -896,6 +965,19 @@ pub(crate) fn apply_play_phase_use_card<S: EventSink>(
     skill_id: Option<SkillId>,
     sink: &mut S,
 ) {
+    if let Some(sid) = skill_id
+        && crate::engine::skills::apply_general_conversion_use(
+            state,
+            actor,
+            sid,
+            cards.clone(),
+            targets.clone(),
+            recast,
+            sink,
+        )
+    {
+        return;
+    }
     let play = if let Some(sid) = skill_id {
         let Some(spec) = conversion_spec(sid) else {
             return;

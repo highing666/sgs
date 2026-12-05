@@ -1,12 +1,12 @@
-use crate::deck::card_def;
+use crate::deck::{card_def, general_def};
 use crate::engine::equip::equip_skill_id;
 #[cfg(any(test, feature = "test-hooks"))]
-use crate::engine::judge::{can_seat_retrial, eligible_retrial_cards, push_retrial_select};
+use crate::engine::judge::{can_seat_retrial, has_eligible_retrial_card, push_retrial_select};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{PromptKind, SkillSource, TriggerSkillOption};
-use crate::skills::{SkillBucket, SkillId, Timing, skill_meta};
+use crate::skills::{SkillBucket, SkillId, Timing, limited_skill_bit, skill_meta};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::state::RetrialMode;
 use crate::state::{
@@ -15,7 +15,8 @@ use crate::state::{
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::state::{DeathFrame, JudgeFrame};
 use crate::types::{
-    CardId, CardKind, DamageElement, EquipSlot, FixedVec, MoveReason, SEAT_COUNT, Seat, Zone,
+    CardId, CardKind, DamageElement, EquipSlot, FixedVec, Kingdom, MoveReason, Role, SEAT_COUNT,
+    Seat, Zone,
 };
 
 /// Push a `TriggerWindowFrame` bound to the current top frame on `state.stack`.
@@ -52,6 +53,7 @@ pub(crate) fn push_trigger_window_for(
             bucket_idx: 0,
             seat_offset: 0,
             resolved_mask: 0,
+            repeat_count: 0,
             move_batch_idx,
             subject_frame_idx,
         })));
@@ -128,9 +130,15 @@ fn subject_judge_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Opti
 }
 
 /// Collect matching active skills for `(seat, timing, bucket)` that have not yet been resolved
-/// in this `(bucket, seat)` scan. Dynamically queries both `extra_skills` (indices 0..4) and
-/// currently equipped items in `EquipmentZone` (indices 4..8).
-/// Respects `skills_sealed_until_turn_end` (seals non-locked General skills only).
+/// in this `(bucket, seat)` scan:
+/// - slots `0..4`: static `GENERALS[i].skills` (when `general_skills_enabled(seat) && general_picked`)
+/// - slots `4..8`: `player.extra_skills`
+/// - slots `8..12`: `EquipmentZone` slots
+/// - slot `12`: `SilverLion` lost-equip in `AfterCardsMove`
+/// - slot `13`: cross-seat Lord trigger (`Songwei` for other Wei seats)
+///
+/// Respects `Role::Lord` for `is_lord`, `limited_used_mask` for `is_limited`, and
+/// `skills_sealed_until_turn_end` (seals non-locked General skills only).
 fn collect_matching_skills(
     state: &GameState,
     seat: Seat,
@@ -146,7 +154,7 @@ fn collect_matching_skills(
         return out;
     }
 
-    let mut try_add = |slot_idx: usize, skill_id: SkillId| {
+    let mut try_add = |slot_idx: usize, skill_id: SkillId, check_lord_owner: bool| {
         if slot_idx >= 16 || (resolved_mask & (1u16 << slot_idx)) != 0 {
             return;
         }
@@ -154,7 +162,17 @@ fn collect_matching_skills(
         if meta.bucket != bucket || !meta.timings.contains(timing) {
             return;
         }
-        if player.skills_sealed_until_turn_end
+        if check_lord_owner && meta.is_lord && player.role != Role::Lord {
+            return;
+        }
+        if meta.is_limited
+            && let Some(bit) = limited_skill_bit(skill_id)
+            && (player.limited_used_mask & bit) != 0
+        {
+            return;
+        }
+        if check_lord_owner
+            && player.skills_sealed_until_turn_end
             && meta.bucket == SkillBucket::General
             && !meta.is_locked
         {
@@ -173,8 +191,26 @@ fn collect_matching_skills(
         let _ = out.try_push((slot_idx, skill_id));
     };
 
-    for (slot_idx, &skill_id) in player.extra_skills.iter().enumerate() {
-        try_add(slot_idx, skill_id);
+    if state.general_skills_enabled(seat) && player.general_picked {
+        for (idx, &skill_id) in general_def(player.general).skills.iter().enumerate() {
+            if idx < 4 {
+                try_add(idx, skill_id, true);
+            }
+        }
+    }
+
+    for (idx, &skill_id) in player.extra_skills.iter().enumerate() {
+        try_add(4 + idx, skill_id, true);
+    }
+
+    if bucket == SkillBucket::General
+        && timing == Timing::JudgeResolved
+        && player.kingdom == Kingdom::Wei
+        && let Some(lord_seat) =
+            crate::engine::skills::find_lord_with_skill(state, SkillId::Songwei)
+        && lord_seat != seat
+    {
+        try_add(13, SkillId::Songwei, false);
     }
 
     if bucket == SkillBucket::Equipment {
@@ -182,7 +218,7 @@ fn collect_matching_skills(
             if let Some(card_id) = state.zones.equip(seat, slot)
                 && let Some(skill_id) = equip_skill_id(card_def(card_id).kind)
             {
-                try_add(4 + slot.index(), skill_id);
+                try_add(8 + slot.index(), skill_id, true);
             }
         }
         // SilverLion leaves EquipmentZone before AfterCardsMove fires, so detect it from the move batch.
@@ -197,7 +233,7 @@ fn collect_matching_skills(
                         && e.to != Zone::EquipmentZone(seat, EquipSlot::Armor)
                 })
         {
-            try_add(8, SkillId::SilverLion);
+            try_add(12, SkillId::SilverLion, true);
         }
     }
 
@@ -332,7 +368,7 @@ fn skill_condition_met(
         (SkillId::HookOptionalRetrialDiscard | SkillId::HookOptionalRetrialSwap, _) => {
             subject_judge_frame(state, subject_frame_idx).is_some()
                 && can_seat_retrial(state, seat)
-                && !eligible_retrial_cards(state, seat, false).is_empty()
+                && has_eligible_retrial_card(state, seat, false, false)
         }
         #[cfg(any(test, feature = "test-hooks"))]
         (SkillId::HookOptionalJudgeResolvedCapture, _) => {
@@ -342,7 +378,14 @@ fn skill_condition_met(
                         .is_some_and(|c| state.zones.zone_of(c) == Zone::ProcessingZone)
             })
         }
-        _ => false,
+        _ => crate::engine::skills::trigger_condition_met(
+            state,
+            seat,
+            skill_id,
+            timing,
+            move_batch_idx,
+            subject_frame_idx,
+        ),
     }
 }
 
@@ -512,11 +555,11 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
         }
         #[cfg(any(test, feature = "test-hooks"))]
         SkillId::HookOptionalRetrialDiscard => {
-            push_retrial_select(state, seat, RetrialMode::ReplaceToDiscard, false);
+            push_retrial_select(state, seat, RetrialMode::ReplaceToDiscard, false, false);
         }
         #[cfg(any(test, feature = "test-hooks"))]
         SkillId::HookOptionalRetrialSwap => {
-            push_retrial_select(state, seat, RetrialMode::ReplaceAndObtainOld, false);
+            push_retrial_select(state, seat, RetrialMode::ReplaceAndObtainOld, false, false);
         }
         #[cfg(any(test, feature = "test-hooks"))]
         SkillId::HookOptionalJudgeResolvedCapture => {
@@ -532,16 +575,54 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
                 );
             }
         }
-        _ => {}
+        _ => {
+            crate::engine::skills::execute_trigger_skill(
+                state,
+                seat,
+                skill_id,
+                timing,
+                move_batch_idx,
+                subject_frame_idx,
+                sink,
+            );
+        }
     }
 }
 
 fn advance_cursor(frame: &mut TriggerWindowFrame) {
     frame.resolved_mask = 0;
+    frame.repeat_count = 0;
     frame.seat_offset += 1;
     if frame.seat_offset >= SEAT_COUNT {
         frame.seat_offset = 0;
         frame.bucket_idx += 1;
+    }
+}
+
+fn mark_trigger_slot_used(
+    state: &GameState,
+    frame: &mut TriggerWindowFrame,
+    seat: Seat,
+    slot_idx: usize,
+    skill_id: SkillId,
+) {
+    let max_repeats = crate::engine::skills::trigger_max_repeats(
+        state,
+        seat,
+        skill_id,
+        frame.timing,
+        frame.move_batch_idx,
+        frame.subject_frame_idx,
+    )
+    .max(1);
+    if max_repeats <= 1 {
+        frame.resolved_mask |= 1u16 << slot_idx;
+    } else {
+        frame.repeat_count = frame.repeat_count.saturating_add(1);
+        if frame.repeat_count >= max_repeats {
+            frame.resolved_mask |= 1u16 << slot_idx;
+            frame.repeat_count = 0;
+        }
     }
 }
 
@@ -563,6 +644,7 @@ pub(crate) fn step_trigger_window<S: EventSink>(state: &mut GameState, sink: &mu
             frame.bucket_idx = 0;
             frame.seat_offset = 0;
             frame.resolved_mask = 0;
+            frame.repeat_count = 0;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::TriggerWindow(frame);
             }
@@ -604,7 +686,7 @@ pub(crate) fn step_trigger_window<S: EventSink>(state: &mut GameState, sink: &mu
                 if let Some(&(slot_idx, locked_skill)) =
                     matching.iter().find(|&&(_, sid)| skill_meta(sid).is_locked)
                 {
-                    frame.resolved_mask |= 1u16 << slot_idx;
+                    mark_trigger_slot_used(state, &mut frame, seat, slot_idx, locked_skill);
                     if let Some(slot) = state.stack.last_mut() {
                         slot.frame = Frame::TriggerWindow(frame);
                     }
@@ -732,7 +814,7 @@ pub(crate) fn apply_trigger_choice<S: EventSink>(
                 subject_frame_idx,
             );
             if let Some(&(slot_idx, _)) = matching.iter().find(|&&(_, sid)| sid == skill_id) {
-                frame.resolved_mask |= 1u16 << slot_idx;
+                mark_trigger_slot_used(state, &mut frame, seat, slot_idx, skill_id);
             }
             frame.stage = TriggerStage::MainScan;
             if let Some(slot) = state.stack.last_mut() {
@@ -786,6 +868,8 @@ mod tests {
             dodged: false,
             cancel_current_target: false,
             offset_checked: false,
+            cannot_jink: false,
+            target_transferred: false,
         })));
         let outer_slash_idx = state.stack.len() - 1;
 
@@ -814,6 +898,8 @@ mod tests {
                 target: Seat(0),
                 kind: crate::state::BasicEffectKind::Heal { amount: 1 },
                 cards: peach_cards,
+                card_play: CardPlay::from_physical(peach_card),
+                from_hand: true,
             },
         )));
         push_trigger_window(state, Timing::CardUsing, Seat(0), None);

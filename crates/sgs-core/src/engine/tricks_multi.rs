@@ -82,6 +82,8 @@ pub fn apply_iron_chain_recast<S: EventSink>(
             target: actor,
             kind: BasicEffectKind::Draw { count: 1 },
             cards: FixedVec::new(),
+            card_play: CardPlay::default(),
+            from_hand: false,
         })));
     push_move_cards(
         state,
@@ -113,6 +115,7 @@ pub fn push_multi_trick<S: EventSink>(
         targets: ordered.as_slice().to_vec(),
     });
 
+    let initial_target_count = ordered.len() as u8;
     state
         .stack
         .push(StackEntry::new(Frame::MultiTrick(MultiTrickFrame {
@@ -120,9 +123,11 @@ pub fn push_multi_trick<S: EventSink>(
             card_play,
             targets: ordered,
             target_idx: 0,
+            initial_target_count,
             stage: MultiTrickStage::MoveToProcessing,
             current_target_nullified: false,
             cancel_current_target: false,
+            before_effect_checked: false,
             amazing_grace_pool: FixedVec::new(),
         })));
 
@@ -216,6 +221,14 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
 
     match frame.stage {
         MultiTrickStage::MoveToProcessing => {
+            frame.stage = MultiTrickStage::TargetSpecified;
+            if let Some(slot) = state.stack.last_mut() {
+                slot.frame = Frame::MultiTrick(frame);
+            }
+            push_trigger_window(state, Timing::CardUsing, state.active_turn_seat, None);
+            false
+        }
+        MultiTrickStage::TargetSpecified => {
             frame.stage = if frame.card_play.kind == CardKind::AmazingGrace {
                 MultiTrickStage::RevealAmazingGrace
             } else {
@@ -224,7 +237,7 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::MultiTrick(frame);
             }
-            push_trigger_window(state, Timing::CardUsing, state.active_turn_seat, None);
+            push_trigger_window(state, Timing::TargetSpecified, state.active_turn_seat, None);
             false
         }
         MultiTrickStage::RevealAmazingGrace => {
@@ -277,6 +290,7 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
 
             frame.current_target_nullified = false;
             frame.cancel_current_target = false;
+            frame.before_effect_checked = false;
             frame.stage = MultiTrickStage::Nullify;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::MultiTrick(frame);
@@ -316,6 +330,20 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
                 return false;
             }
 
+            if !frame.before_effect_checked {
+                frame.before_effect_checked = true;
+                if let Some(slot) = state.stack.last_mut() {
+                    slot.frame = Frame::MultiTrick(frame);
+                }
+                push_trigger_window(
+                    state,
+                    Timing::BeforeTrickEffect,
+                    state.active_turn_seat,
+                    None,
+                );
+                return false;
+            }
+
             match frame.card_play.kind {
                 CardKind::SavageAssault | CardKind::ArcheryAttack => {
                     if let Some(armor_skill) =
@@ -348,6 +376,7 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
                             target_seat: Some(target),
                             ignore_armor: false,
                             auto_consume: true,
+                            allow_lord_chain: true,
                         },
                     );
                     false

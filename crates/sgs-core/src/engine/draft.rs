@@ -75,6 +75,7 @@ pub(crate) fn init_new_match(config: MatchConfig, seed: u64) -> GameState {
         pending: PendingDecision::default(),
         pending_blind_map: FixedVec::new(),
         draft_picks: [GeneralId(0); SEAT_COUNT as usize],
+        general_skills_enabled_mask: 0xFF,
     }
 }
 
@@ -272,5 +273,6 @@ fn finalize_draft<S: EventSink>(state: &mut GameState, sink: &mut S) {
         .push(StackEntry::boundary(Frame::Turn(TurnFrame {
             seat: Seat::LORD,
             stage: TurnStage::Start,
+            turn_end_triggered: false,
         })));
 }
