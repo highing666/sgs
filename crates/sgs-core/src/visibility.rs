@@ -8,9 +8,7 @@ use rand_core::RngCore;
 use crate::protocol::ViewerScope;
 use crate::rng::shuffle_slice;
 use crate::state::{CardZones, GameState};
-use crate::types::{
-    CARD_COUNT, CardId, FixedVec, HiddenHandSlot, MatchStatus, Seat, SpecialPileKind, Zone,
-};
+use crate::types::{CARD_COUNT, CardId, FixedVec, MatchStatus, Seat, SpecialPileKind, Zone};
 
 #[inline]
 pub(crate) fn viewer_seat(viewer: ViewerScope) -> Option<Seat> {
@@ -79,14 +77,14 @@ pub(crate) fn can_see_card(state: &GameState, viewer: ViewerScope, card_id: Card
     }
 }
 
-/// Deterministically shuffle `target`'s hand into `out_map` using `rng` and return opaque
-/// `HiddenHandSlot(0..len)` indices.
+/// Deterministically shuffle `target`'s hand into `out_map` using `rng` without heap allocation,
+/// returning the number of opaque blind-pick slots written (`0..len`).
 pub(crate) fn shuffle_blind_hand_slots<R: RngCore>(
     zones: &CardZones,
     target: Seat,
     rng: &mut R,
     out_map: &mut FixedVec<CardId, CARD_COUNT>,
-) -> Vec<HiddenHandSlot> {
+) -> usize {
     out_map.clear();
     let hand = zones.hand(target);
     let len = hand.len();
@@ -96,5 +94,5 @@ pub(crate) fn shuffle_blind_hand_slots<R: RngCore>(
     for &card_id in &shuffled[..len] {
         out_map.push(card_id);
     }
-    (0..len).map(|i| HiddenHandSlot(i as u8)).collect()
+    len
 }

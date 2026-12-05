@@ -148,8 +148,8 @@ pub(crate) fn draft_prompt(frame: &DraftFrame) -> PromptKind {
 
 pub(crate) fn draft_prompt_label(frame: &DraftFrame) -> &'static str {
     match frame.stage {
-        DraftStage::LordPick => "draft_lord",
-        DraftStage::OthersPick { .. } => "draft_other",
+        DraftStage::LordPick => "DraftLord",
+        DraftStage::OthersPick { .. } => "DraftOther",
     }
 }
 

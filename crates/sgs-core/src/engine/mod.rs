@@ -26,7 +26,7 @@ use crate::types::{
     CardId, CardKind, CardMask, CardPlay, EquipSlot, GeneralId, HiddenHandSlot, MatchResult,
     MatchStatus, MoveReason, Phase, Seat, SpecialPileKind, Zone,
 };
-use crate::view::{build_blind_hand_slots, current_prompt, resolve_blind_hand_slot};
+use crate::view::{current_prompt, populate_blind_hand_map, resolve_blind_hand_slot};
 
 /// Canonical slice of all three physical Slash card kinds (shared across prompt construction & validation).
 pub(crate) const SLASH_CARD_KINDS: [CardKind; 3] =
@@ -104,7 +104,7 @@ pub(crate) fn deliver_return_to_parent<S: EventSink>(
                 state.stack.as_slice()[parent_idx].frame,
                 Frame::RequestCard(_)
             ) {
-                request_card::on_request_card_eight_diagram(state, succeeded, sink);
+                request_card::on_request_card_eight_diagram(state, parent_idx, succeeded, sink);
             }
         }
         FrameReturn::AxeForcedHit => {
@@ -118,11 +118,13 @@ pub(crate) fn deliver_return_to_parent<S: EventSink>(
                     combat::on_slash_card_response(slash, response);
                 }
             }
-            Frame::MultiTrick(_) => tricks_multi::on_multi_trick_card_response(state, response),
-            Frame::SingleTrick(_) => {
-                tricks_single::on_single_trick_card_response(state, response, sink);
+            Frame::MultiTrick(_) => {
+                tricks_multi::on_multi_trick_card_response(state, parent_idx, response);
             }
-            Frame::Blade(_) => equip::on_blade_card_response(state, response, sink),
+            Frame::SingleTrick(_) => {
+                tricks_single::on_single_trick_card_response(state, parent_idx, response, sink);
+            }
+            Frame::Blade(_) => equip::on_blade_card_response(state, parent_idx, response, sink),
             _ => {}
         },
         FrameReturn::Pindian(_) => {}
@@ -130,71 +132,83 @@ pub(crate) fn deliver_return_to_parent<S: EventSink>(
 }
 pub(crate) use card_play::{compute_playable_cards, compute_usable_skills};
 
-/// Request parameters for pushing a zero-leakage blind-pick `ChooseZoneCard` continuation frame.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ChooseZoneRequest {
-    pub chooser: Seat,
-    pub target: Seat,
-    pub allow_hand: bool,
-    pub allow_equip: bool,
-    pub allow_judge: bool,
-    pub equip_slot_mask: u8,
-    pub reason: ChooseZoneReason,
-    pub destination: Zone,
-    pub move_reason: MoveReason,
-}
+#[cfg(feature = "test-hooks")]
+pub use self::internal_primitives::{
+    ChooseZoneRequest, interrupt_to_boundary, push_choose_zone_card,
+};
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use self::internal_primitives::{ChooseZoneRequest, push_choose_zone_card};
 
-impl ChooseZoneRequest {
-    /// Construct a request with `equip_slot_mask = EQUIP_SLOT_ALL_MASK` and `reason = ChooseZoneReason::SkillPick`.
-    pub const fn new(
-        chooser: Seat,
-        target: Seat,
-        destination: Zone,
-        move_reason: MoveReason,
-    ) -> Self {
-        Self {
-            chooser,
-            target,
-            allow_hand: false,
-            allow_equip: false,
-            allow_judge: false,
-            equip_slot_mask: EQUIP_SLOT_ALL_MASK,
-            reason: ChooseZoneReason::SkillPick,
-            destination,
-            move_reason,
+mod internal_primitives {
+    use super::*;
+
+    /// Request parameters for pushing a zero-leakage blind-pick `ChooseZoneCard` continuation frame.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct ChooseZoneRequest {
+        pub chooser: Seat,
+        pub target: Seat,
+        pub allow_hand: bool,
+        pub allow_equip: bool,
+        pub allow_judge: bool,
+        pub equip_slot_mask: u8,
+        pub reason: ChooseZoneReason,
+        pub destination: Zone,
+        pub move_reason: MoveReason,
+    }
+
+    impl ChooseZoneRequest {
+        /// Construct a request with `equip_slot_mask = EQUIP_SLOT_ALL_MASK` and `reason = ChooseZoneReason::SkillPick`.
+        pub const fn new(
+            chooser: Seat,
+            target: Seat,
+            destination: Zone,
+            move_reason: MoveReason,
+        ) -> Self {
+            Self {
+                chooser,
+                target,
+                allow_hand: false,
+                allow_equip: false,
+                allow_judge: false,
+                equip_slot_mask: EQUIP_SLOT_ALL_MASK,
+                reason: ChooseZoneReason::SkillPick,
+                destination,
+                move_reason,
+            }
         }
     }
-}
 
-/// Push a zero-leakage blind-pick `ChooseZoneCard` continuation frame onto the stack.
-/// Shared primitive for Snatch (#24), Dismantlement (#24), IceSword (#27), KylinBow (#27), etc.
-pub fn push_choose_zone_card(state: &mut GameState, req: ChooseZoneRequest) {
-    state.stack.push(StackEntry::new(Frame::ChooseZoneCard(
-        ChooseZoneCardFrame {
-            chooser: req.chooser,
-            target: req.target,
-            allow_hand: req.allow_hand,
-            allow_equip: req.allow_equip,
-            allow_judge: req.allow_judge,
-            equip_slot_mask: req.equip_slot_mask,
-            reason: req.reason,
-            destination: req.destination,
-            move_reason: req.move_reason,
-            stage: ChooseZoneStage::Prompt,
-            picked_card: None,
-        },
-    )));
-}
+    /// Push a zero-leakage blind-pick `ChooseZoneCard` continuation frame onto the stack.
+    /// Shared primitive for Snatch (#24), Dismantlement (#24), IceSword (#27), KylinBow (#27), etc.
+    pub fn push_choose_zone_card(state: &mut GameState, req: ChooseZoneRequest) {
+        state.stack.push(StackEntry::new(Frame::ChooseZoneCard(
+            ChooseZoneCardFrame {
+                chooser: req.chooser,
+                target: req.target,
+                allow_hand: req.allow_hand,
+                allow_equip: req.allow_equip,
+                allow_judge: req.allow_judge,
+                equip_slot_mask: req.equip_slot_mask,
+                reason: req.reason,
+                destination: req.destination,
+                move_reason: req.move_reason,
+                stage: ChooseZoneStage::Prompt,
+                picked_card: None,
+            },
+        )));
+    }
 
-/// Mark frames from stack top down to (and including) the nearest boundary frame as `interrupted`
-/// so `step_until_decision` unwinds them strictly LIFO executing each frame's `Cleanup` without panic.
-pub fn interrupt_to_boundary(state: &mut GameState) {
-    state.clear_decision();
-    state.pending_blind_map.clear();
-    for entry in state.stack.iter_mut().rev() {
-        entry.interrupted = true;
-        if entry.is_boundary {
-            break;
+    /// Mark frames from stack top down to (and including) the nearest boundary frame as `interrupted`
+    /// so `step_until_decision` unwinds them strictly LIFO executing each frame's `Cleanup` without panic.
+    #[cfg(feature = "test-hooks")]
+    pub fn interrupt_to_boundary(state: &mut GameState) {
+        state.clear_decision();
+        state.pending_blind_map.clear();
+        for entry in state.stack.iter_mut().rev() {
+            entry.interrupted = true;
+            if entry.is_boundary {
+                break;
+            }
         }
     }
 }
@@ -389,7 +403,7 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
             frame.allow_judge = allow_judge;
 
             if allow_hand {
-                let _ = build_blind_hand_slots(state, target);
+                populate_blind_hand_map(state, target);
             } else {
                 state.pending_blind_map.clear();
             }
@@ -474,14 +488,14 @@ pub(crate) fn active_prompt_label(state: &GameState) -> Option<&'static str> {
         Frame::Draft(f) => Some(draft::draft_prompt_label(f)),
         Frame::Phase(f) => turn::phase_prompt_label(f),
         Frame::TriggerWindow(f) if f.stage == TriggerStage::AwaitChoice => {
-            Some("choose_trigger_skill")
+            Some("ChooseTriggerSkill")
         }
-        Frame::ChooseZoneCard(_) => Some("choose_zone_card"),
-        Frame::Dying(_) | Frame::Nullify(_) | Frame::RequestCard(_) => Some("respond_card"),
-        Frame::Retrial(_) | Frame::Pindian(_) => Some("select_cards"),
+        Frame::ChooseZoneCard(_) => Some("ChooseZoneCard"),
+        Frame::Dying(_) | Frame::Nullify(_) | Frame::RequestCard(_) => Some("RespondCard"),
+        Frame::Retrial(_) | Frame::Pindian(_) => Some("SelectCards"),
         Frame::MultiTrick(f) => tricks_multi::multi_trick_prompt_label(f),
         Frame::SingleTrick(f) => tricks_single::single_trick_prompt_label(f),
-        Frame::EightDiagram(_) | Frame::Blade(_) => Some("choose_trigger_skill"),
+        Frame::EightDiagram(_) | Frame::Blade(_) => Some("ChooseTriggerSkill"),
         Frame::DoubleSwords(f) => Some(equip::double_swords_prompt_label(f)),
         Frame::Axe(f) => Some(equip::axe_prompt_label(f)),
         _ => None,
@@ -745,20 +759,23 @@ fn validate_draft_pick_with(action: &Action, candidates: &[GeneralId]) -> Result
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_respond_card_with(
-    state: &GameState,
-    seat: Seat,
-    action: &Action,
+struct RespondCardRule<'a> {
     respond_kind: RespondKind,
-    required_cards: &[CardKind],
+    required_cards: &'a [CardKind],
     min_count: u8,
     max_count: u8,
     allow_pass: bool,
     dying_allow_alcohol: Option<bool>,
+}
+
+fn validate_respond_card_with(
+    state: &GameState,
+    seat: Seat,
+    action: &Action,
+    rule: RespondCardRule<'_>,
 ) -> Result<(), ActionError> {
     match action {
-        Action::Pass if allow_pass => Ok(()),
+        Action::Pass if rule.allow_pass => Ok(()),
         Action::Pass => Err(ActionError::PassNotAllowed),
         Action::SubmitResponse {
             cards,
@@ -770,17 +787,17 @@ fn validate_respond_card_with(
                     state,
                     seat,
                     sid,
-                    respond_kind,
-                    required_cards,
+                    rule.respond_kind,
+                    rule.required_cards,
                     cards,
                     *as_card,
                 );
             }
             let len = cards.len();
-            if len < usize::from(min_count) || len > usize::from(max_count) {
+            if len < usize::from(rule.min_count) || len > usize::from(rule.max_count) {
                 return Err(ActionError::CardCountOutOfRange {
-                    min: min_count,
-                    max: max_count,
+                    min: rule.min_count,
+                    max: rule.max_count,
                     actual: len as u8,
                 });
             }
@@ -802,12 +819,13 @@ fn validate_respond_card_with(
                     def.kind
                 )));
             }
-            if !required_cards.contains(&effective_kind) {
+            if !rule.required_cards.contains(&effective_kind) {
                 return Err(ActionError::InvalidCardSelection(format!(
-                    "card {effective_kind:?} does not match required {required_cards:?}"
+                    "card {effective_kind:?} does not match required {:?}",
+                    rule.required_cards
                 )));
             }
-            if let Some(allow_alcohol) = dying_allow_alcohol
+            if let Some(allow_alcohol) = rule.dying_allow_alcohol
                 && effective_kind == CardKind::Alcohol
                 && !allow_alcohol
             {
@@ -817,6 +835,69 @@ fn validate_respond_card_with(
             }
             Ok(())
         }
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+struct ZonePickRule {
+    target: Seat,
+    allow_hand: bool,
+    allow_equip: bool,
+    allow_judge: bool,
+}
+
+fn validate_pick_zone_card_with(
+    state: &GameState,
+    action: &Action,
+    rule: ZonePickRule,
+    is_hand_slot_allowed: impl Fn(HiddenHandSlot) -> bool,
+    is_equip_allowed: impl Fn(EquipSlot, CardId) -> bool,
+) -> Result<(), ActionError> {
+    match action {
+        Action::PickZoneCard { pick } => match pick {
+            ZoneCardPick::Hand { slot } => {
+                if !rule.allow_hand {
+                    return Err(ActionError::InvalidZonePick("hand pick not allowed".into()));
+                }
+                if !is_hand_slot_allowed(*slot) || resolve_blind_hand_slot(state, *slot).is_none() {
+                    return Err(ActionError::InvalidZonePick(format!(
+                        "invalid hidden hand slot {slot:?}"
+                    )));
+                }
+                Ok(())
+            }
+            ZoneCardPick::Equip { slot } => {
+                if !rule.allow_equip {
+                    return Err(ActionError::InvalidZonePick(
+                        "equip pick not allowed".into(),
+                    ));
+                }
+                let Some(equip_id) = state.zones.equip(rule.target, *slot) else {
+                    return Err(ActionError::InvalidZonePick(format!(
+                        "equip slot {slot:?} is empty"
+                    )));
+                };
+                if !is_equip_allowed(*slot, equip_id) {
+                    return Err(ActionError::InvalidZonePick(format!(
+                        "equip slot {slot:?} is not eligible for this pick"
+                    )));
+                }
+                Ok(())
+            }
+            ZoneCardPick::Judge { index } => {
+                if !rule.allow_judge {
+                    return Err(ActionError::InvalidZonePick(
+                        "judge pick not allowed".into(),
+                    ));
+                }
+                if usize::from(*index) >= state.zones.judge_zone(rule.target).len() {
+                    return Err(ActionError::InvalidZonePick(format!(
+                        "judge index {index} out of bounds"
+                    )));
+                }
+                Ok(())
+            }
+        },
         _ => Err(ActionError::WrongActionForPrompt),
     }
 }
@@ -851,56 +932,21 @@ fn validate_active_frame_action(state: &GameState, action: &Action) -> Result<()
                 triggers::trigger_window_has_option(state, f, sid)
             })
         }
-        Frame::ChooseZoneCard(f) => match action {
-            Action::PickZoneCard { pick } => match pick {
-                ZoneCardPick::Hand { slot } => {
-                    if !f.allow_hand {
-                        return Err(ActionError::InvalidZonePick("hand pick not allowed".into()));
-                    }
-                    if resolve_blind_hand_slot(state, *slot).is_none() {
-                        return Err(ActionError::InvalidZonePick(format!(
-                            "invalid hidden hand slot {slot:?}"
-                        )));
-                    }
-                    Ok(())
-                }
-                ZoneCardPick::Equip { slot } => {
-                    if !f.allow_equip {
-                        return Err(ActionError::InvalidZonePick(
-                            "equip pick not allowed".into(),
-                        ));
-                    }
-                    if state.zones.equip(f.target, *slot).is_none() {
-                        return Err(ActionError::InvalidZonePick(format!(
-                            "equip slot {slot:?} is empty"
-                        )));
-                    }
-                    if (f.equip_slot_mask & (1 << slot.index())) == 0 {
-                        return Err(ActionError::InvalidZonePick(format!(
-                            "equip slot {slot:?} is not eligible for this pick"
-                        )));
-                    }
-                    Ok(())
-                }
-                ZoneCardPick::Judge { index } => {
-                    if !f.allow_judge {
-                        return Err(ActionError::InvalidZonePick(
-                            "judge pick not allowed".into(),
-                        ));
-                    }
-                    if usize::from(*index) >= state.zones.judge_zone(f.target).len() {
-                        return Err(ActionError::InvalidZonePick(format!(
-                            "judge index {index} out of bounds"
-                        )));
-                    }
-                    Ok(())
-                }
+        Frame::ChooseZoneCard(f) => validate_pick_zone_card_with(
+            state,
+            action,
+            ZonePickRule {
+                target: f.target,
+                allow_hand: f.allow_hand,
+                allow_equip: f.allow_equip,
+                allow_judge: f.allow_judge,
             },
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
+            |_| true,
+            |slot, _| (f.equip_slot_mask & (1 << slot.index())) != 0,
+        ),
         Frame::Dying(f) => {
             let allow_alcohol = seat == f.dying_seat;
-            let required: &[CardKind] = if allow_alcohol {
+            let required_cards: &[CardKind] = if allow_alcohol {
                 &[CardKind::Peach, CardKind::Alcohol]
             } else {
                 &[CardKind::Peach]
@@ -909,24 +955,28 @@ fn validate_active_frame_action(state: &GameState, action: &Action) -> Result<()
                 state,
                 seat,
                 action,
-                RespondKind::Use,
-                required,
-                1,
-                1,
-                true,
-                Some(allow_alcohol),
+                RespondCardRule {
+                    respond_kind: RespondKind::Use,
+                    required_cards,
+                    min_count: 1,
+                    max_count: 1,
+                    allow_pass: true,
+                    dying_allow_alcohol: Some(allow_alcohol),
+                },
             )
         }
         Frame::Nullify(_) => validate_respond_card_with(
             state,
             seat,
             action,
-            RespondKind::Use,
-            &[CardKind::Nullification],
-            1,
-            1,
-            true,
-            None,
+            RespondCardRule {
+                respond_kind: RespondKind::Use,
+                required_cards: &[CardKind::Nullification],
+                min_count: 1,
+                max_count: 1,
+                allow_pass: true,
+                dying_allow_alcohol: None,
+            },
         ),
         Frame::Retrial(f) => validate_select_cards_with(action, 1, 1, true, |c| {
             judge::is_retrial_card_eligible(state, f, c)
@@ -956,12 +1006,14 @@ fn validate_active_frame_action(state: &GameState, action: &Action) -> Result<()
             state,
             seat,
             action,
-            f.respond_kind,
-            request_card::required_cards_slice(f.card_kind),
-            1,
-            1,
-            true,
-            None,
+            RespondCardRule {
+                respond_kind: f.respond_kind,
+                required_cards: request_card::required_cards_slice(f.card_kind),
+                min_count: 1,
+                max_count: 1,
+                allow_pass: true,
+                dying_allow_alcohol: None,
+            },
         ),
         Frame::EightDiagram(_) => {
             validate_trigger_skill_with(action, |sid| sid == SkillId::EightDiagram)
@@ -1028,54 +1080,18 @@ pub fn validate_action(
             allow_equip,
             allow_judge,
             ..
-        } => match action {
-            Action::PickZoneCard { pick } => match pick {
-                ZoneCardPick::Hand { slot } => {
-                    if !*allow_hand {
-                        return Err(ActionError::InvalidZonePick("hand pick not allowed".into()));
-                    }
-                    if !hand_slots.contains(slot) || resolve_blind_hand_slot(state, *slot).is_none()
-                    {
-                        return Err(ActionError::InvalidZonePick(format!(
-                            "invalid hidden hand slot {slot:?}"
-                        )));
-                    }
-                    Ok(())
-                }
-                ZoneCardPick::Equip { slot } => {
-                    if !*allow_equip {
-                        return Err(ActionError::InvalidZonePick(
-                            "equip pick not allowed".into(),
-                        ));
-                    }
-                    let Some(equip_id) = state.zones.equip(*target, *slot) else {
-                        return Err(ActionError::InvalidZonePick(format!(
-                            "equip slot {slot:?} is empty"
-                        )));
-                    };
-                    if !equips.iter().any(|cv| cv.id == equip_id) {
-                        return Err(ActionError::InvalidZonePick(format!(
-                            "equip slot {slot:?} is not eligible for this pick"
-                        )));
-                    }
-                    Ok(())
-                }
-                ZoneCardPick::Judge { index } => {
-                    if !*allow_judge {
-                        return Err(ActionError::InvalidZonePick(
-                            "judge pick not allowed".into(),
-                        ));
-                    }
-                    if usize::from(*index) >= state.zones.judge_zone(*target).len() {
-                        return Err(ActionError::InvalidZonePick(format!(
-                            "judge index {index} out of bounds"
-                        )));
-                    }
-                    Ok(())
-                }
+        } => validate_pick_zone_card_with(
+            state,
+            action,
+            ZonePickRule {
+                target: *target,
+                allow_hand: *allow_hand,
+                allow_equip: *allow_equip,
+                allow_judge: *allow_judge,
             },
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
+            |slot| hand_slots.contains(&slot),
+            |_, equip_id| equips.iter().any(|cv| cv.id == equip_id),
+        ),
         PromptKind::ChooseOption { options, .. } => match action {
             Action::SelectOption { option_index } => {
                 if options.iter().any(|o| o.index == *option_index) {
@@ -1101,12 +1117,14 @@ pub fn validate_action(
             state,
             prompt.seat,
             action,
-            *respond_kind,
-            required_cards,
-            *min_count,
-            *max_count,
-            *allow_pass,
-            dying_ctx.as_ref().map(|d| d.allow_alcohol),
+            RespondCardRule {
+                respond_kind: *respond_kind,
+                required_cards,
+                min_count: *min_count,
+                max_count: *max_count,
+                allow_pass: *allow_pass,
+                dying_allow_alcohol: dying_ctx.as_ref().map(|d| d.allow_alcohol),
+            },
         ),
         PromptKind::SelectTargets {
             min_count,
@@ -1226,92 +1244,13 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
             playable_cards,
             usable_skills,
         } => {
-            for hint in playable_cards {
-                if hint.can_recast {
-                    out.push(Action::UseCard {
-                        cards: vec![hint.card_id],
-                        targets: Vec::new(),
-                        as_card: None,
-                        recast: true,
-                        skill_id: None,
-                    });
-                }
-                if hint.min_targets == 0 && hint.max_targets == 0 {
-                    out.push(Action::UseCard {
-                        cards: vec![hint.card_id],
-                        targets: Vec::new(),
-                        as_card: None,
-                        recast: false,
-                        skill_id: None,
-                    });
-                } else if !hint.secondary_targets.is_empty() {
-                    for col in &hint.secondary_targets {
-                        for &victim in &col.valid_slash_targets {
-                            out.push(Action::UseCard {
-                                cards: vec![hint.card_id],
-                                targets: vec![col.weapon_holder, victim],
-                                as_card: None,
-                                recast: false,
-                                skill_id: None,
-                            });
-                        }
-                    }
-                } else if hint.min_targets == 1 && hint.max_targets >= 1 {
-                    for &target in &hint.valid_targets {
-                        out.push(Action::UseCard {
-                            cards: vec![hint.card_id],
-                            targets: vec![target],
-                            as_card: None,
-                            recast: false,
-                            skill_id: None,
-                        });
-                    }
-                    if hint.max_targets >= 2 {
-                        let mut added = 0usize;
-                        'pair_loop: for i in 0..hint.valid_targets.len() {
-                            for j in (i + 1)..hint.valid_targets.len() {
-                                out.push(Action::UseCard {
-                                    cards: vec![hint.card_id],
-                                    targets: vec![hint.valid_targets[i], hint.valid_targets[j]],
-                                    as_card: None,
-                                    recast: false,
-                                    skill_id: None,
-                                });
-                                added += 1;
-                                if added >= 28 {
-                                    break 'pair_loop;
-                                }
-                            }
-                        }
-                    }
-                    if hint.max_targets >= 3 {
-                        let mut added = 0usize;
-                        'triple_loop: for i in 0..hint.valid_targets.len() {
-                            for j in (i + 1)..hint.valid_targets.len() {
-                                for k in (j + 1)..hint.valid_targets.len() {
-                                    out.push(Action::UseCard {
-                                        cards: vec![hint.card_id],
-                                        targets: vec![
-                                            hint.valid_targets[i],
-                                            hint.valid_targets[j],
-                                            hint.valid_targets[k],
-                                        ],
-                                        as_card: None,
-                                        recast: false,
-                                        skill_id: None,
-                                    });
-                                    added += 1;
-                                    if added >= 16 {
-                                        break 'triple_loop;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            card_play::enumerate_play_phase_conversions(state, prompt.seat, usable_skills, out);
-            out.push(Action::EndPlayPhase);
+            card_play::enumerate_play_phase_legal_actions(
+                state,
+                prompt.seat,
+                playable_cards,
+                usable_skills,
+                out,
+            );
         }
         PromptKind::ChooseTriggerSkill { options, .. } => {
             for opt in options {

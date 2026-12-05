@@ -12,13 +12,20 @@ use crate::visibility;
 
 /// Deterministically shuffle `target`'s hidden hand cards using `state.rng`,
 /// persist the slot -> `CardId` mapping on `state.pending_blind_map`, and return
-/// opaque `HiddenHandSlot(0..len)` indices.
-pub fn build_blind_hand_slots(state: &mut GameState, target: Seat) -> Vec<HiddenHandSlot> {
+/// Deterministically populate `state.pending_blind_map` for `target`'s hand without allocating.
+pub(crate) fn populate_blind_hand_map(state: &mut GameState, target: Seat) -> usize {
     let zones = &state.zones;
     let map = &mut state.pending_blind_map;
     state
         .rng
         .with_rng(|rng| visibility::shuffle_blind_hand_slots(zones, target, rng, map))
+}
+
+/// Deterministically shuffle `target`'s hidden hand into `state.pending_blind_map` and return
+/// opaque `HiddenHandSlot(0..len)` indices.
+pub fn build_blind_hand_slots(state: &mut GameState, target: Seat) -> Vec<HiddenHandSlot> {
+    let len = populate_blind_hand_map(state, target);
+    (0..len).map(|i| HiddenHandSlot(i as u8)).collect()
 }
 
 /// Safely resolve an opaque `HiddenHandSlot` submitted in `Action::PickZoneCard`
@@ -166,6 +173,14 @@ pub fn project_view(state: &GameState, viewer: ViewerScope) -> PlayerView {
         }
         _ => None,
     };
+
+    if let (Some(ad), Some(p)) = (&active_decision, &my_prompt) {
+        debug_assert_eq!(
+            ad.prompt_label,
+            p.label(),
+            "active_prompt_label must stay in lockstep with Prompt::label()"
+        );
+    }
 
     let discard_len = state.zones.discard_pile.len();
     let top_start = discard_len.saturating_sub(3);

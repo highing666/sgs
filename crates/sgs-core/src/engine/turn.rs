@@ -300,8 +300,8 @@ pub(crate) fn phase_prompt(state: &GameState, frame: &PhaseFrame) -> Option<Prom
 
 pub(crate) fn phase_prompt_label(frame: &PhaseFrame) -> Option<&'static str> {
     match frame.phase {
-        Phase::Play => Some("play_phase"),
-        Phase::Discard => Some("select_cards"),
+        Phase::Play => Some("PlayPhase"),
+        Phase::Discard => Some("SelectCards"),
         _ => None,
     }
 }

@@ -368,13 +368,14 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
 /// Handle a `RequestCard` (`Slash`) return delivered to an awaiting Duel or Collateral `SingleTrickFrame`.
 pub(crate) fn on_single_trick_card_response<S: EventSink>(
     state: &mut GameState,
+    parent_idx: usize,
     response: Option<CardPlay>,
     sink: &mut S,
 ) {
-    let Some(&top) = state.stack.last() else {
+    let Some(&entry) = state.stack.as_slice().get(parent_idx) else {
         return;
     };
-    let Frame::SingleTrick(mut frame) = top.frame else {
+    let Frame::SingleTrick(mut frame) = entry.frame else {
         return;
     };
 
@@ -386,9 +387,7 @@ pub(crate) fn on_single_trick_card_response<S: EventSink>(
         } => match response {
             None => {
                 frame.stage = SingleTrickStage::Cleanup;
-                if let Some(slot) = state.stack.last_mut() {
-                    slot.frame = Frame::SingleTrick(frame);
-                }
+                state.stack.as_mut_slice()[parent_idx].frame = Frame::SingleTrick(frame);
                 push_damage(
                     state,
                     Some(opponent),
@@ -405,17 +404,13 @@ pub(crate) fn on_single_trick_card_response<S: EventSink>(
                     opponent,
                     slashes_responded: slashes_responded.saturating_add(1),
                 };
-                if let Some(slot) = state.stack.last_mut() {
-                    slot.frame = Frame::SingleTrick(frame);
-                }
+                state.stack.as_mut_slice()[parent_idx].frame = Frame::SingleTrick(frame);
             }
         },
         SingleTrickStage::CollateralAwaitSlash => {
             let armed_seat = frame.target;
             frame.stage = SingleTrickStage::Cleanup;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SingleTrick(frame);
-            }
+            state.stack.as_mut_slice()[parent_idx].frame = Frame::SingleTrick(frame);
             match response {
                 None => transfer_collateral_weapon(state, frame.user, armed_seat),
                 Some(play) => {
@@ -704,7 +699,7 @@ pub(crate) fn single_trick_prompt(
 pub(crate) fn single_trick_prompt_label(frame: &SingleTrickFrame) -> Option<&'static str> {
     match frame.stage {
         SingleTrickStage::FireAttackAwaitShow | SingleTrickStage::FireAttackAwaitDiscard { .. } => {
-            Some("select_cards")
+            Some("SelectCards")
         }
         _ => None,
     }

@@ -220,7 +220,7 @@ pub fn determinize(
         && f.allow_hand
         && hidden_hand_counts[f.target.index()] > 0
     {
-        let _ = visibility::shuffle_blind_hand_slots(
+        visibility::shuffle_blind_hand_slots(
             &out.zones,
             f.target,
             sim_rng,

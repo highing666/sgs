@@ -109,6 +109,7 @@ pub(crate) fn step_request_card<S: EventSink>(state: &mut GameState, sink: &mut 
 /// Handle `FrameReturn::EightDiagram(succeeded)` delivered to an awaiting `RequestCardFrame`.
 pub(crate) fn on_request_card_eight_diagram<S: EventSink>(
     state: &mut GameState,
+    parent_idx: usize,
     succeeded: bool,
     sink: &mut S,
 ) {
@@ -116,12 +117,17 @@ pub(crate) fn on_request_card_eight_diagram<S: EventSink>(
         // Stay on `RequestCardStage::AwaitCard` so the responder may play a physical/virtual Jink.
         return;
     }
-    let Some(entry) = state.stack.pop() else {
+    if !matches!(
+        state.stack.as_slice().get(parent_idx).map(|e| &e.frame),
+        Some(Frame::RequestCard(_))
+    ) {
         return;
-    };
-    let Frame::RequestCard(_) = entry.frame else {
-        return;
-    };
+    }
+    if parent_idx + 1 == state.stack.len() {
+        state.stack.pop();
+    } else {
+        state.stack.as_mut_slice()[parent_idx].interrupted = true;
+    }
     let play = CardPlay::from_virtual(CardKind::Jink, &[], Some(SkillId::EightDiagram));
     deliver_return_to_parent(state, FrameReturn::CardResponse(Some(play)), sink);
 }
@@ -167,15 +173,19 @@ pub(crate) fn apply_request_card<S: EventSink>(
     if frame.auto_consume {
         match frame.respond_kind {
             RespondKind::Use => {
-                let targets = match frame.card_kind {
-                    RequestCardKind::Slash => frame.target_seat.into_iter().collect(),
-                    RequestCardKind::Jink => Vec::new(),
-                };
-                sink.emit_with(|| GameEvent::CardUsed {
-                    seat: responder,
-                    kind: play.kind,
-                    cards: submitted_cards.clone(),
-                    targets,
+                let card_kind = frame.card_kind;
+                let target_seat = frame.target_seat;
+                sink.emit_with(|| {
+                    let targets = match card_kind {
+                        RequestCardKind::Slash => target_seat.into_iter().collect(),
+                        RequestCardKind::Jink => Vec::new(),
+                    };
+                    GameEvent::CardUsed {
+                        seat: responder,
+                        kind: play.kind,
+                        cards: submitted_cards.clone(),
+                        targets,
+                    }
                 });
             }
             RespondKind::Respond | RespondKind::Discard => {

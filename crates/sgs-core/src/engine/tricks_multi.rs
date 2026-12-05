@@ -173,11 +173,15 @@ pub(crate) fn remaining_amazing_grace_cards(state: &GameState) -> Vec<CardId> {
 }
 
 /// Apply a `RequestCard` (`Slash` / `Jink`) return directly to the owning `MultiTrickFrame`.
-pub(crate) fn on_multi_trick_card_response(state: &mut GameState, response: Option<CardPlay>) {
-    let Some(&top) = state.stack.last() else {
+pub(crate) fn on_multi_trick_card_response(
+    state: &mut GameState,
+    parent_idx: usize,
+    response: Option<CardPlay>,
+) {
+    let Some(&entry) = state.stack.as_slice().get(parent_idx) else {
         return;
     };
-    let Frame::MultiTrick(mut frame) = top.frame else {
+    let Frame::MultiTrick(mut frame) = entry.frame else {
         return;
     };
     let target = frame.targets.as_slice()[usize::from(frame.target_idx)];
@@ -186,9 +190,7 @@ pub(crate) fn on_multi_trick_card_response(state: &mut GameState, response: Opti
 
     frame.target_idx = frame.target_idx.saturating_add(1);
     frame.stage = MultiTrickStage::TargetConfirmed;
-    if let Some(slot) = state.stack.last_mut() {
-        slot.frame = Frame::MultiTrick(frame);
-    }
+    state.stack.as_mut_slice()[parent_idx].frame = Frame::MultiTrick(frame);
 
     if response.is_none() && state.players[target.index()].alive {
         push_damage(
@@ -439,7 +441,7 @@ pub(crate) fn multi_trick_prompt(state: &GameState, frame: &MultiTrickFrame) -> 
 
 pub(crate) fn multi_trick_prompt_label(frame: &MultiTrickFrame) -> Option<&'static str> {
     match frame.card_play.kind {
-        CardKind::AmazingGrace => Some("select_cards"),
+        CardKind::AmazingGrace => Some("SelectCards"),
         _ => None,
     }
 }

@@ -374,8 +374,8 @@ pub(crate) fn double_swords_prompt(state: &GameState, frame: &DoubleSwordsFrame)
 
 pub(crate) fn double_swords_prompt_label(frame: &DoubleSwordsFrame) -> &'static str {
     match frame.stage {
-        DoubleSwordsStage::ChooseOption => "choose_option",
-        DoubleSwordsStage::SelectDiscard => "select_cards",
+        DoubleSwordsStage::ChooseOption => "ChooseOption",
+        DoubleSwordsStage::SelectDiscard => "SelectCards",
     }
 }
 
@@ -528,15 +528,21 @@ pub(crate) fn apply_blade_trigger_choice<S: EventSink>(
 /// Handle a `RequestCard` (`Slash`) return delivered to an awaiting `BladeFrame` (preserves `skill_id`!).
 pub(crate) fn on_blade_card_response<S: EventSink>(
     state: &mut GameState,
+    parent_idx: usize,
     response: Option<CardPlay>,
     sink: &mut S,
 ) {
-    let Some(entry) = state.stack.pop() else {
+    let Some(&entry) = state.stack.as_slice().get(parent_idx) else {
         return;
     };
     let Frame::Blade(frame) = entry.frame else {
         return;
     };
+    if parent_idx + 1 == state.stack.len() {
+        state.stack.pop();
+    } else {
+        state.stack.as_mut_slice()[parent_idx].interrupted = true;
+    }
     if let Some(play) = response {
         // Follow-up Slash: does NOT consume PlayPhase slash quota and `is_followup = true`
         // guarantees it NEVER inherits prior Alcohol drunk bonus!
@@ -607,8 +613,8 @@ pub(crate) fn axe_prompt(state: &GameState, frame: &AxeFrame) -> PromptKind {
 
 pub(crate) fn axe_prompt_label(frame: &AxeFrame) -> &'static str {
     match frame.stage {
-        AxeStage::AskTrigger => "choose_trigger_skill",
-        AxeStage::SelectDiscard => "select_cards",
+        AxeStage::AskTrigger => "ChooseTriggerSkill",
+        AxeStage::SelectDiscard => "SelectCards",
     }
 }
 

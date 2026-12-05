@@ -295,8 +295,105 @@ pub(crate) fn compute_usable_skills(state: &GameState, seat: Seat) -> Vec<Usable
     hints
 }
 
+/// Enumerate all bounded legal actions for `PromptKind::PlayPhase` (physical cards,
+/// recasts, virtual-card skill conversions, and `Action::EndPlayPhase`).
+pub(crate) fn enumerate_play_phase_legal_actions(
+    state: &GameState,
+    seat: Seat,
+    playable_cards: &[PlayableCardHint],
+    usable_skills: &[UsableSkillHint],
+    out: &mut Vec<Action>,
+) {
+    for hint in playable_cards {
+        if hint.can_recast {
+            out.push(Action::UseCard {
+                cards: vec![hint.card_id],
+                targets: Vec::new(),
+                as_card: None,
+                recast: true,
+                skill_id: None,
+            });
+        }
+        if hint.min_targets == 0 && hint.max_targets == 0 {
+            out.push(Action::UseCard {
+                cards: vec![hint.card_id],
+                targets: Vec::new(),
+                as_card: None,
+                recast: false,
+                skill_id: None,
+            });
+        } else if !hint.secondary_targets.is_empty() {
+            for col in &hint.secondary_targets {
+                for &victim in &col.valid_slash_targets {
+                    out.push(Action::UseCard {
+                        cards: vec![hint.card_id],
+                        targets: vec![col.weapon_holder, victim],
+                        as_card: None,
+                        recast: false,
+                        skill_id: None,
+                    });
+                }
+            }
+        } else if hint.min_targets == 1 && hint.max_targets >= 1 {
+            for &target in &hint.valid_targets {
+                out.push(Action::UseCard {
+                    cards: vec![hint.card_id],
+                    targets: vec![target],
+                    as_card: None,
+                    recast: false,
+                    skill_id: None,
+                });
+            }
+            if hint.max_targets >= 2 {
+                let mut added = 0usize;
+                'pair_loop: for i in 0..hint.valid_targets.len() {
+                    for j in (i + 1)..hint.valid_targets.len() {
+                        out.push(Action::UseCard {
+                            cards: vec![hint.card_id],
+                            targets: vec![hint.valid_targets[i], hint.valid_targets[j]],
+                            as_card: None,
+                            recast: false,
+                            skill_id: None,
+                        });
+                        added += 1;
+                        if added >= 28 {
+                            break 'pair_loop;
+                        }
+                    }
+                }
+            }
+            if hint.max_targets >= 3 {
+                let mut added = 0usize;
+                'triple_loop: for i in 0..hint.valid_targets.len() {
+                    for j in (i + 1)..hint.valid_targets.len() {
+                        for k in (j + 1)..hint.valid_targets.len() {
+                            out.push(Action::UseCard {
+                                cards: vec![hint.card_id],
+                                targets: vec![
+                                    hint.valid_targets[i],
+                                    hint.valid_targets[j],
+                                    hint.valid_targets[k],
+                                ],
+                                as_card: None,
+                                recast: false,
+                                skill_id: None,
+                            });
+                            added += 1;
+                            if added >= 16 {
+                                break 'triple_loop;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    enumerate_play_phase_conversions(state, seat, usable_skills, out);
+    out.push(Action::EndPlayPhase);
+}
+
 /// Enumerate bounded legal `Action::UseCard` candidates for usable conversion skills in `Phase::Play`.
-pub(crate) fn enumerate_play_phase_conversions(
+fn enumerate_play_phase_conversions(
     state: &GameState,
     seat: Seat,
     usable_skills: &[UsableSkillHint],
@@ -312,19 +409,44 @@ pub(crate) fn enumerate_play_phase_conversions(
             continue;
         }
         let dummy = CardPlay::from_virtual(spec.output_kind, &[], Some(spec.skill_id));
-        let targets: Vec<Seat> = alive_seats_in_order(state, seat)
-            .iter()
-            .copied()
-            .filter(|&t| is_valid_card_target(state, seat, &dummy, t))
-            .collect();
+        let Some(rule) = play_spec_for_card(state, seat, &dummy, false) else {
+            continue;
+        };
+        let target_sets: Vec<Vec<Seat>> = match rule {
+            TargetRule::SelfOnly | TargetRule::AutoAll => {
+                if play_spec_has_legal_play(state, seat, &dummy, false) {
+                    vec![Vec::new()]
+                } else {
+                    Vec::new()
+                }
+            }
+            TargetRule::Explicit { .. } => alive_seats_in_order(state, seat)
+                .iter()
+                .copied()
+                .filter(|&t| is_valid_card_target(state, seat, &dummy, t))
+                .map(|t| vec![t])
+                .collect(),
+            TargetRule::CollateralPair => collateral_target_hints(state, seat, &dummy)
+                .1
+                .into_iter()
+                .flat_map(|col| {
+                    col.valid_slash_targets
+                        .into_iter()
+                        .map(move |victim| vec![col.weapon_holder, victim])
+                })
+                .collect(),
+        };
+        if target_sets.is_empty() {
+            continue;
+        }
         let mut added = 0usize;
         match need {
             1 => {
                 'single: for &c in &pool {
-                    for &target in &targets {
+                    for targets in &target_sets {
                         out.push(Action::UseCard {
                             cards: vec![c],
-                            targets: vec![target],
+                            targets: targets.clone(),
                             as_card: Some(spec.output_kind),
                             recast: false,
                             skill_id: Some(spec.skill_id),
@@ -339,10 +461,10 @@ pub(crate) fn enumerate_play_phase_conversions(
             2 => {
                 'pair: for i in 0..pool.len() {
                     for j in (i + 1)..pool.len() {
-                        for &target in &targets {
+                        for targets in &target_sets {
                             out.push(Action::UseCard {
                                 cards: vec![pool[i], pool[j]],
-                                targets: vec![target],
+                                targets: targets.clone(),
                                 as_card: Some(spec.output_kind),
                                 recast: false,
                                 skill_id: Some(spec.skill_id),
@@ -537,25 +659,8 @@ pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<Playa
                 });
             }
             TargetRule::CollateralPair => {
-                let mut valid_targets = Vec::new();
-                let mut secondary_targets = Vec::new();
-                for &armed in alive_seats_in_order(state, seat).iter() {
-                    if !is_valid_card_target(state, seat, &play, armed) {
-                        continue;
-                    }
-                    let slash_targets: Vec<Seat> = alive_seats_in_order(state, seat)
-                        .iter()
-                        .copied()
-                        .filter(|&victim| in_attack_range(state, armed, victim))
-                        .collect();
-                    if !slash_targets.is_empty() {
-                        valid_targets.push(armed);
-                        secondary_targets.push(CollateralTargetHint {
-                            weapon_holder: armed,
-                            valid_slash_targets: slash_targets,
-                        });
-                    }
-                }
+                let (valid_targets, secondary_targets) =
+                    collateral_target_hints(state, seat, &play);
                 if !secondary_targets.is_empty() {
                     hints.push(PlayableCardHint {
                         card_id,
@@ -571,6 +676,33 @@ pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<Playa
     }
 
     hints
+}
+
+fn collateral_target_hints(
+    state: &GameState,
+    seat: Seat,
+    play: &CardPlay,
+) -> (Vec<Seat>, Vec<CollateralTargetHint>) {
+    let mut valid_targets = Vec::new();
+    let mut secondary_targets = Vec::new();
+    for &armed in alive_seats_in_order(state, seat).iter() {
+        if !is_valid_card_target(state, seat, play, armed) {
+            continue;
+        }
+        let slash_targets: Vec<Seat> = alive_seats_in_order(state, seat)
+            .iter()
+            .copied()
+            .filter(|&victim| in_attack_range(state, armed, victim))
+            .collect();
+        if !slash_targets.is_empty() {
+            valid_targets.push(armed);
+            secondary_targets.push(CollateralTargetHint {
+                weapon_holder: armed,
+                valid_slash_targets: slash_targets,
+            });
+        }
+    }
+    (valid_targets, secondary_targets)
 }
 
 /// Unified validation for `Action::UseCard` in `Phase::Play` (physical cards & `Virtual Card` conversions).
