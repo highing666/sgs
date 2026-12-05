@@ -134,22 +134,19 @@ pub fn push_slash<S: EventSink>(
     })));
 
     let is_virtual = card_play.source_skill.is_some();
-    let moves: Vec<(CardId, Zone, Option<CardKind>)> = card_play
-        .cards
-        .iter()
-        .copied()
-        .filter(|&c| state.zones.zone_of(c) != Zone::ProcessingZone)
-        .map(|c| {
+    let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), 4> = FixedVec::new();
+    for &c in card_play.cards.iter() {
+        if state.zones.zone_of(c) != Zone::ProcessingZone {
             let virtual_as = if is_virtual || card_def(c).kind != card_play.kind {
                 Some(card_play.kind)
             } else {
                 None
             };
-            (c, Zone::ProcessingZone, virtual_as)
-        })
-        .collect();
+            moves.push((c, Zone::ProcessingZone, virtual_as));
+        }
+    }
     if !moves.is_empty() {
-        push_move_cards(state, &moves, MoveReason::Use, Some(user));
+        push_move_cards(state, moves.as_slice(), MoveReason::Use, Some(user));
     }
 }
 

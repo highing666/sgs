@@ -218,10 +218,10 @@ pub(crate) fn apply_request_card<S: EventSink>(
                 kind: BasicEffectKind::CleanupOnly,
                 cards: f_cards,
             })));
-        let moves: Vec<(CardId, Zone, Option<CardKind>)> = submitted_cards
-            .into_iter()
-            .map(|c| (c, Zone::ProcessingZone, virtual_as))
-            .collect();
-        push_move_cards(state, &moves, move_reason, Some(responder));
+        let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), 4> = FixedVec::new();
+        for c in submitted_cards {
+            moves.push((c, Zone::ProcessingZone, virtual_as));
+        }
+        push_move_cards(state, moves.as_slice(), move_reason, Some(responder));
     }
 }

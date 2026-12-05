@@ -5,6 +5,7 @@
 //! is isolated and deterministic.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use sgs_core::{
@@ -14,6 +15,7 @@ use sgs_core::{
 
 struct CountingAlloc;
 
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -95,6 +97,7 @@ fn build_hot_path_state() -> (GameState, CardId, CardId, CardId, CardId) {
 
 #[test]
 fn noop_sink_erases_event_allocations_on_hot_path() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Pure engine stepping from EndPlayPhase through Discard -> End -> next seat
     //    Prepare -> Judge -> Draw -> PlayPhase (without building PlayPhase prompt)
     //    Wait: step_until_decision builds a Prompt at the very end when returning
@@ -262,6 +265,112 @@ fn noop_sink_erases_event_allocations_on_hot_path() {
     let (_, draft_allocs) =
         measure_allocs(|| step_until_decision(&mut draft_state, &mut draft_rec));
     assert!(draft_allocs > 0);
+}
+
+#[test]
+fn noop_sink_erases_event_allocations_on_request_card_apply_action() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Regression guardrail: `apply_action` on `RequestCard` (`RespondKind::Use` for both
+    // `Jink` and `Collateral` `Slash` with `target_seat = Some(...)`) must perform strictly
+    // 0 heap allocations under `NoopSink` (catching any eager `Vec` constructed outside
+    // `sink.emit_with(|| ...)`).
+    let runner = ScenarioBuilder::new(2026_0503)
+        .seat_hp(Seat(0), 4, 4)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hp(Seat(2), 4, 4)
+        .seat_equip(Seat(1), CardSpec::kind(CardKind::ZhugeCrossbow))
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Collateral)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(2), &[CardSpec::kind(CardKind::Jink)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let mut state = *runner.state();
+    let collateral = find_hand_card(&state, Seat(0), CardKind::Collateral);
+    let slash = find_hand_card(&state, Seat(1), CardKind::Slash);
+    let jink = find_hand_card(&state, Seat(2), CardKind::Jink);
+
+    // Drive Collateral -> Nullify passes -> Seat(1) Slash RequestCard (`RespondKind::Use`, `target_seat = Some(Seat(2))`).
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut state,
+        Action::UseCard {
+            cards: vec![collateral],
+            targets: vec![Seat(1), Seat(2)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+    loop {
+        let StepOutcome::NeedDecision(prompt) = step_until_decision(&mut state, &mut NoopSink)
+        else {
+            panic!("expected prompt");
+        };
+        if prompt.seat == Seat(1)
+            && matches!(
+                prompt.kind,
+                PromptKind::RespondCard {
+                    nullify_ctx: None,
+                    ..
+                }
+            )
+        {
+            break;
+        }
+        apply_action(&mut state, Action::Pass, &mut NoopSink).unwrap();
+    }
+
+    // Measure `apply_action` for Seat(1) submitting Slash (`RespondKind::Use` with `target_seat = Some(Seat(2))`).
+    let mut state_rec = state;
+    let submit_slash = Action::SubmitResponse {
+        cards: vec![slash],
+        as_card: None,
+        skill_id: None,
+    };
+    let (res, noop_slash_allocs) =
+        measure_allocs(|| apply_action(&mut state, submit_slash, &mut NoopSink));
+    res.expect("valid Collateral Slash response");
+    assert_eq!(
+        noop_slash_allocs, 0,
+        "apply_action(SubmitResponse Slash) under NoopSink must allocate 0 times, observed {noop_slash_allocs}"
+    );
+
+    let submit_slash_rec = Action::SubmitResponse {
+        cards: vec![slash],
+        as_card: None,
+        skill_id: None,
+    };
+    let mut rec = RecordingSink::new();
+    let (res_rec, rec_slash_allocs) =
+        measure_allocs(|| apply_action(&mut state_rec, submit_slash_rec, &mut rec));
+    res_rec.expect("valid Collateral Slash response (rec)");
+    assert!(
+        rec_slash_allocs > 0 && !rec.events().is_empty(),
+        "RecordingSink should allocate CardUsed event on Collateral Slash response"
+    );
+
+    // Advance to Seat(2)'s Jink RequestCard (`RespondKind::Use`) and assert strictly 0 allocs under NoopSink.
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    let submit_jink = Action::SubmitResponse {
+        cards: vec![jink],
+        as_card: None,
+        skill_id: None,
+    };
+    let (jink_res, noop_jink_allocs) =
+        measure_allocs(|| apply_action(&mut state, submit_jink, &mut NoopSink));
+    jink_res.expect("valid Jink response");
+    assert_eq!(
+        noop_jink_allocs, 0,
+        "apply_action(SubmitResponse Jink) under NoopSink must allocate 0 times, observed {noop_jink_allocs}"
+    );
 }
 
 fn drive_turn<S: sgs_core::EventSink>(
