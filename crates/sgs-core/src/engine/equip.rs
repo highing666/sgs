@@ -733,9 +733,15 @@ pub(crate) fn apply_axe_discard<S: EventSink>(
 // KylinBow (麒麟弓) & IceSword (寒冰剑) Helpers & Continuation Frame
 // =============================================================================
 
-pub(crate) fn seat_has_horse(state: &GameState, seat: Seat) -> bool {
-    state.zones.equip(seat, EquipSlot::OffensiveHorse).is_some()
-        || state.zones.equip(seat, EquipSlot::DefensiveHorse).is_some()
+pub(crate) fn seat_has_discardable_horse(state: &GameState, chooser: Seat, target: Seat) -> bool {
+    [EquipSlot::OffensiveHorse, EquipSlot::DefensiveHorse]
+        .iter()
+        .any(|&slot| {
+            state.zones.equip(target, slot).is_some()
+                && !crate::engine::skills::equip_protected_from_other_discard(
+                    state, chooser, target, slot,
+                )
+        })
 }
 
 pub(crate) fn seat_has_hand_or_equip(state: &GameState, seat: Seat) -> bool {
@@ -743,6 +749,20 @@ pub(crate) fn seat_has_hand_or_equip(state: &GameState, seat: Seat) -> bool {
         || EquipSlot::ALL
             .iter()
             .any(|&slot| state.zones.equip(seat, slot).is_some())
+}
+
+pub(crate) fn seat_has_discardable_hand_or_equip(
+    state: &GameState,
+    chooser: Seat,
+    target: Seat,
+) -> bool {
+    !state.zones.hand(target).is_empty()
+        || EquipSlot::ALL.iter().any(|&slot| {
+            state.zones.equip(target, slot).is_some()
+                && !crate::engine::skills::equip_protected_from_other_discard(
+                    state, chooser, target, slot,
+                )
+        })
 }
 
 pub(crate) fn push_ice_sword(state: &mut GameState, chooser: Seat, target: Seat) {
@@ -766,7 +786,7 @@ pub(crate) fn step_ice_sword(state: &mut GameState) {
     if frame.remaining_discards == 0
         || !state.players[frame.chooser.index()].alive
         || !state.players[frame.target.index()].alive
-        || !seat_has_hand_or_equip(state, frame.target)
+        || !seat_has_discardable_hand_or_equip(state, frame.chooser, frame.target)
     {
         state.stack.pop();
         return;
