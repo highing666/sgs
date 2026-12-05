@@ -18,10 +18,12 @@ check-sandbox:
 		echo "ERROR: sgs-core must not depend on tokio" >&2; \
 		exit 1; \
 	fi
+	cargo clippy -p sgs-core --lib -- -D warnings
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
 	cargo test --workspace --exclude sgs-server
 	cargo test -p sgs-server --features ts-rs --lib
+	cargo test -p sgs-server --all-features --lib
 	cd web && npm run typecheck && npm run build
 
 check-fast: check-sandbox

@@ -104,7 +104,7 @@ fn t1_combat_01_normal_fire_thunder_slash_jink_range_and_limit() {
     );
     assert_eq!(runner.state().zones.zone_of(slash_id), Zone::DiscardPile);
     assert_eq!(runner.state().zones.zone_of(jink_id), Zone::DiscardPile);
-    assert!(runner.state().zones.processing_zone.is_empty());
+    assert!(runner.state().zones.processing_zone().is_empty());
     assert!(
         !runner
             .events()
@@ -508,7 +508,7 @@ fn t1_combat_05_dying_sequential_seat_order_and_single_seat_consecutive_rescue()
     assert!(r_consec.state().players[5].alive);
     // Survived Dying -> Damaged hook triggered after rescue
     assert_eq!(r_consec.state().zones.hand(Seat(5)).len(), 1);
-    assert!(r_consec.state().zones.processing_zone.is_empty());
+    assert!(r_consec.state().zones.processing_zone().is_empty());
 
     // Branch B: Seat 6 saves once then Passes -> advances to Seat 7 who finishes the save
     let mut r_handoff = build_scenario();
@@ -949,7 +949,7 @@ fn t1_combat_09_active_turn_seat_death_cascade_lifo_cleanup_ends_turn_cleanly() 
         .build();
 
     let _ = runner.expect_prompt(Seat(1));
-    let proc_card = runner.state().zones.draw_pile.as_slice()[0];
+    let proc_card = runner.state().zones.draw_pile()[0];
     let qx_card = runner
         .state()
         .zones
@@ -992,7 +992,7 @@ fn t1_combat_09_active_turn_seat_death_cascade_lifo_cleanup_ends_turn_cleanly() 
     let next_prompt = runner.expect_prompt(Seat(2));
     assert!(matches!(next_prompt.kind, PromptKind::PlayPhase { .. }));
     assert!(!runner.state().players[1].alive);
-    assert!(runner.state().zones.processing_zone.is_empty());
+    assert!(runner.state().zones.processing_zone().is_empty());
     assert_eq!(runner.state().zones.zone_of(proc_card), Zone::DiscardPile);
     assert_eq!(
         runner.state().zones.zone_of(dead_hand_card),
@@ -1068,7 +1068,7 @@ fn t1_combat_10_multi_target_drunk_slash_applies_bonus_per_hit_and_lose_hp_rebel
     assert_eq!(runner.state().players[1].hp, 4);
     assert_eq!(runner.state().players[2].hp, 2);
     assert!(!runner.state().players[0].drunk);
-    assert!(runner.state().zones.processing_zone.is_empty());
+    assert!(runner.state().zones.processing_zone().is_empty());
 
     // Part B: LoseHp killing a Rebel has no damage source -> 0 cards drawn
     let mut r_lose = ScenarioBuilder::new(1030)

@@ -4,14 +4,16 @@
 use crate::deck::card_def;
 use crate::engine::combat::{push_damage, push_processing_cards_to_discard};
 use crate::engine::movement::{push_move_cards, reshuffle_discard_into_draw_pile};
+use crate::engine::{
+    FrameReturn, deliver_return_to_parent, push_trigger_window, push_trigger_window_for,
+};
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{ActionError, PlayableCardHint};
-use crate::queries::{alive_seats_in_order, has_delayed_trick, is_valid_card_target};
+use crate::protocol::{NullifyContext, PromptKind, RespondKind, SelectCardsReason};
+use crate::queries::has_delayed_trick;
 use crate::skills::Timing;
 use crate::state::{
     DelayedTrickFrame, DelayedTrickStage, Frame, GameState, JudgeFrame, JudgeResult, JudgeStage,
-    NullifyFrame, NullifyOutcome, PendingDecision, PendingDecisionKind, RetrialFrame, RetrialMode,
-    StackEntry, TriggerStage, TriggerWindowFrame,
+    NullifyFrame, NullifyOutcome, RetrialFrame, RetrialMode, StackEntry,
 };
 use crate::types::{
     CardColor, CardId, CardKind, CardPlay, DamageElement, FixedVec, JudgeCard, MoveReason, Phase,
@@ -62,18 +64,7 @@ pub(crate) fn step_nullify<S: EventSink>(state: &mut GameState, sink: &mut S) ->
         if let Some(slot) = state.stack.last_mut() {
             slot.frame = Frame::Nullify(frame);
         }
-        let prompt_id = state.alloc_prompt_id();
-        state.pending = PendingDecision {
-            prompt_id,
-            seat: asking_seat,
-            kind: PendingDecisionKind::RespondNullify {
-                trick_kind: frame.trick_kind,
-                source_seat: frame.source_seat,
-                target_seat: frame.target_seat,
-                depth: frame.depth,
-                currently_effective: frame.currently_effective,
-            },
-        };
+        state.open_decision(asking_seat);
         return true;
     }
 
@@ -83,7 +74,6 @@ pub(crate) fn step_nullify<S: EventSink>(state: &mut GameState, sink: &mut S) ->
         was_nullified,
         depth: frame.depth,
     };
-    state.last_nullify_outcome = Some(outcome);
     sink.emit(GameEvent::NullifyResolved {
         trick_kind: frame.trick_kind,
         target_seat: frame.target_seat,
@@ -93,34 +83,9 @@ pub(crate) fn step_nullify<S: EventSink>(state: &mut GameState, sink: &mut S) ->
 
     let in_flight = frame.in_flight_cards;
     state.stack.pop();
-    deliver_nullify_outcome(state, outcome);
+    deliver_return_to_parent(state, FrameReturn::Nullify(outcome), sink);
     push_processing_cards_to_discard(state, in_flight.as_slice());
     false
-}
-
-/// Deliver a completed `NullifyOutcome` directly to the nearest non-interrupted parent frame
-/// expecting a nullify result (preserving nested isolation).
-fn deliver_nullify_outcome(state: &mut GameState, outcome: NullifyOutcome) {
-    for entry in state.stack.iter_mut().rev() {
-        if entry.interrupted {
-            continue;
-        }
-        match &mut entry.frame {
-            Frame::DelayedTrick(frame) => {
-                frame.nullified = outcome.was_nullified;
-                return;
-            }
-            Frame::MultiTrick(frame) => {
-                frame.current_target_nullified = outcome.was_nullified;
-                return;
-            }
-            Frame::SingleTrick(frame) => {
-                frame.nullified = outcome.was_nullified;
-                return;
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Apply `Action::Pass` or `Action::SubmitResponse` (`CardKind::Nullification`) to `NullifyFrame`.
@@ -175,20 +140,17 @@ pub(crate) fn apply_nullify_response<S: EventSink>(
             // 1. MoveCards (top, runs first): move used Nullification into ProcessingZone
             // 2. TriggerWindow(CardUsing) (runs second): hooks such as Jie Huangyueying's Jizhi
             // 3. Optional flush of overflowed older Nullification cards
+            let nullify_frame_idx = state.stack.len().checked_sub(1).map(|i| i as u8);
             if !flush_old.is_empty() {
                 push_processing_cards_to_discard(state, flush_old.as_slice());
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::CardUsing,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window_for(
+                state,
+                Timing::CardUsing,
+                state.active_turn_seat,
+                None,
+                nullify_frame_idx,
+            );
             let moves: Vec<(CardId, Zone, Option<CardKind>)> = nullify_cards
                 .into_iter()
                 .map(|c| (c, Zone::ProcessingZone, None))
@@ -249,6 +211,7 @@ pub fn can_seat_retrial(state: &GameState, seat: Seat) -> bool {
 }
 
 /// Push an interactive `RetrialFrame` for `retrier` to choose a replacement card from `Hand`.
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn push_retrial_select(
     state: &mut GameState,
     retrier: Seat,
@@ -344,9 +307,8 @@ pub(crate) fn step_judge<S: EventSink>(state: &mut GameState, sink: &mut S) {
                     requested: 1,
                     actual: 0,
                 });
-                state.last_judge_result = None;
                 state.stack.pop();
-                deliver_judge_result(state, None);
+                deliver_return_to_parent(state, FrameReturn::Judge(None), sink);
                 return;
             };
             frame.card_id = Some(top_card);
@@ -363,9 +325,8 @@ pub(crate) fn step_judge<S: EventSink>(state: &mut GameState, sink: &mut S) {
         }
         JudgeStage::EmitStartedAndRetrial => {
             let Some(card_id) = frame.card_id else {
-                state.last_judge_result = None;
                 state.stack.pop();
-                deliver_judge_result(state, None);
+                deliver_return_to_parent(state, FrameReturn::Judge(None), sink);
                 return;
             };
             let def = card_def(card_id);
@@ -381,23 +342,12 @@ pub(crate) fn step_judge<S: EventSink>(state: &mut GameState, sink: &mut S) {
             }
             // Single-pass TriggerWindow in Seat Order starting from active_turn_seat.
             // Combined with `retried_seats` bitmask, guarantees at most 1 retrial per seat per judge.
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::JudgeRetrial,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::JudgeRetrial, state.active_turn_seat, None);
         }
         JudgeStage::Resolve => {
             let Some(card_id) = frame.card_id else {
-                state.last_judge_result = None;
                 state.stack.pop();
-                deliver_judge_result(state, None);
+                deliver_return_to_parent(state, FrameReturn::Judge(None), sink);
                 return;
             };
             let def = card_def(card_id);
@@ -408,7 +358,6 @@ pub(crate) fn step_judge<S: EventSink>(state: &mut GameState, sink: &mut S) {
             };
             frame.result = Some(result);
             frame.stage = JudgeStage::Cleanup;
-            state.last_judge_result = Some(result);
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Judge(frame);
             }
@@ -418,23 +367,13 @@ pub(crate) fn step_judge<S: EventSink>(state: &mut GameState, sink: &mut S) {
                 suit: def.suit,
                 rank: def.rank,
             });
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::JudgeResolved,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::JudgeResolved, state.active_turn_seat, None);
         }
         JudgeStage::Cleanup => {
             let card_id = frame.card_id;
             let result = frame.result;
             state.stack.pop();
-            deliver_judge_result(state, result);
+            deliver_return_to_parent(state, FrameReturn::Judge(result), sink);
             // Move resolved judge card to DiscardPile unless already captured (e.g. Tiandu).
             if let Some(c) = card_id
                 && state.zones.zone_of(c) == Zone::ProcessingZone
@@ -446,27 +385,6 @@ pub(crate) fn step_judge<S: EventSink>(state: &mut GameState, sink: &mut S) {
                     None,
                 );
             }
-        }
-    }
-}
-
-/// Deliver a completed `JudgeResult` directly to the nearest non-interrupted parent frame
-/// expecting a judge result.
-fn deliver_judge_result(state: &mut GameState, result: Option<JudgeResult>) {
-    for entry in state.stack.iter_mut().rev() {
-        if entry.interrupted {
-            continue;
-        }
-        match &mut entry.frame {
-            Frame::DelayedTrick(frame) => {
-                frame.judge_result = result;
-                return;
-            }
-            Frame::EightDiagram(frame) => {
-                frame.judge_result = result;
-                return;
-            }
-            _ => {}
         }
     }
 }
@@ -502,15 +420,50 @@ pub(crate) fn step_retrial(state: &mut GameState) -> bool {
         return false;
     }
 
-    let prompt_id = state.alloc_prompt_id();
-    state.pending = PendingDecision {
-        prompt_id,
-        seat: frame.retrier,
-        kind: PendingDecisionKind::SelectRetrialCard {
-            black_only: frame.black_only,
-        },
-    };
+    state.open_decision(frame.retrier);
     true
+}
+
+/// Build the `PromptKind::RespondCard` owned by the awaiting `NullifyFrame`.
+pub(crate) fn nullify_prompt(frame: &NullifyFrame) -> PromptKind {
+    PromptKind::RespondCard {
+        respond_kind: RespondKind::Use,
+        required_cards: vec![CardKind::Nullification],
+        min_count: 1,
+        max_count: 1,
+        allow_pass: true,
+        nullify_ctx: Some(NullifyContext {
+            trick_kind: frame.trick_kind,
+            target_seat: frame.target_seat,
+            depth: frame.depth,
+            currently_effective: frame.currently_effective,
+        }),
+        dying_ctx: None,
+        source_seat: frame.source_seat,
+        target_seat: frame.target_seat,
+    }
+}
+
+/// Build the `PromptKind::SelectCards` owned by the awaiting `RetrialFrame`.
+pub(crate) fn retrial_prompt(state: &GameState, frame: &RetrialFrame) -> PromptKind {
+    PromptKind::SelectCards {
+        min_count: 1,
+        max_count: 1,
+        allow_pass: true,
+        selectable_cards: eligible_retrial_cards(state, frame.retrier, frame.black_only),
+        reason: SelectCardsReason::SkillDiscard,
+        is_combinatorial: false,
+    }
+}
+
+#[inline]
+pub(crate) fn is_retrial_card_eligible(
+    state: &GameState,
+    frame: &RetrialFrame,
+    card_id: CardId,
+) -> bool {
+    state.zones.zone_of(card_id) == Zone::Hand(frame.retrier)
+        && (!frame.black_only || card_def(card_id).suit.color() == CardColor::Black)
 }
 
 /// Apply `Action::Pass` or `Action::ConfirmCards` to the awaiting `RetrialFrame`.
@@ -541,113 +494,15 @@ pub(crate) fn apply_retrial_selection<S: EventSink>(
 // Delayed Tricks (Indulgence, SupplyShortage, Lightning) PlayPhase & LIFO Judge
 // =============================================================================
 
-/// Pure uncached computation of playable delayed tricks (`Indulgence`, `SupplyShortage`, `Lightning`)
-/// for `seat` during `Phase::Play`.
-pub(crate) fn compute_playable_delayed_tricks(
-    state: &GameState,
-    seat: Seat,
-) -> Vec<PlayableCardHint> {
-    let mut hints = Vec::new();
-    if !state.players[seat.index()].alive {
-        return hints;
-    }
-
-    for &card_id in state.zones.hand(seat) {
-        let def = card_def(card_id);
-        match def.kind {
-            CardKind::Indulgence | CardKind::SupplyShortage => {
-                let play = CardPlay::from_physical(card_id);
-                let valid_targets: Vec<Seat> = alive_seats_in_order(state, seat)
-                    .iter()
-                    .copied()
-                    .filter(|&t| is_valid_card_target(state, seat, &play, t))
-                    .collect();
-                if !valid_targets.is_empty() {
-                    hints.push(PlayableCardHint {
-                        card_id,
-                        min_targets: 1,
-                        max_targets: 1,
-                        valid_targets,
-                        secondary_targets: Vec::new(),
-                        can_recast: false,
-                    });
-                }
-            }
-            CardKind::Lightning => {
-                let play = CardPlay::from_physical(card_id);
-                if is_valid_card_target(state, seat, &play, seat) {
-                    hints.push(PlayableCardHint {
-                        card_id,
-                        min_targets: 0,
-                        max_targets: 0,
-                        valid_targets: Vec::new(),
-                        secondary_targets: Vec::new(),
-                        can_recast: false,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    hints
-}
-
-/// Validate a delayed trick (`Indulgence`, `SupplyShortage`, `Lightning`) used in `Phase::Play`.
-pub(crate) fn validate_play_phase_delayed_trick(
-    state: &GameState,
-    actor: Seat,
-    card_id: CardId,
-    targets: &[Seat],
-) -> Result<(), ActionError> {
-    let def = card_def(card_id);
-    let play = CardPlay::from_physical(card_id);
-    match def.kind {
-        CardKind::Indulgence | CardKind::SupplyShortage => {
-            if targets.len() != 1 {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "{:?} requires exactly 1 target",
-                    def.kind
-                )));
-            }
-            let target = targets[0];
-            if !is_valid_card_target(state, actor, &play, target) {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "{target:?} is not a valid {:?} target for {actor:?}",
-                    def.kind
-                )));
-            }
-            Ok(())
-        }
-        CardKind::Lightning => {
-            if !(targets.is_empty() || targets == [actor]) {
-                return Err(ActionError::InvalidTargetSelection(
-                    "Lightning in PlayPhase only targets self".into(),
-                ));
-            }
-            if !is_valid_card_target(state, actor, &play, actor) {
-                return Err(ActionError::InvalidTargetSelection(
-                    "actor already has Lightning in JudgeZone".into(),
-                ));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::InvalidCardSelection(format!(
-            "card {:?} is not a delayed trick",
-            def.kind
-        ))),
-    }
-}
-
-/// Apply a validated delayed trick `UseCard` in `Phase::Play`: place card into target's `JudgeZone`.
+/// Apply a validated delayed trick `CardPlay` in `Phase::Play`: place card into target's `JudgeZone`.
 pub(crate) fn apply_play_phase_delayed_trick<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
-    card_id: CardId,
+    play: CardPlay,
     targets: &[Seat],
     sink: &mut S,
 ) {
-    let kind = card_def(card_id).kind;
+    let kind = play.kind;
     let target = match kind {
         CardKind::Lightning => actor,
         _ => targets[0],
@@ -655,15 +510,15 @@ pub(crate) fn apply_play_phase_delayed_trick<S: EventSink>(
     sink.emit_with(|| GameEvent::CardUsed {
         seat: actor,
         kind,
-        cards: vec![card_id],
+        cards: play.cards.as_slice().to_vec(),
         targets: vec![target],
     });
-    push_move_cards(
-        state,
-        &[(card_id, Zone::JudgeZone(target), Some(kind))],
-        MoveReason::Use,
-        Some(actor),
-    );
+    let moves: Vec<(CardId, Zone, Option<CardKind>)> = play
+        .cards
+        .iter()
+        .map(|&c| (c, Zone::JudgeZone(target), Some(kind)))
+        .collect();
+    push_move_cards(state, &moves, MoveReason::Use, Some(actor));
 }
 
 /// Find the next alive seat in `Seat Order` strictly after `from` whose `JudgeZone` does not

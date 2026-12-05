@@ -227,8 +227,8 @@ fn before_cards_move_interception_revalidates_each_card_without_duplication() {
         .extra_skills
         .push(SkillId::HookInterceptBeforeMove);
 
-    let top0 = state.zones.draw_pile.as_slice()[0];
-    let top1 = state.zones.draw_pile.as_slice()[1];
+    let top0 = state.zones.draw_pile()[0];
+    let top1 = state.zones.draw_pile()[1];
 
     let mut sink = RecordingSink::new();
     // Run Seat 0's Draw phase (moves [top0, top1] from DrawPile -> Hand(Seat(0)))
@@ -255,7 +255,7 @@ fn before_cards_move_interception_revalidates_each_card_without_duplication() {
 fn draw_reshuffles_discard_pile_deterministically_and_skips_when_both_empty() {
     let mut state_a = new_post_draft_match(505);
     // Move all but 1 card from draw pile: 4 to discard pile, rest to Seat 7 hand
-    let all_draw: Vec<CardId> = state_a.zones.draw_pile.iter().copied().collect();
+    let all_draw: Vec<CardId> = state_a.zones.draw_pile().to_vec();
     let keep_top = all_draw[0];
     for &c in &all_draw[1..5] {
         state_a.force_place_card_for_setup(c, Zone::DiscardPile);
@@ -263,8 +263,8 @@ fn draw_reshuffles_discard_pile_deterministically_and_skips_when_both_empty() {
     for &c in &all_draw[5..] {
         state_a.force_place_card_for_setup(c, Zone::Hand(Seat(7)));
     }
-    assert_eq!(state_a.zones.draw_pile.len(), 1);
-    assert_eq!(state_a.zones.discard_pile.len(), 4);
+    assert_eq!(state_a.zones.draw_pile().len(), 1);
+    assert_eq!(state_a.zones.discard_pile().len(), 4);
 
     let mut state_b = state_a;
     let mut sink_a = RecordingSink::new();
@@ -276,8 +276,8 @@ fn draw_reshuffles_discard_pile_deterministically_and_skips_when_both_empty() {
     assert_eq!(state_a.state_hash(), state_b.state_hash());
     assert!(state_a.zones.hand(Seat(0)).contains(&keep_top));
     assert_eq!(state_a.zones.hand(Seat(0)).len(), 6);
-    assert_eq!(state_a.zones.draw_pile.len(), 3);
-    assert_eq!(state_a.zones.discard_pile.len(), 0);
+    assert_eq!(state_a.zones.draw_pile().len(), 3);
+    assert_eq!(state_a.zones.discard_pile().len(), 0);
     assert!(
         sink_a
             .events()
@@ -288,12 +288,12 @@ fn draw_reshuffles_discard_pile_deterministically_and_skips_when_both_empty() {
 
     // Now test both draw_pile and discard_pile empty: safe skip without panic
     let mut empty_state = new_post_draft_match(506);
-    let draw_cards: Vec<CardId> = empty_state.zones.draw_pile.iter().copied().collect();
+    let draw_cards: Vec<CardId> = empty_state.zones.draw_pile().to_vec();
     for c in draw_cards {
         empty_state.force_place_card_for_setup(c, Zone::Hand(Seat(7)));
     }
-    assert_eq!(empty_state.zones.draw_pile.len(), 0);
-    assert_eq!(empty_state.zones.discard_pile.len(), 0);
+    assert_eq!(empty_state.zones.draw_pile().len(), 0);
+    assert_eq!(empty_state.zones.discard_pile().len(), 0);
 
     let mut sink_empty = RecordingSink::new();
     let hand_before = empty_state.zones.hand(Seat(0)).len();
@@ -476,8 +476,8 @@ fn choose_zone_card_blind_pick_resolves_hidden_slot_and_moves_card() {
 #[test]
 fn lifo_cleanup_cascade_interruption_flushes_processing_and_special_pile_without_panic() {
     let mut state = new_post_draft_match(808);
-    let proc_card = state.zones.draw_pile.as_slice()[0];
-    let qx_card = state.zones.draw_pile.as_slice()[1];
+    let proc_card = state.zones.draw_pile()[0];
+    let qx_card = state.zones.draw_pile()[1];
     state.force_place_card_for_setup(proc_card, Zone::ProcessingZone);
     state.force_place_card_for_setup(
         qx_card,
@@ -499,7 +499,7 @@ fn lifo_cleanup_cascade_interruption_flushes_processing_and_special_pile_without
             return_qianxun_seat: None,
         },
     )));
-    let move_card = state.zones.draw_pile.as_slice()[0];
+    let move_card = state.zones.draw_pile()[0];
     push_move_cards(
         &mut state,
         &[(move_card, Zone::DiscardPile, None)],

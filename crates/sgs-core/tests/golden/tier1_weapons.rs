@@ -1,10 +1,9 @@
 use sgs_core::queries::{attack_range, slash_limit};
 use sgs_core::{
-    Action, ActionError, CardColor, CardKind, CardPlay, ChooseOptionReason, ChooseZoneReason,
-    DamageElement, EquipSlot, GameEvent, Gender, HiddenHandSlot, NoopSink, Phase, PromptKind,
-    RespondKind, ScenarioBuilder, Seat, SelectCardsReason, SkillId, SkillSource, Suit, Zone,
-    ZoneCardPick, legal_actions, push_damage, push_lose_hp, push_respond_slash, push_slash,
-    validate_action,
+    Action, ActionError, CardKind, CardPlay, ChooseOptionReason, ChooseZoneReason, DamageElement,
+    EquipSlot, GameEvent, Gender, HiddenHandSlot, NoopSink, Phase, PromptKind, RespondKind,
+    ScenarioBuilder, Seat, SelectCardsReason, SkillId, SkillSource, Suit, Zone, ZoneCardPick,
+    legal_actions, push_damage, push_lose_hp, push_respond_slash, push_slash, validate_action,
 };
 
 #[test]
@@ -658,14 +657,14 @@ fn t1_weapons_04_spear_play_phase_virtual_colors_and_respond_card_use_vs_respond
         },
     );
     let _ = runner.expect_prompt(Seat(0));
-    let play = runner
-        .state()
-        .last_slash_response
-        .expect("RespondKind::Use must record CardPlay");
-    assert_eq!(play.kind, CardKind::Slash);
-    assert_eq!(play.color, CardColor::Colorless);
-    assert_eq!(play.source_skill, Some(SkillId::Spear));
-    assert_eq!(play.cards.as_slice(), &[c0, c1]);
+    assert!(runner.events().iter().any(|e| matches!(
+        e,
+        GameEvent::SkillTriggered {
+            seat: Seat(1),
+            skill_id: SkillId::Spear,
+            ..
+        }
+    )));
     assert!(runner.events().iter().any(|e| matches!(
         e,
         GameEvent::CardUsed {
@@ -695,13 +694,6 @@ fn t1_weapons_04_spear_play_phase_virtual_colors_and_respond_card_use_vs_respond
         },
     );
     let _ = runner.expect_prompt(Seat(0));
-    let play = runner
-        .state()
-        .last_slash_response
-        .expect("RespondKind::Respond must record CardPlay");
-    assert_eq!(play.kind, CardKind::Slash);
-    assert_eq!(play.color, CardColor::Red);
-    assert_eq!(play.source_skill, Some(SkillId::Spear));
     assert!(runner.events().iter().any(|e| matches!(
         e,
         GameEvent::CardResponded {
@@ -729,9 +721,13 @@ fn t1_weapons_04_spear_play_phase_virtual_colors_and_respond_card_use_vs_respond
         }),
         Err(ActionError::InvalidSkillChoice(SkillId::Spear))
     ));
+    runner.take_events();
     runner.apply(Action::Pass).unwrap();
     let _ = runner.expect_prompt(Seat(0));
-    assert_eq!(runner.state().last_slash_response, None);
+    assert!(!runner.events().iter().any(|e| matches!(
+        e,
+        GameEvent::CardResponded { .. } | GameEvent::CardUsed { .. }
+    )));
 }
 
 #[test]
@@ -1148,7 +1144,7 @@ fn t1_weapons_07_double_swords_opposite_gender_discard_draw_empty_hand_and_same_
         .build();
     let slash = runner.state().zones.hand(Seat(0))[0];
     let target_peach = runner.state().zones.hand(Seat(1))[0];
-    let top_card = runner.state().zones.draw_pile.as_slice()[0];
+    let top_card = runner.state().zones.draw_pile()[0];
     runner.act(
         Seat(0),
         Action::UseCard {
@@ -1184,7 +1180,7 @@ fn t1_weapons_07_double_swords_opposite_gender_discard_draw_empty_hand_and_same_
         .start_at(Seat(0), Phase::Play)
         .build();
     let slash = runner.state().zones.hand(Seat(0))[0];
-    let top_card = runner.state().zones.draw_pile.as_slice()[0];
+    let top_card = runner.state().zones.draw_pile()[0];
     runner.act(
         Seat(0),
         Action::UseCard {

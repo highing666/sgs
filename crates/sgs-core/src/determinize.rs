@@ -3,12 +3,11 @@
 use rand_core::RngCore;
 
 use crate::deck::card_def;
-use crate::rng::{gen_range_u64, shuffle_slice};
-use crate::state::{Frame, GameState, PendingDecisionKind};
-use crate::types::{
-    CARD_COUNT, CardColor, CardId, CardKind, FixedVec, MatchStatus, Role, SEAT_COUNT, Seat,
-    SpecialPileKind, Zone,
-};
+use crate::protocol::ViewerScope;
+use crate::rng::gen_range_u64;
+use crate::state::{Frame, GameState};
+use crate::types::{CardColor, CardId, CardKind, FixedVec, Role, SEAT_COUNT, Seat, Zone};
+use crate::visibility;
 
 /// Recommended lower floor for soft negative-evidence multipliers (spec 03 §5.4).
 pub const MIN_NEG_EVIDENCE_WEIGHT: f32 = 0.05;
@@ -192,127 +191,50 @@ pub fn determinize(
     sim_rng: &mut impl RngCore,
 ) -> GameState {
     let mut out = *state;
-    let is_finished = state.status == MatchStatus::Finished;
-    let viewer_alive = state.players[viewer.index()].alive;
+    let scope = ViewerScope::Seat(viewer);
 
     // 1. Apply sampled roles ONLY to seats whose role is hidden from `viewer`.
     for idx in 0..usize::from(SEAT_COUNT) {
         let target = Seat(idx as u8);
-        let p = &state.players[idx];
-        let role_visible =
-            is_finished || p.role_revealed || target == Seat::LORD || !p.alive || target == viewer;
-        if !role_visible {
+        if !visibility::can_see_role(state, scope, target) {
             out.players[idx].role = sampled_roles[idx];
         }
     }
 
-    // 2. Gather all unknown cards into `pool` and record exact counts to refill.
-    let mut pool: FixedVec<CardId, CARD_COUNT> = FixedVec::new();
-    let mut hidden_hand_counts = [0usize; SEAT_COUNT as usize];
+    // 2. Atomically gather and redistribute all unknown cards through `CardZones`
+    //    (preserving exact zone counts, arbitrary `SpecialPileKind`s, and 160-card conservation).
+    let hidden_hand_counts = out.zones.resample_hidden_zones(
+        |seat| visibility::can_see_hand(state, scope, seat),
+        |owner, kind| visibility::can_see_special_pile(state, scope, owner, kind),
+        |pool, seat, rng| {
+            let chosen_idx =
+                sample_weighted_index(pool.as_slice(), &neg_weights.seats[seat.index()], rng);
+            swap_remove_fixed(pool, chosen_idx)
+        },
+        sim_rng,
+    );
 
-    for s in 0..usize::from(SEAT_COUNT) {
-        let seat = Seat(s as u8);
-        let hand_is_known = seat == viewer && viewer_alive;
-        if !hand_is_known {
-            let hand = state.zones.hand(seat);
-            hidden_hand_counts[s] = hand.len();
-            for &c in hand {
-                pool.push(c);
-            }
-            out.zones.hands[s].clear();
-        }
-    }
-
-    // Hidden SpecialPiles (e.g. another seat's Qianxun pile before Finished).
-    let mut hidden_special_counts = [0usize; SEAT_COUNT as usize];
-    let mut kept_special: FixedVec<CardId, CARD_COUNT> = FixedVec::new();
-    for &c in state.zones.special_pile_cards.iter() {
-        if let Zone::SpecialPile(owner, kind) = state.zones.zone_of(c) {
-            let can_see = kind.is_public()
-                || is_finished
-                || (owner == viewer && state.players[owner.index()].alive);
-            if can_see {
-                kept_special.push(c);
-            } else {
-                debug_assert_eq!(kind, SpecialPileKind::Qianxun);
-                hidden_special_counts[owner.index()] += 1;
-                pool.push(c);
-            }
-        }
-    }
-    out.zones.special_pile_cards = kept_special;
-
-    // DrawPile is always unknown.
-    for &c in state.zones.draw_pile.iter() {
-        pool.push(c);
-    }
-    out.zones.draw_pile.clear();
-
-    // 3. Weighted sampling without replacement into hidden hands in randomized seat order.
-    let mut seat_order: [usize; SEAT_COUNT as usize] = core::array::from_fn(|i| i);
-    shuffle_slice(&mut seat_order, sim_rng);
-
-    for s_idx in seat_order {
-        let need = hidden_hand_counts[s_idx];
-        if need == 0 {
-            continue;
-        }
-        let evidence = &neg_weights.seats[s_idx];
-        let seat = Seat(s_idx as u8);
-        for _ in 0..need {
-            let chosen_idx = sample_weighted_index(pool.as_slice(), evidence, sim_rng);
-            let card = swap_remove_fixed(&mut pool, chosen_idx);
-            out.zones.hands[s_idx].push(card);
-            out.zones.card_zone[card.index()] = Zone::Hand(seat);
-        }
-    }
-
-    // 4. Uniformly redistribute remaining unknown cards into hidden special piles and draw pile.
-    shuffle_slice(pool.as_mut_slice(), sim_rng);
-
-    for (s_idx, &need) in hidden_special_counts.iter().enumerate() {
-        if need == 0 {
-            continue;
-        }
-        let seat = Seat(s_idx as u8);
-        for _ in 0..need {
-            let card = pool.pop().expect("pool count matches hidden zones");
-            out.zones.special_pile_cards.push(card);
-            out.zones.card_zone[card.index()] = Zone::SpecialPile(seat, SpecialPileKind::Qianxun);
-        }
-    }
-
-    while let Some(card) = pool.pop() {
-        out.zones.draw_pile.push(card);
-        out.zones.card_zone[card.index()] = Zone::DrawPile;
-    }
-
-    // 5. If an active ChooseZoneCard blind-pick targets a redistributed hand, refresh pending_blind_map.
-    if let PendingDecisionKind::ChooseZoneCard {
-        target,
-        allow_hand: true,
-        ..
-    } = out.pending.kind
-        && hidden_hand_counts[target.index()] > 0
+    // 3. If an active ChooseZoneCard blind-pick targets a redistributed hand, refresh pending_blind_map.
+    if out.pending.is_active()
+        && let Some(Frame::ChooseZoneCard(f)) = out.stack.last().map(|e| e.frame)
+        && f.allow_hand
+        && hidden_hand_counts[f.target.index()] > 0
     {
-        out.pending_blind_map.clear();
-        let hand = out.zones.hand(target);
-        let len = hand.len();
-        let mut shuffled = [CardId(0); CARD_COUNT];
-        shuffled[..len].copy_from_slice(hand);
-        shuffle_slice(&mut shuffled[..len], sim_rng);
-        for &c in &shuffled[..len] {
-            out.pending_blind_map.push(c);
-        }
+        visibility::shuffle_blind_hand_slots(
+            &out.zones,
+            f.target,
+            sim_rng,
+            &mut out.pending_blind_map,
+        );
     }
 
-    // 5b. Remap any hidden in-hand Pindian card choices whose owning hand was redistributed
-    //     so rollouts neither leak the true card rank nor reference a card now in another zone.
+    // 4. Remap any hidden in-hand Pindian card choices whose owning hand was redistributed
+    //    so rollouts neither leak the true card rank nor reference a card now in another zone.
     for entry in out.stack.iter_mut() {
         if let Frame::Pindian(pf) = &mut entry.frame {
             if let Some(orig_init) = pf.initiator_card
                 && state.zones.zone_of(orig_init) == Zone::Hand(pf.initiator)
-                && !(pf.initiator == viewer && viewer_alive)
+                && !visibility::can_see_hand(state, scope, pf.initiator)
             {
                 let hand = out.zones.hand(pf.initiator);
                 pf.initiator_card = if hand.is_empty() {
@@ -323,7 +245,7 @@ pub fn determinize(
             }
             if let Some(orig_tgt) = pf.target_card
                 && state.zones.zone_of(orig_tgt) == Zone::Hand(pf.target)
-                && !(pf.target == viewer && viewer_alive)
+                && !visibility::can_see_hand(state, scope, pf.target)
             {
                 let hand = out.zones.hand(pf.target);
                 pf.target_card = if hand.is_empty() {
@@ -335,7 +257,7 @@ pub fn determinize(
         }
     }
 
-    // 6. Isolate embedded GameRng so simulated rollouts cannot peek at real future draws.
+    // 5. Isolate embedded GameRng so simulated rollouts cannot peek at real future draws.
     out.rng.reseed_from_rng(sim_rng);
     if out.rng == state.rng {
         out.rng.reseed_from_rng(sim_rng);

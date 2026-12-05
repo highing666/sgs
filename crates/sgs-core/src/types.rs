@@ -615,6 +615,8 @@ pub enum SpecialPileKind {
 }
 
 impl SpecialPileKind {
+    pub const ALL: [Self; 2] = [Self::Qianxun, Self::PublicPile];
+
     pub const fn is_public(self) -> bool {
         match self {
             Self::Qianxun => false,

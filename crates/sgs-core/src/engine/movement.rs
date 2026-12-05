@@ -1,8 +1,8 @@
+use crate::engine::push_trigger_window;
 use crate::events::{EventSink, GameEvent};
 use crate::skills::Timing;
 use crate::state::{
     Frame, GameState, MOVE_BATCH_MAX_CARDS, MoveCardsFrame, MoveEntry, MoveStage, StackEntry,
-    TriggerStage, TriggerWindowFrame,
 };
 use crate::types::{CardId, CardKind, FixedVec, MoveReason, Seat, Zone};
 
@@ -106,17 +106,7 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
         MoveStage::BeforeTrigger => {
             frame.stage = MoveStage::ExecuteMove;
             let origin = state.active_turn_seat;
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::BeforeCardsMove,
-                    origin_seat: origin,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: Some(batch_idx),
-                })));
+            push_trigger_window(state, Timing::BeforeCardsMove, origin, Some(batch_idx));
         }
         MoveStage::ExecuteMove => {
             frame.stage = MoveStage::AfterTrigger;
@@ -229,17 +219,7 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
             }
             frame.stage = MoveStage::Cleanup;
             let origin = state.active_turn_seat;
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::AfterCardsMove,
-                    origin_seat: origin,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: Some(batch_idx),
-                })));
+            push_trigger_window(state, Timing::AfterCardsMove, origin, Some(batch_idx));
         }
         MoveStage::Cleanup => {
             state.stack.pop();

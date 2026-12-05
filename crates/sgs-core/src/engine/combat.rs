@@ -4,235 +4,54 @@
 use crate::deck::card_def;
 use crate::engine::equip;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
+use crate::engine::push_trigger_window;
+use crate::engine::request_card::{CardRequest, push_request_card};
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{ActionError, PlayableCardHint, RespondKind};
-use crate::queries::{alive_seats_in_order, can_use_slash_in_play_phase, is_valid_card_target};
-use crate::skills::{SkillId, Timing};
+use crate::protocol::{DyingContext, PromptKind, RespondKind};
+use crate::queries::alive_seats_in_order;
+use crate::skills::Timing;
+#[cfg(feature = "test-hooks")]
+use crate::state::LoseHpFrame;
 use crate::state::{
     BasicEffectFrame, BasicEffectKind, DamageFrame, DamageStage, DeathFrame, DeathStage,
-    DyingFrame, DyingStage, Frame, GameState, LoseHpFrame, MOVE_BATCH_MAX_CARDS, PendingDecision,
-    PendingDecisionKind, SlashFrame, SlashStage, StackEntry, TriggerStage, TriggerWindowFrame,
-    TurnStage,
+    DyingFrame, DyingStage, Frame, GameState, MOVE_BATCH_MAX_CARDS, RequestCardKind, SlashFrame,
+    SlashStage, StackEntry, TurnStage,
 };
 use crate::types::{
     CardId, CardKind, CardPlay, DamageElement, EquipSlot, FixedVec, MatchResult, MatchStatus,
     MoveReason, Role, SEAT_COUNT, Seat, Zone,
 };
 
-/// Pure uncached computation of playable basic cards for `seat` during `Phase::Play`.
-pub(crate) fn compute_playable_basic_cards(state: &GameState, seat: Seat) -> Vec<PlayableCardHint> {
-    let mut hints = Vec::new();
-    let player = &state.players[seat.index()];
-    if !player.alive {
-        return hints;
-    }
-
-    for &card_id in state.zones.hand(seat) {
-        let def = card_def(card_id);
-        match def.kind {
-            CardKind::Slash | CardKind::FireSlash | CardKind::ThunderSlash => {
-                if !can_use_slash_in_play_phase(state, seat) {
-                    continue;
-                }
-                let play = CardPlay::from_physical(card_id);
-                let valid_targets: Vec<Seat> = alive_seats_in_order(state, seat)
-                    .iter()
-                    .copied()
-                    .filter(|&t| is_valid_card_target(state, seat, &play, t))
-                    .collect();
-                if !valid_targets.is_empty() {
-                    let max_targets = equip::slash_max_targets(state, seat, &[card_id])
-                        .min(valid_targets.len()) as u8;
-                    hints.push(PlayableCardHint {
-                        card_id,
-                        min_targets: 1,
-                        max_targets,
-                        valid_targets,
-                        secondary_targets: Vec::new(),
-                        can_recast: false,
-                    });
-                }
-            }
-            CardKind::Peach if player.hp < player.max_hp => {
-                hints.push(PlayableCardHint {
-                    card_id,
-                    min_targets: 0,
-                    max_targets: 0,
-                    valid_targets: Vec::new(),
-                    secondary_targets: Vec::new(),
-                    can_recast: false,
-                });
-            }
-            CardKind::Alcohol if player.alcohol_used_in_play < 1 && !player.drunk => {
-                hints.push(PlayableCardHint {
-                    card_id,
-                    min_targets: 0,
-                    max_targets: 0,
-                    valid_targets: Vec::new(),
-                    secondary_targets: Vec::new(),
-                    can_recast: false,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    hints
-}
-
-/// Validate `Action::UseCard` submitted during `Phase::Play`.
-pub(crate) fn validate_play_phase_use_card(
-    state: &GameState,
-    actor: Seat,
-    cards: &[CardId],
-    targets: &[Seat],
-    as_card: Option<CardKind>,
-    recast: bool,
-    skill_id: Option<SkillId>,
-) -> Result<(), ActionError> {
-    if recast {
-        return Err(ActionError::InvalidCardSelection(
-            "recast is not allowed for this card".into(),
-        ));
-    }
-    if let Some(sid) = skill_id {
-        return Err(ActionError::InvalidSkillChoice(sid));
-    }
-    if cards.len() != 1 {
-        return Err(ActionError::CardCountOutOfRange {
-            min: 1,
-            max: 1,
-            actual: cards.len() as u8,
-        });
-    }
-    let card_id = cards[0];
-    if state.zones.zone_of(card_id) != Zone::Hand(actor) {
-        return Err(ActionError::InvalidCardSelection(format!(
-            "card {card_id:?} is not in {actor:?}'s hand"
-        )));
-    }
-    let def = card_def(card_id);
-    if let Some(k) = as_card
-        && k != def.kind
-    {
-        return Err(ActionError::InvalidCardSelection(format!(
-            "cannot treat {:?} as {k:?} without a conversion skill",
-            def.kind
-        )));
-    }
-
-    let play = CardPlay::from_physical(card_id);
-    match def.kind {
-        CardKind::Slash | CardKind::FireSlash | CardKind::ThunderSlash => {
-            if !can_use_slash_in_play_phase(state, actor) {
-                return Err(ActionError::InvalidCardSelection(
-                    "play-phase slash limit already reached".into(),
-                ));
-            }
-            let max_targets = equip::slash_max_targets(state, actor, cards);
-            if targets.is_empty() || targets.len() > max_targets {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "slash requires 1..={max_targets} target(s), got {}",
-                    targets.len()
-                )));
-            }
-            for (i, &target) in targets.iter().enumerate() {
-                if targets[..i].contains(&target) {
-                    return Err(ActionError::InvalidTargetSelection(format!(
-                        "duplicate slash target {target:?}"
-                    )));
-                }
-                if !is_valid_card_target(state, actor, &play, target) {
-                    return Err(ActionError::InvalidTargetSelection(format!(
-                        "{target:?} is not a valid slash target for {actor:?}"
-                    )));
-                }
-            }
-            Ok(())
-        }
-        CardKind::Peach => {
-            let player = &state.players[actor.index()];
-            if player.hp >= player.max_hp {
-                return Err(ActionError::InvalidCardSelection(
-                    "cannot use Peach in PlayPhase at full HP".into(),
-                ));
-            }
-            if !(targets.is_empty() || targets == [actor]) {
-                return Err(ActionError::InvalidTargetSelection(
-                    "Peach in PlayPhase only targets self".into(),
-                ));
-            }
-            Ok(())
-        }
-        CardKind::Alcohol => {
-            let player = &state.players[actor.index()];
-            if player.alcohol_used_in_play >= 1 || player.drunk {
-                return Err(ActionError::InvalidCardSelection(
-                    "PlayPhase Alcohol limit already reached or already drunk".into(),
-                ));
-            }
-            if !(targets.is_empty() || targets == [actor]) {
-                return Err(ActionError::InvalidTargetSelection(
-                    "Alcohol in PlayPhase only targets self".into(),
-                ));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::InvalidCardSelection(format!(
-            "card {:?} is not playable in PlayPhase",
-            def.kind
-        ))),
-    }
-}
-
-/// Apply a validated `Action::UseCard` in `Phase::Play`.
-pub(crate) fn apply_play_phase_use_card<S: EventSink>(
+/// Apply a validated Play-phase `Peach` or `Alcohol` `CardPlay` targeting `actor`.
+pub(crate) fn apply_play_phase_basic_self_card<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
-    cards: Vec<CardId>,
-    targets: Vec<Seat>,
+    play: CardPlay,
     sink: &mut S,
 ) {
-    let card_id = cards[0];
-    let def = card_def(card_id);
-    match def.kind {
-        CardKind::Slash | CardKind::FireSlash | CardKind::ThunderSlash => {
-            state.players[actor.index()].slash_used_in_play = state.players[actor.index()]
-                .slash_used_in_play
-                .saturating_add(1);
-            if targets.len() > 1 && equip::active_weapon(state, actor) == Some(CardKind::Halberd) {
-                sink.emit(GameEvent::SkillTriggered {
-                    seat: actor,
-                    skill_id: SkillId::Halberd,
-                    timing: Timing::CardUsing,
-                });
-            }
-            let play = CardPlay::from_physical(card_id);
-            push_slash(state, actor, play, &targets, false, false, 1, sink);
-        }
+    let virtual_as = play.source_skill.map(|_| play.kind);
+    match play.kind {
         CardKind::Peach => {
             sink.emit_with(|| GameEvent::CardUsed {
                 seat: actor,
                 kind: CardKind::Peach,
-                cards: vec![card_id],
+                cards: play.cards.as_slice().to_vec(),
                 targets: vec![actor],
             });
-            let mut f_cards = FixedVec::new();
-            f_cards.push(card_id);
             state
                 .stack
                 .push(StackEntry::new(Frame::BasicEffect(BasicEffectFrame {
                     actor,
                     target: actor,
                     kind: BasicEffectKind::Heal { amount: 1 },
-                    cards: f_cards,
+                    cards: play.cards,
                 })));
-            push_move_cards(
-                state,
-                &[(card_id, Zone::ProcessingZone, None)],
-                MoveReason::Use,
-                Some(actor),
-            );
+            let moves: Vec<(CardId, Zone, Option<CardKind>)> = play
+                .cards
+                .iter()
+                .map(|&c| (c, Zone::ProcessingZone, virtual_as))
+                .collect();
+            push_move_cards(state, &moves, MoveReason::Use, Some(actor));
         }
         CardKind::Alcohol => {
             state.players[actor.index()].alcohol_used_in_play = state.players[actor.index()]
@@ -241,25 +60,23 @@ pub(crate) fn apply_play_phase_use_card<S: EventSink>(
             sink.emit_with(|| GameEvent::CardUsed {
                 seat: actor,
                 kind: CardKind::Alcohol,
-                cards: vec![card_id],
+                cards: play.cards.as_slice().to_vec(),
                 targets: vec![actor],
             });
-            let mut f_cards = FixedVec::new();
-            f_cards.push(card_id);
             state
                 .stack
                 .push(StackEntry::new(Frame::BasicEffect(BasicEffectFrame {
                     actor,
                     target: actor,
                     kind: BasicEffectKind::DrinkDrunk,
-                    cards: f_cards,
+                    cards: play.cards,
                 })));
-            push_move_cards(
-                state,
-                &[(card_id, Zone::ProcessingZone, None)],
-                MoveReason::Use,
-                Some(actor),
-            );
+            let moves: Vec<(CardId, Zone, Option<CardKind>)> = play
+                .cards
+                .iter()
+                .map(|&c| (c, Zone::ProcessingZone, virtual_as))
+                .collect();
+            push_move_cards(state, &moves, MoveReason::Use, Some(actor));
         }
         _ => {}
     }
@@ -313,27 +130,23 @@ pub fn push_slash<S: EventSink>(
         jinks_used: 0,
         dodged: false,
         cancel_current_target: false,
-        eight_diagram_checked: false,
         offset_checked: false,
     })));
 
     let is_virtual = card_play.source_skill.is_some();
-    let moves: Vec<(CardId, Zone, Option<CardKind>)> = card_play
-        .cards
-        .iter()
-        .copied()
-        .filter(|&c| state.zones.zone_of(c) != Zone::ProcessingZone)
-        .map(|c| {
+    let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), 4> = FixedVec::new();
+    for &c in card_play.cards.iter() {
+        if state.zones.zone_of(c) != Zone::ProcessingZone {
             let virtual_as = if is_virtual || card_def(c).kind != card_play.kind {
                 Some(card_play.kind)
             } else {
                 None
             };
-            (c, Zone::ProcessingZone, virtual_as)
-        })
-        .collect();
+            moves.push((c, Zone::ProcessingZone, virtual_as));
+        }
+    }
     if !moves.is_empty() {
-        push_move_cards(state, &moves, MoveReason::Use, Some(user));
+        push_move_cards(state, moves.as_slice(), MoveReason::Use, Some(user));
     }
 }
 
@@ -393,6 +206,7 @@ pub(crate) fn push_propagated_damage(
 
 /// Push a `LoseHpFrame` onto the continuation stack (strictly bypasses all Damage modifiers,
 /// prevention, hurt triggers, and elemental chain conduction).
+#[cfg(feature = "test-hooks")]
 pub fn push_lose_hp(state: &mut GameState, target: Seat, amount: u8) {
     if amount == 0 || !state.players[target.index()].alive {
         return;
@@ -401,58 +215,6 @@ pub fn push_lose_hp(state: &mut GameState, target: Seat, amount: u8) {
         target,
         amount,
     })));
-}
-
-/// Inspect the active (topmost non-interrupted) `SlashFrame` on the continuation stack.
-pub fn active_slash_frame(state: &GameState) -> Option<&SlashFrame> {
-    for entry in state.stack.iter().rev() {
-        if entry.interrupted {
-            continue;
-        }
-        if let Frame::Slash(frame) = &entry.frame {
-            return Some(frame);
-        }
-    }
-    None
-}
-
-/// Mutably access the active (topmost non-interrupted) `SlashFrame` on the continuation stack.
-pub fn active_slash_frame_mut(state: &mut GameState) -> Option<&mut SlashFrame> {
-    for entry in state.stack.iter_mut().rev() {
-        if entry.interrupted {
-            continue;
-        }
-        if let Frame::Slash(frame) = &mut entry.frame {
-            return Some(frame);
-        }
-    }
-    None
-}
-
-/// Inspect the active (topmost non-interrupted) `DamageFrame` on the continuation stack.
-pub fn active_damage_frame(state: &GameState) -> Option<&DamageFrame> {
-    for entry in state.stack.iter().rev() {
-        if entry.interrupted {
-            continue;
-        }
-        if let Frame::Damage(frame) = &entry.frame {
-            return Some(frame);
-        }
-    }
-    None
-}
-
-/// Mutably access the active (topmost non-interrupted) `DamageFrame` on the continuation stack.
-pub fn active_damage_frame_mut(state: &mut GameState) -> Option<&mut DamageFrame> {
-    for entry in state.stack.iter_mut().rev() {
-        if entry.interrupted {
-            continue;
-        }
-        if let Frame::Damage(frame) = &mut entry.frame {
-            return Some(frame);
-        }
-    }
-    None
 }
 
 /// Advance the top `LoseHpFrame`.
@@ -512,17 +274,7 @@ pub(crate) fn step_dying<S: EventSink>(state: &mut GameState, _sink: &mut S) -> 
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Dying(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::Dying,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::Dying, state.active_turn_seat, None);
             false
         }
         DyingStage::AskNext => {
@@ -535,16 +287,7 @@ pub(crate) fn step_dying<S: EventSink>(state: &mut GameState, _sink: &mut S) -> 
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::Dying(frame);
                 }
-                let prompt_id = state.alloc_prompt_id();
-                state.pending = PendingDecision {
-                    prompt_id,
-                    seat: asking_seat,
-                    kind: PendingDecisionKind::RespondDying {
-                        dying_seat,
-                        allow_alcohol: asking_seat == dying_seat,
-                        damage_source: frame.damage_source,
-                    },
-                };
+                state.open_decision(asking_seat);
                 return true;
             }
 
@@ -557,6 +300,32 @@ pub(crate) fn step_dying<S: EventSink>(state: &mut GameState, _sink: &mut S) -> 
     }
 }
 
+/// Build the `PromptKind::RespondCard` owned by the awaiting `DyingFrame`.
+pub(crate) fn dying_prompt(state: &GameState, frame: &DyingFrame, asking_seat: Seat) -> PromptKind {
+    let allow_alcohol = asking_seat == frame.dying_seat;
+    let peaches_needed = (1 - state.players[frame.dying_seat.index()].hp).max(0) as u8;
+    let required_cards = if allow_alcohol {
+        vec![CardKind::Peach, CardKind::Alcohol]
+    } else {
+        vec![CardKind::Peach]
+    };
+    PromptKind::RespondCard {
+        respond_kind: RespondKind::Use,
+        required_cards,
+        min_count: 1,
+        max_count: 1,
+        allow_pass: true,
+        nullify_ctx: None,
+        dying_ctx: Some(DyingContext {
+            dying_seat: frame.dying_seat,
+            peaches_needed,
+            allow_alcohol,
+        }),
+        source_seat: frame.damage_source,
+        target_seat: Some(frame.dying_seat),
+    }
+}
+
 /// Push a `DeathFrame` onto the continuation stack.
 pub fn push_death(state: &mut GameState, dead_seat: Seat, killer: Option<Seat>) {
     state.stack.push(StackEntry::new(Frame::Death(DeathFrame {
@@ -564,19 +333,6 @@ pub fn push_death(state: &mut GameState, dead_seat: Seat, killer: Option<Seat>) 
         killer,
         stage: DeathStage::RevealAndCheckWin,
     })));
-}
-
-/// Inspect the active (topmost non-interrupted) `DeathFrame` on the continuation stack.
-pub fn active_death_frame(state: &GameState) -> Option<&DeathFrame> {
-    for entry in state.stack.iter().rev() {
-        if entry.interrupted {
-            continue;
-        }
-        if let Frame::Death(frame) = &entry.frame {
-            return Some(frame);
-        }
-    }
-    None
 }
 
 /// Evaluate OL Classic 8-player Identity win priority:
@@ -629,7 +385,7 @@ fn damage_has_pending_chain_propagation(df: &DamageFrame) -> bool {
 /// an active `ChainPropagateFrame` remains un-interrupted until propagation finishes (unless the
 /// match is already `Finished`).
 pub(crate) fn interrupt_current_turn(state: &mut GameState, dead_turn_seat: Seat) {
-    state.pending = PendingDecision::default();
+    state.clear_decision();
     state.pending_blind_map.clear();
     let keep_chain = state.status != MatchStatus::Finished;
     for entry in state.stack.iter_mut().rev() {
@@ -683,7 +439,7 @@ pub(crate) fn step_death<S: EventSink>(state: &mut GameState, sink: &mut S) {
                 state.status = MatchStatus::Finished;
                 state.result = Some(result);
                 state.active_phase = None;
-                state.pending = PendingDecision::default();
+                state.clear_decision();
                 state.pending_blind_map.clear();
                 sink.emit(GameEvent::MatchFinished { result });
                 for entry in state.stack.iter_mut() {
@@ -702,17 +458,7 @@ pub(crate) fn step_death<S: EventSink>(state: &mut GameState, sink: &mut S) {
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Death(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::BeforeDeath,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::BeforeDeath, state.active_turn_seat, None);
         }
         DeathStage::DiscardDeadCards => {
             // Collect up to MOVE_BATCH_MAX_CARDS cards across Hand, EquipmentZone, JudgeZone, and SpecialPile.
@@ -762,17 +508,7 @@ pub(crate) fn step_death<S: EventSink>(state: &mut GameState, sink: &mut S) {
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Death(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::Death,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::Death, state.active_turn_seat, None);
         }
         DeathStage::RewardsAndPenalties => {
             let dead_role = state.players[dead_seat.index()].role;
@@ -907,13 +643,35 @@ pub(crate) fn apply_dying_response<S: EventSink>(
     }
 }
 
-/// Advance the top `SlashFrame`. Returns `true` if awaiting a Jink `RespondCard` decision.
-pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> bool {
+/// Apply a `RequestCard` (`Jink`) return directly to the owning `SlashFrame`.
+pub(crate) fn on_slash_card_response(slash: &mut SlashFrame, response: Option<CardPlay>) {
+    match response {
+        None => {
+            slash.dodged = false;
+            slash.stage = SlashStage::AfterJink;
+        }
+        Some(_) => {
+            slash.jinks_used = slash.jinks_used.saturating_add(1);
+            if slash.jinks_used >= slash.jink_required {
+                slash.dodged = true;
+                slash.stage = SlashStage::AfterJink;
+            }
+        }
+    }
+}
+
+/// Apply an `Axe` force-hit return directly to the owning `SlashFrame`.
+pub(crate) fn on_slash_axe_forced_hit(slash: &mut SlashFrame) {
+    slash.dodged = false;
+}
+
+/// Advance the top `SlashFrame`.
+pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) {
     let Some(&top) = state.stack.last() else {
-        return false;
+        return;
     };
     let Frame::Slash(mut frame) = top.frame else {
-        return false;
+        return;
     };
 
     match frame.stage {
@@ -922,18 +680,7 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Slash(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::CardUsing,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
-            false
+            push_trigger_window(state, Timing::CardUsing, state.active_turn_seat, None);
         }
         SlashStage::TargetSpecified => {
             if usize::from(frame.target_idx) >= frame.targets.len() {
@@ -941,7 +688,7 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::Slash(frame);
                 }
-                return false;
+                return;
             }
             let target = frame.targets.as_slice()[usize::from(frame.target_idx)];
             if !state.players[target.index()].alive {
@@ -949,29 +696,17 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::Slash(frame);
                 }
-                return false;
+                return;
             }
             frame.jinks_used = 0;
             frame.dodged = false;
             frame.cancel_current_target = false;
-            frame.eight_diagram_checked = false;
             frame.offset_checked = false;
             frame.stage = SlashStage::TargetConfirmed;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Slash(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::TargetSpecified,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
-            false
+            push_trigger_window(state, Timing::TargetSpecified, state.active_turn_seat, None);
         }
         SlashStage::TargetConfirmed => {
             let target = frame.targets.as_slice()[usize::from(frame.target_idx)];
@@ -981,24 +716,13 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::Slash(frame);
                 }
-                return false;
+                return;
             }
             frame.stage = SlashStage::AwaitJink;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Slash(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::TargetConfirmed,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
-            false
+            push_trigger_window(state, Timing::TargetConfirmed, state.active_turn_seat, None);
         }
         SlashStage::AwaitJink => {
             let target = frame.targets.as_slice()[usize::from(frame.target_idx)];
@@ -1008,7 +732,7 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::Slash(frame);
                 }
-                return false;
+                return;
             }
             if frame.jinks_used == 0
                 && let Some(armor_skill) =
@@ -1024,7 +748,7 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::Slash(frame);
                 }
-                return false;
+                return;
             }
             if frame.jinks_used >= frame.jink_required {
                 frame.dodged = true;
@@ -1032,29 +756,20 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::Slash(frame);
                 }
-                return false;
+                return;
             }
-            if !frame.eight_diagram_checked
-                && equip::active_armor(state, target, frame.ignore_armor)
-                    == Some(CardKind::EightDiagram)
-            {
-                frame.eight_diagram_checked = true;
-                if let Some(slot) = state.stack.last_mut() {
-                    slot.frame = Frame::Slash(frame);
-                }
-                equip::push_eight_diagram(state, target, RespondKind::Use);
-                return false;
-            }
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: target,
-                kind: PendingDecisionKind::RespondSlashJink {
-                    slash_user: frame.user,
-                    target,
+            push_request_card(
+                state,
+                CardRequest {
+                    responder: target,
+                    card_kind: RequestCardKind::Jink,
+                    respond_kind: RespondKind::Use,
+                    source_seat: Some(frame.user),
+                    target_seat: Some(target),
+                    ignore_armor: frame.ignore_armor,
+                    auto_consume: true,
                 },
-            };
-            true
+            );
         }
         SlashStage::AfterJink => {
             let target = frame.targets.as_slice()[usize::from(frame.target_idx)];
@@ -1069,13 +784,13 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
                             if equip::axe_eligible_cards(state, frame.user).len() >= 2 =>
                         {
                             equip::push_axe(state, frame.user, target);
-                            return false;
+                            return;
                         }
                         Some(CardKind::Blade)
                             if equip::seat_has_slash_in_hand(state, frame.user) =>
                         {
                             equip::push_blade(state, frame.user, target);
-                            return false;
+                            return;
                         }
                         _ => {}
                     }
@@ -1100,66 +815,11 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
                     Some(frame.card_play),
                 );
             }
-            false
         }
         SlashStage::Cleanup => {
             let cards = frame.card_play.cards;
             state.stack.pop();
             push_processing_cards_to_discard(state, cards.as_slice());
-            false
-        }
-    }
-}
-
-/// Apply `Action::Pass` or `Action::SubmitResponse` to the awaiting `SlashFrame`.
-pub(crate) fn apply_slash_jink_response<S: EventSink>(
-    state: &mut GameState,
-    target: Seat,
-    cards: Option<Vec<CardId>>,
-    sink: &mut S,
-) {
-    let Some(top) = state.stack.last_mut() else {
-        return;
-    };
-    let Frame::Slash(frame) = &mut top.frame else {
-        return;
-    };
-
-    match cards {
-        None => {
-            frame.dodged = false;
-            frame.stage = SlashStage::AfterJink;
-        }
-        Some(jink_cards) => {
-            sink.emit_with(|| GameEvent::CardUsed {
-                seat: target,
-                kind: CardKind::Jink,
-                cards: jink_cards.clone(),
-                targets: Vec::new(),
-            });
-            frame.jinks_used = frame.jinks_used.saturating_add(1);
-            frame.eight_diagram_checked = false;
-            if frame.jinks_used >= frame.jink_required {
-                frame.dodged = true;
-                frame.stage = SlashStage::AfterJink;
-            }
-            let mut f_cards = FixedVec::new();
-            for &c in &jink_cards {
-                f_cards.push(c);
-            }
-            state
-                .stack
-                .push(StackEntry::new(Frame::BasicEffect(BasicEffectFrame {
-                    actor: target,
-                    target,
-                    kind: BasicEffectKind::CleanupOnly,
-                    cards: f_cards,
-                })));
-            let moves: Vec<(CardId, Zone, Option<CardKind>)> = jink_cards
-                .into_iter()
-                .map(|c| (c, Zone::ProcessingZone, None))
-                .collect();
-            push_move_cards(state, &moves, MoveReason::Use, Some(target));
         }
     }
 }
@@ -1231,51 +891,21 @@ pub(crate) fn step_damage<S: EventSink>(state: &mut GameState, sink: &mut S) {
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Damage(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::BeforeDamage,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::BeforeDamage, state.active_turn_seat, None);
         }
         DamageStage::Modify => {
             frame.stage = DamageStage::Taken;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Damage(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::DamageModify,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::DamageModify, state.active_turn_seat, None);
         }
         DamageStage::Taken => {
             frame.stage = DamageStage::ApplyHp;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Damage(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::DamageTaken,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::DamageTaken, state.active_turn_seat, None);
         }
         DamageStage::ApplyHp => {
             // Elemental (Fire/Thunder) damage hitting a Chained seat immediately unchains it
@@ -1313,17 +943,7 @@ pub(crate) fn step_damage<S: EventSink>(state: &mut GameState, sink: &mut S) {
                 slot.frame = Frame::Damage(frame);
             }
             if state.players[target.index()].alive {
-                state
-                    .stack
-                    .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                        timing: Timing::Damaged,
-                        origin_seat: state.active_turn_seat,
-                        stage: TriggerStage::PreRefresh,
-                        bucket_idx: 0,
-                        seat_offset: 0,
-                        resolved_mask: 0,
-                        move_batch_idx: None,
-                    })));
+                push_trigger_window(state, Timing::Damaged, state.active_turn_seat, None);
             }
         }
         DamageStage::ChainPropagate => {
@@ -1340,56 +960,6 @@ pub(crate) fn step_damage<S: EventSink>(state: &mut GameState, sink: &mut S) {
             }
         }
     }
-}
-
-/// Shared helper for responding with cards (physical or `Spear` 2-card virtual `Slash`)
-/// into `ProcessingZone` followed by `BasicEffectKind::CleanupOnly`.
-/// Reused by `apply_duel_slash_response` and `apply_multi_trick_response`.
-pub(crate) fn push_card_response_to_processing<S: EventSink>(
-    state: &mut GameState,
-    responder: Seat,
-    resp_cards: Vec<CardId>,
-    skill_id: Option<SkillId>,
-    sink: &mut S,
-) {
-    let is_spear = skill_id == Some(SkillId::Spear);
-    let resp_kind = if is_spear {
-        sink.emit(GameEvent::SkillTriggered {
-            seat: responder,
-            skill_id: SkillId::Spear,
-            timing: Timing::CardUsing,
-        });
-        CardKind::Slash
-    } else {
-        card_def(resp_cards[0]).kind
-    };
-    let virtual_as = if is_spear {
-        Some(CardKind::Slash)
-    } else {
-        None
-    };
-    sink.emit_with(|| GameEvent::CardResponded {
-        seat: responder,
-        kind: resp_kind,
-        cards: resp_cards.clone(),
-    });
-    let mut f_cards = FixedVec::new();
-    for &c in &resp_cards {
-        f_cards.push(c);
-    }
-    state
-        .stack
-        .push(StackEntry::new(Frame::BasicEffect(BasicEffectFrame {
-            actor: responder,
-            target: responder,
-            kind: BasicEffectKind::CleanupOnly,
-            cards: f_cards,
-        })));
-    let moves: Vec<(CardId, Zone, Option<CardKind>)> = resp_cards
-        .into_iter()
-        .map(|c| (c, Zone::ProcessingZone, virtual_as))
-        .collect();
-    push_move_cards(state, &moves, MoveReason::Respond, Some(responder));
 }
 
 /// Move any of `cards` still in `Zone::ProcessingZone` to `Zone::DiscardPile` via `MoveCards`.

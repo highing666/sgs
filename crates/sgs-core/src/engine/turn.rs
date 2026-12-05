@@ -1,13 +1,12 @@
 use crate::engine::judge::push_delayed_trick_resolve;
 use crate::engine::movement::push_draw_cards;
+use crate::engine::{compute_playable_cards, compute_usable_skills, push_trigger_window};
 use crate::events::{EventSink, GameEvent};
+use crate::protocol::{PromptKind, SelectCardsReason};
 use crate::queries::{countable_hand_size, max_hand_size, next_alive_seat};
 use crate::skills::Timing;
-use crate::state::{
-    Frame, GameState, PendingDecision, PendingDecisionKind, PhaseFrame, PhaseStage, StackEntry,
-    TriggerStage, TriggerWindowFrame, TurnFrame, TurnStage,
-};
-use crate::types::{FixedVec, MatchResult, MatchStatus, Phase};
+use crate::state::{Frame, GameState, PhaseFrame, PhaseStage, StackEntry, TurnFrame, TurnStage};
+use crate::types::{CardId, FixedVec, MatchResult, MatchStatus, Phase};
 
 fn phase_start_timing(phase: Phase) -> Timing {
     match phase {
@@ -50,7 +49,7 @@ pub(crate) fn step_turn<S: EventSink>(state: &mut GameState, sink: &mut S) {
                 state.status = MatchStatus::Finished;
                 state.result = Some(MatchResult::DrawByTurnLimit);
                 state.active_phase = None;
-                state.pending = PendingDecision::default();
+                state.clear_decision();
                 state.pending_blind_map.clear();
                 sink.emit(GameEvent::MatchFinished {
                     result: MatchResult::DrawByTurnLimit,
@@ -97,17 +96,7 @@ pub(crate) fn step_turn<S: EventSink>(state: &mut GameState, sink: &mut S) {
             {
                 frame.stage = TurnStage::RunPhase(Phase::Prepare);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::TurnStart,
-                    origin_seat: seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::TurnStart, seat, None);
         }
         TurnStage::RunPhase(phase) => {
             if !state.players[seat.index()].alive {
@@ -131,6 +120,7 @@ pub(crate) fn step_turn<S: EventSink>(state: &mut GameState, sink: &mut S) {
                     phase,
                     stage: PhaseStage::Enter,
                     draw_count: 2,
+                    discard_required: 0,
                     judged_cards: FixedVec::new(),
                 })));
         }
@@ -177,17 +167,7 @@ pub(crate) fn step_phase<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Phase(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: phase_start_timing(phase),
-                    origin_seat: seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, phase_start_timing(phase), seat, None);
             false
         }
         PhaseStage::Execute => match phase {
@@ -235,33 +215,23 @@ pub(crate) fn step_phase<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
                 false
             }
             Phase::Play => {
-                let prompt_id = state.alloc_prompt_id();
                 frame.stage = PhaseStage::AwaitAction;
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::Phase(frame);
                 }
-                state.pending = PendingDecision {
-                    prompt_id,
-                    seat,
-                    kind: PendingDecisionKind::PlayPhase,
-                };
+                state.open_decision(seat);
                 true
             }
             Phase::Discard => {
                 let countable = countable_hand_size(state, seat);
                 let limit = max_hand_size(state, seat);
                 if countable > limit {
-                    let required_count = (countable - limit) as u8;
-                    let prompt_id = state.alloc_prompt_id();
+                    frame.discard_required = (countable - limit) as u8;
                     frame.stage = PhaseStage::AwaitAction;
                     if let Some(slot) = state.stack.last_mut() {
                         slot.frame = Frame::Phase(frame);
                     }
-                    state.pending = PendingDecision {
-                        prompt_id,
-                        seat,
-                        kind: PendingDecisionKind::DiscardPhase { required_count },
-                    };
+                    state.open_decision(seat);
                     true
                 } else {
                     frame.stage = PhaseStage::Exit;
@@ -275,12 +245,7 @@ pub(crate) fn step_phase<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
         PhaseStage::AwaitAction => {
             if !state.pending.is_active() {
                 if phase == Phase::Play && state.players[seat.index()].alive {
-                    let prompt_id = state.alloc_prompt_id();
-                    state.pending = PendingDecision {
-                        prompt_id,
-                        seat,
-                        kind: PendingDecisionKind::PlayPhase,
-                    };
+                    state.open_decision(seat);
                 } else {
                     frame.stage = PhaseStage::Exit;
                     if let Some(slot) = state.stack.last_mut() {
@@ -298,4 +263,57 @@ pub(crate) fn step_phase<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
             false
         }
     }
+}
+
+/// Build the `PromptKind` owned by the awaiting `PhaseFrame`.
+pub(crate) fn phase_prompt(state: &GameState, frame: &PhaseFrame) -> Option<PromptKind> {
+    match frame.phase {
+        Phase::Play => Some(PromptKind::PlayPhase {
+            playable_cards: compute_playable_cards(state, frame.seat),
+            usable_skills: compute_usable_skills(state, frame.seat),
+        }),
+        Phase::Discard => {
+            let required_count = frame.discard_required;
+            let exempt = state.players[frame.seat.index()].exempt_from_hand_limit;
+            let selectable_cards: Vec<CardId> = state
+                .zones
+                .hand(frame.seat)
+                .iter()
+                .copied()
+                .filter(|&c| !exempt.contains(c))
+                .collect();
+            let is_combinatorial = selectable_cards.len() > usize::from(required_count)
+                && required_count > 1
+                && selectable_cards.len() >= 5;
+            Some(PromptKind::SelectCards {
+                min_count: required_count,
+                max_count: required_count,
+                allow_pass: false,
+                selectable_cards,
+                reason: SelectCardsReason::DiscardPhase,
+                is_combinatorial,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn phase_prompt_label(frame: &PhaseFrame) -> Option<&'static str> {
+    match frame.phase {
+        Phase::Play => Some("PlayPhase"),
+        Phase::Discard => Some("SelectCards"),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(crate) fn is_discard_selectable(
+    state: &GameState,
+    frame: &PhaseFrame,
+    card_id: CardId,
+) -> bool {
+    state.zones.zone_of(card_id) == crate::types::Zone::Hand(frame.seat)
+        && !state.players[frame.seat.index()]
+            .exempt_from_hand_limit
+            .contains(card_id)
 }

@@ -175,13 +175,10 @@ fn t1_judge_01_nullification_arbitrary_depth_nesting_and_seat_order_restart() {
     // Returns to PlayPhase: depth=4 even -> was_nullified = false; all 4 Nullifications in DiscardPile
     let back = r4.expect_prompt(Seat(3));
     assert!(matches!(back.kind, PromptKind::PlayPhase { .. }));
-    let outcome4 = r4.state().last_nullify_outcome.expect("outcome recorded");
-    assert_eq!(outcome4.depth, 4);
-    assert!(!outcome4.was_nullified);
     for c in [nul3, nul6, nul0, nul2] {
         assert_eq!(r4.state().zones.zone_of(c), Zone::DiscardPile);
     }
-    assert!(r4.state().zones.processing_zone.is_empty());
+    assert!(r4.state().zones.processing_zone().is_empty());
     assert!(r4.events().iter().any(|e| matches!(
         e,
         GameEvent::NullifyResolved {
@@ -219,9 +216,15 @@ fn t1_judge_01_nullification_arbitrary_depth_nesting_and_seat_order_restart() {
 
     let back3 = r3.expect_prompt(Seat(3));
     assert!(matches!(back3.kind, PromptKind::PlayPhase { .. }));
-    let outcome3 = r3.state().last_nullify_outcome.expect("outcome recorded");
-    assert_eq!(outcome3.depth, 3);
-    assert!(outcome3.was_nullified);
+    assert!(r3.events().iter().any(|e| matches!(
+        e,
+        GameEvent::NullifyResolved {
+            trick_kind: CardKind::ExNihilo,
+            target_seat: Some(Seat(3)),
+            depth: 3,
+            was_nullified: true,
+        }
+    )));
 }
 
 #[test]
@@ -256,9 +259,15 @@ fn t1_judge_02_nullification_independent_per_target_isolation() {
     runner.apply(respond_card(nul1)).unwrap();
     runner.all_pass_current_window();
     let _ = runner.expect_prompt(Seat(0));
-    let outcome_t1 = runner.state().last_nullify_outcome.unwrap();
-    assert!(outcome_t1.was_nullified);
-    assert_eq!(outcome_t1.depth, 1);
+    assert!(runner.take_events().iter().any(|e| matches!(
+        e,
+        GameEvent::NullifyResolved {
+            trick_kind: CardKind::SavageAssault,
+            target_seat: Some(Seat(1)),
+            depth: 1,
+            was_nullified: true,
+        }
+    )));
 
     // Target 2: independent Nullify window for Seat(2) starts fresh at depth 0 and resolves effective!
     runner.state_mut().pending = Default::default();
@@ -278,9 +287,15 @@ fn t1_judge_02_nullification_independent_per_target_isolation() {
     ));
     runner.all_pass_current_window();
     let _ = runner.expect_prompt(Seat(0));
-    let outcome_t2 = runner.state().last_nullify_outcome.unwrap();
-    assert!(!outcome_t2.was_nullified);
-    assert_eq!(outcome_t2.depth, 0);
+    assert!(runner.events().iter().any(|e| matches!(
+        e,
+        GameEvent::NullifyResolved {
+            trick_kind: CardKind::SavageAssault,
+            target_seat: Some(Seat(2)),
+            depth: 0,
+            was_nullified: false,
+        }
+    )));
 }
 
 #[test]
@@ -290,7 +305,7 @@ fn t1_judge_03_judge_lifecycle_reshuffle_double_empty_and_capture_hook() {
         .draw_pile_top(&[CardSpec::exact(CardKind::Slash, Suit::Spade, Rank::SEVEN)])
         .start_at(Seat(0), Phase::Play)
         .build();
-    let pinned_id = runner.state().zones.draw_pile.as_slice()[0];
+    let pinned_id = runner.state().zones.draw_pile()[0];
     let _ = runner.expect_prompt(Seat(0));
     runner.state_mut().pending = Default::default();
 
@@ -298,15 +313,17 @@ fn t1_judge_03_judge_lifecycle_reshuffle_double_empty_and_capture_hook() {
     let back = runner.expect_prompt(Seat(0));
     assert!(matches!(back.kind, PromptKind::PlayPhase { .. }));
 
-    let res = runner
-        .state()
-        .last_judge_result
-        .expect("judge result recorded");
-    assert_eq!(res.card_id, pinned_id);
-    assert_eq!(res.suit, Suit::Spade);
-    assert_eq!(res.rank, Rank::SEVEN);
+    assert!(runner.events().iter().any(|e| matches!(
+        e,
+        GameEvent::JudgeResolved {
+            seat: Seat(0),
+            card_id,
+            suit: Suit::Spade,
+            rank: Rank::SEVEN,
+        } if *card_id == pinned_id
+    )));
     assert_eq!(runner.state().zones.zone_of(pinned_id), Zone::DiscardPile);
-    assert!(runner.state().zones.processing_zone.is_empty());
+    assert!(runner.state().zones.processing_zone().is_empty());
 
     let started_pos = runner
         .events()
@@ -346,7 +363,7 @@ fn t1_judge_03_judge_lifecycle_reshuffle_double_empty_and_capture_hook() {
         .draw_pile_top(&[CardSpec::exact(CardKind::Peach, Suit::Heart, Rank::THREE)])
         .start_at(Seat(0), Phase::Play)
         .build();
-    let cap_card = r_cap.state().zones.draw_pile.as_slice()[0];
+    let cap_card = r_cap.state().zones.draw_pile()[0];
     let _ = r_cap.expect_prompt(Seat(0));
     r_cap.state_mut().pending = Default::default();
 
@@ -366,7 +383,10 @@ fn t1_judge_03_judge_lifecycle_reshuffle_double_empty_and_capture_hook() {
         .unwrap();
     let _ = r_cap.expect_prompt(Seat(0));
     assert_eq!(r_cap.state().zones.zone_of(cap_card), Zone::Hand(Seat(0)));
-    assert_eq!(r_cap.state().last_judge_result.unwrap().card_id, cap_card);
+    assert!(r_cap.events().iter().any(|e| matches!(
+        e,
+        GameEvent::JudgeResolved { card_id, .. } if *card_id == cap_card
+    )));
 
     // Part C: Empty DrawPile reshuffles DiscardPile; double-empty safely skips without panic
     let mut r_reshuffle = ScenarioBuilder::new(2305)
@@ -374,17 +394,17 @@ fn t1_judge_03_judge_lifecycle_reshuffle_double_empty_and_capture_hook() {
         .move_draw_pile_tail_to_hand(0, Seat(7))
         .start_at(Seat(0), Phase::Play)
         .build();
-    assert!(r_reshuffle.state().zones.draw_pile.is_empty());
-    let disc_card = r_reshuffle.state().zones.discard_pile.as_slice()[0];
+    assert!(r_reshuffle.state().zones.draw_pile().is_empty());
+    let disc_card = r_reshuffle.state().zones.discard_pile()[0];
     let _ = r_reshuffle.expect_prompt(Seat(0));
     r_reshuffle.state_mut().pending = Default::default();
 
     push_judge(r_reshuffle.state_mut(), Seat(0));
     let _ = r_reshuffle.expect_prompt(Seat(0));
-    assert_eq!(
-        r_reshuffle.state().last_judge_result.unwrap().card_id,
-        disc_card
-    );
+    assert!(r_reshuffle.events().iter().any(|e| matches!(
+        e,
+        GameEvent::JudgeResolved { card_id, .. } if *card_id == disc_card
+    )));
     assert!(
         r_reshuffle
             .events()
@@ -396,14 +416,28 @@ fn t1_judge_03_judge_lifecycle_reshuffle_double_empty_and_capture_hook() {
         .move_draw_pile_tail_to_hand(0, Seat(7))
         .start_at(Seat(0), Phase::Play)
         .build();
-    assert!(r_empty.state().zones.draw_pile.is_empty());
-    assert!(r_empty.state().zones.discard_pile.is_empty());
+    assert!(r_empty.state().zones.draw_pile().is_empty());
+    assert!(r_empty.state().zones.discard_pile().is_empty());
     let _ = r_empty.expect_prompt(Seat(0));
     r_empty.state_mut().pending = Default::default();
+    r_empty.take_events();
 
     push_judge(r_empty.state_mut(), Seat(0));
     let _ = r_empty.expect_prompt(Seat(0));
-    assert!(r_empty.state().last_judge_result.is_none());
+    assert!(
+        !r_empty
+            .events()
+            .iter()
+            .any(|e| matches!(e, GameEvent::JudgeResolved { .. }))
+    );
+    assert!(r_empty.events().iter().any(|e| matches!(
+        e,
+        GameEvent::DrawSkippedEmptyDeck {
+            seat: Seat(0),
+            requested: 1,
+            actual: 0,
+        }
+    )));
 }
 
 #[test]
@@ -439,7 +473,7 @@ fn t1_judge_04_retrial_single_pass_seat_order_and_once_per_seat_enforcement() {
         .start_at(Seat(5), Phase::Play)
         .build();
 
-    let orig_judge = runner.state().zones.draw_pile.as_slice()[0];
+    let orig_judge = runner.state().zones.draw_pile()[0];
     let s6_club5 = runner.state().zones.hand(Seat(6))[0];
     let s1_heart6 = runner.state().zones.hand(Seat(1))[0];
 
@@ -523,13 +557,18 @@ fn t1_judge_04_retrial_single_pass_seat_order_and_once_per_seat_enforcement() {
     assert!(matches!(back.kind, PromptKind::PlayPhase { .. }));
 
     // Final judge result is Seat(1)'s Heart 6; s6_club5 was obtained into Seat(1)'s hand; s1_heart6 in DiscardPile!
-    let final_res = runner.state().last_judge_result.unwrap();
-    assert_eq!(final_res.card_id, s1_heart6);
-    assert_eq!(final_res.suit, Suit::Heart);
-    assert_eq!(final_res.rank, Rank::SIX);
+    assert!(runner.events().iter().any(|e| matches!(
+        e,
+        GameEvent::JudgeResolved {
+            seat: Seat(5),
+            card_id,
+            suit: Suit::Heart,
+            rank: Rank::SIX,
+        } if *card_id == s1_heart6
+    )));
     assert_eq!(runner.state().zones.zone_of(s6_club5), Zone::Hand(Seat(1)));
     assert_eq!(runner.state().zones.zone_of(s1_heart6), Zone::DiscardPile);
-    assert!(runner.state().zones.processing_zone.is_empty());
+    assert!(runner.state().zones.processing_zone().is_empty());
 
     // Exactly 2 JudgeRetried events (Seat 6 then Seat 1), never looping back
     let retrial_events: Vec<Seat> = runner
@@ -791,7 +830,7 @@ fn t1_judge_07_lightning_hit_sourceless_thunder_dying_death_no_rebel_reward() {
     assert!(!r_kill.state().players[3].alive);
     assert_eq!(r_kill.state().zones.zone_of(lit3), Zone::DiscardPile);
     assert_eq!(r_kill.state().zones.zone_of(ind3), Zone::DiscardPile);
-    assert!(r_kill.state().zones.processing_zone.is_empty());
+    assert!(r_kill.state().zones.processing_zone().is_empty());
 
     // Verify 3 sourceless Thunder damage and PlayerDied { killer: None }
     assert!(r_kill.events().iter().any(|e| matches!(

@@ -50,7 +50,7 @@ fn t3_09_new_match_two_stage_draft_determinism_pools_zero_leakage_and_opening_de
     }
 
     // All 160 cards start in DrawPile before draft completes
-    assert_eq!(state_a.zones.draw_pile.len(), 160);
+    assert_eq!(state_a.zones.draw_pile().len(), 160);
 
     let mut sink = RecordingSink::new();
 
@@ -207,7 +207,7 @@ fn t3_09_new_match_two_stage_draft_determinism_pools_zero_leakage_and_opening_de
         assert!(state_a.players[usize::from(s)].general_revealed);
         assert_eq!(state_a.zones.hand(Seat(s)).len(), 4);
     }
-    assert_eq!(state_a.zones.draw_pile.len(), 128);
+    assert_eq!(state_a.zones.draw_pile().len(), 128);
 
     // 4. Stepping now enters Lord's Turn 1 PlayPhase (Prepare -> Judge -> Draw 2 -> Play)
     let first_play = match step_until_decision(&mut state_a, &mut sink) {
@@ -241,7 +241,7 @@ fn t3_09_new_match_two_stage_draft_determinism_pools_zero_leakage_and_opening_de
     for s in 1..SEAT_COUNT {
         assert_eq!(state_a.zones.hand(Seat(s)).len(), 4);
     }
-    assert_eq!(state_a.zones.draw_pile.len(), 126);
+    assert_eq!(state_a.zones.draw_pile().len(), 126);
     assert!(state_a.verify_invariants().is_ok());
     assert!(verify_zero_leakage(&state_a).is_ok());
 
@@ -417,10 +417,15 @@ fn t3_10_determinize_preserves_viewer_projection_and_160_card_invariants_across_
         }
 
         // 5. Public zones & viewer's own known zones preserved exactly
-        assert_eq!(det.zones.discard_pile, truth.zones.discard_pile);
-        assert_eq!(det.zones.processing_zone, truth.zones.processing_zone);
-        assert_eq!(det.zones.equips, truth.zones.equips);
-        assert_eq!(det.zones.judge_zones, truth.zones.judge_zones);
+        assert_eq!(det.zones.discard_pile(), truth.zones.discard_pile());
+        assert_eq!(det.zones.processing_zone(), truth.zones.processing_zone());
+        for s in 0..SEAT_COUNT {
+            let seat = Seat(s);
+            for slot in sgs_core::EquipSlot::ALL {
+                assert_eq!(det.zones.equip(seat, slot), truth.zones.equip(seat, slot));
+            }
+            assert_eq!(det.zones.judge_zone(seat), truth.zones.judge_zone(seat));
+        }
         let pub_pile_truth: Vec<CardId> = truth
             .zones
             .special_pile_iter(Seat(4), SpecialPileKind::PublicPile)
@@ -448,7 +453,7 @@ fn t3_10_determinize_preserves_viewer_projection_and_160_card_invariants_across_
         }
 
         // 6. Unknown cards genuinely redistributed (draw pile order differs from truth)
-        assert_ne!(det.zones.draw_pile, truth.zones.draw_pile);
+        assert_ne!(det.zones.draw_pile(), truth.zones.draw_pile());
     }
 
     // 7. Determinize during active ChooseZoneCard blind-pick keeps pending_blind_map consistent
@@ -915,11 +920,14 @@ fn t3_14_determinize_mid_pindian_remaps_hidden_initiator_card_without_leak_or_co
         .expect("target pick must succeed on determinized state");
         let after = step_until_decision(&mut det, &mut sink);
         assert!(matches!(after, StepOutcome::NeedDecision(_)));
-        let outcome = det
-            .last_pindian_result
-            .expect("Pindian must resolve cleanly");
-        assert_eq!(outcome.initiator_card, remapped_init);
-        assert_eq!(outcome.target_card, target_card);
+        assert!(sink.events().iter().any(|e| matches!(
+            e,
+            sgs_core::GameEvent::PindianResult {
+                initiator_card,
+                target_card: tc,
+                ..
+            } if *initiator_card == remapped_init && *tc == target_card
+        )));
         assert_eq!(
             det.zones.zone_of(remapped_init),
             sgs_core::Zone::DiscardPile

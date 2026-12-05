@@ -127,12 +127,10 @@ mod ts_export_tests {
             !ts.contains("bigint"),
             "JSON wire protocol should not emit bigint:\n{ts}"
         );
-        if !sgs_core::skills::TEST_HOOKS_ENABLED {
-            assert!(
-                !ts.contains("Hook"),
-                "production TypeScript protocol must not expose test-only Hook* variants:\n{ts}"
-            );
-        }
+        assert!(
+            !ts.contains("Hook"),
+            "production TypeScript protocol must not expose test-only Hook* variants:\n{ts}"
+        );
         assert!(
             ts.contains("match_id: number"),
             "PlayerView/GodView must expose match_id: number:\n{ts}"
@@ -141,10 +139,6 @@ mod ts_export_tests {
 
     #[test]
     fn generated_protocol_ts_has_no_drift() {
-        if sgs_core::skills::TEST_HOOKS_ENABLED {
-            // Production protocol.ts intentionally excludes test-only Hook* variants.
-            return;
-        }
         let expected = render_protocol_ts();
         let committed = include_str!("../../../web/src/generated/protocol.ts");
         assert_eq!(

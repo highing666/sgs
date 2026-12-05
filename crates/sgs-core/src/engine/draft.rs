@@ -2,10 +2,11 @@
 
 use crate::deck::{GENERALS, general_def};
 use crate::events::{EventSink, GameEvent};
+use crate::protocol::PromptKind;
 use crate::rng::GameRng;
 use crate::state::{
     CardZones, DraftFrame, DraftStage, Frame, GameState, MOVE_BATCH_POOL_CAP, MoveBatch,
-    PendingDecision, PendingDecisionKind, PlayerState, StackEntry, TurnFrame, TurnStage,
+    PendingDecision, PlayerState, StackEntry, TurnFrame, TurnStage,
 };
 use crate::types::{
     FixedVec, GENERAL_COUNT, GeneralId, MatchConfig, MatchStatus, MoveReason, Role, SEAT_COUNT,
@@ -74,11 +75,6 @@ pub(crate) fn init_new_match(config: MatchConfig, seed: u64) -> GameState {
         pending: PendingDecision::default(),
         pending_blind_map: FixedVec::new(),
         draft_picks: [GeneralId(0); SEAT_COUNT as usize],
-        last_nullify_outcome: None,
-        last_judge_result: None,
-        last_pindian_result: None,
-        last_eight_diagram_succeeded: None,
-        last_slash_response: None,
     }
 }
 
@@ -134,6 +130,36 @@ fn build_other_pools(rng: &mut GameRng, lord_general: GeneralId) -> [[GeneralId;
     pools
 }
 
+/// Build the `PromptKind` owned by the awaiting `DraftFrame`.
+pub(crate) fn draft_prompt(frame: &DraftFrame) -> PromptKind {
+    match frame.stage {
+        DraftStage::LordPick => PromptKind::DraftLord {
+            candidates: frame.lord_candidates.to_vec(),
+        },
+        DraftStage::OthersPick { next_seat } => {
+            let pool_idx = usize::from(next_seat - 1);
+            PromptKind::DraftOther {
+                candidates: frame.other_pools[pool_idx].to_vec(),
+                lord_general: frame.lord_general,
+            }
+        }
+    }
+}
+
+pub(crate) fn draft_prompt_label(frame: &DraftFrame) -> &'static str {
+    match frame.stage {
+        DraftStage::LordPick => "DraftLord",
+        DraftStage::OthersPick { .. } => "DraftOther",
+    }
+}
+
+pub(crate) fn draft_candidates(frame: &DraftFrame) -> &[GeneralId] {
+    match frame.stage {
+        DraftStage::LordPick => &frame.lord_candidates,
+        DraftStage::OthersPick { next_seat } => &frame.other_pools[usize::from(next_seat - 1)],
+    }
+}
+
 /// Advance the top `DraftFrame`. Returns `true` when awaiting a `PickGeneral` decision.
 pub(crate) fn step_draft(state: &mut GameState) -> bool {
     let Some(&top) = state.stack.last() else {
@@ -145,27 +171,11 @@ pub(crate) fn step_draft(state: &mut GameState) -> bool {
 
     match frame.stage {
         DraftStage::LordPick => {
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: Seat::LORD,
-                kind: PendingDecisionKind::DraftLord {
-                    candidates: frame.lord_candidates,
-                },
-            };
+            state.open_decision(Seat::LORD);
             true
         }
         DraftStage::OthersPick { next_seat } => {
-            let pool_idx = usize::from(next_seat - 1);
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: Seat(next_seat),
-                kind: PendingDecisionKind::DraftOther {
-                    candidates: frame.other_pools[pool_idx],
-                    lord_general: frame.lord_general,
-                },
-            };
+            state.open_decision(Seat(next_seat));
             true
         }
     }
