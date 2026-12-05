@@ -275,7 +275,9 @@ fn skill_condition_met(
                     && !dmg.is_chained_propagation
                     && dmg.from_card.is_some_and(|cp| cp.kind.is_slash())
                     && state.players[dmg.target.index()].alive
-                    && crate::engine::equip::seat_has_hand_or_equip(state, dmg.target)
+                    && crate::engine::equip::seat_has_discardable_hand_or_equip(
+                        state, seat, dmg.target,
+                    )
             }),
         (SkillId::KylinBow, Timing::DamageTaken) => subject_damage_frame(state, subject_frame_idx)
             .is_some_and(|dmg| {
@@ -285,7 +287,7 @@ fn skill_condition_met(
                     && !dmg.is_chained_propagation
                     && dmg.from_card.is_some_and(|cp| cp.kind.is_slash())
                     && state.players[dmg.target.index()].alive
-                    && crate::engine::equip::seat_has_horse(state, dmg.target)
+                    && crate::engine::equip::seat_has_discardable_horse(state, seat, dmg.target)
             }),
         (SkillId::GudingBlade, Timing::DamageModify) => {
             subject_damage_frame(state, subject_frame_idx).is_some_and(|dmg| {
@@ -444,7 +446,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
         SkillId::KylinBow => {
             if let Some(dmg) = subject_damage_frame(state, subject_frame_idx)
                 && state.players[dmg.target.index()].alive
-                && crate::engine::equip::seat_has_horse(state, dmg.target)
+                && crate::engine::equip::seat_has_discardable_horse(state, seat, dmg.target)
             {
                 crate::engine::push_choose_zone_card(
                     state,
