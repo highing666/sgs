@@ -569,8 +569,8 @@ pub(crate) fn apply_conversion_use<S: EventSink>(
     _state: &mut GameState,
     _actor: Seat,
     _skill_id: SkillId,
-    _cards: Vec<CardId>,
-    _targets: Vec<Seat>,
+    _cards: &[CardId],
+    _targets: &[Seat],
     _recast: bool,
     _sink: &mut S,
 ) -> bool {
@@ -725,8 +725,8 @@ pub(crate) fn apply_active_skill<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
     skill_id: SkillId,
-    _cards: Vec<CardId>,
-    targets: Vec<Seat>,
+    _cards: &[CardId],
+    targets: &[Seat],
     _option: Option<u8>,
     sink: &mut S,
 ) -> bool {

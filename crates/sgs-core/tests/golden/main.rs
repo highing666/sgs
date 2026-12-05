@@ -5,6 +5,7 @@ mod tier1_judge;
 mod tier1_multi_tricks;
 mod tier1_tricks_single;
 mod tier1_weapons;
+mod tier2_compound_matrix;
 mod tier2_qun;
 mod tier2_shu_combat;
 mod tier2_shu_strategy;

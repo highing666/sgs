@@ -360,8 +360,8 @@ pub(crate) fn apply_conversion_use<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
     skill_id: SkillId,
-    cards: Vec<CardId>,
-    targets: Vec<Seat>,
+    cards: &[CardId],
+    targets: &[Seat],
     recast: bool,
     sink: &mut S,
 ) -> bool {
@@ -372,8 +372,8 @@ pub(crate) fn apply_conversion_use<S: EventSink>(
                 skill_id: SkillId::Huoji,
                 timing: Timing::CardUsing,
             });
-            let play = CardPlay::from_virtual(CardKind::FireAttack, &cards, Some(SkillId::Huoji));
-            tricks_single::apply_play_phase_single_trick(state, actor, play, &targets, sink);
+            let play = CardPlay::from_virtual(CardKind::FireAttack, cards, Some(SkillId::Huoji));
+            tricks_single::apply_play_phase_single_trick(state, actor, play, targets, sink);
             true
         }
         SkillId::Lianhuan => {
@@ -386,8 +386,8 @@ pub(crate) fn apply_conversion_use<S: EventSink>(
                 tricks_multi::apply_iron_chain_recast(state, actor, cards[0], sink);
             } else {
                 let play =
-                    CardPlay::from_virtual(CardKind::IronChain, &cards, Some(SkillId::Lianhuan));
-                tricks_multi::apply_play_phase_multi_trick(state, actor, play, &targets, sink);
+                    CardPlay::from_virtual(CardKind::IronChain, cards, Some(SkillId::Lianhuan));
+                tricks_multi::apply_play_phase_multi_trick(state, actor, play, targets, sink);
             }
             true
         }

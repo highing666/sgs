@@ -953,13 +953,7 @@ pub(crate) fn apply_play_phase_active_skill<S: EventSink>(
     sink: &mut S,
 ) {
     if crate::engine::skills::apply_active_skill(
-        state,
-        actor,
-        skill_id,
-        cards.clone(),
-        targets.clone(),
-        option,
-        sink,
+        state, actor, skill_id, &cards, &targets, option, sink,
     ) {
         return;
     }
@@ -978,13 +972,7 @@ pub(crate) fn apply_play_phase_use_card<S: EventSink>(
 ) {
     if let Some(sid) = skill_id
         && crate::engine::skills::apply_general_conversion_use(
-            state,
-            actor,
-            sid,
-            cards.clone(),
-            targets.clone(),
-            recast,
-            sink,
+            state, actor, sid, &cards, &targets, recast, sink,
         )
     {
         return;
