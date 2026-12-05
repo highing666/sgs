@@ -1,142 +1,134 @@
-pub mod combat;
-pub mod draft;
-pub mod equip;
-pub mod judge;
-pub mod movement;
-pub mod tricks_multi;
-pub mod tricks_single;
-pub mod triggers;
-pub mod turn;
+pub(crate) mod card_play;
+pub(crate) mod combat;
+pub(crate) mod draft;
+pub(crate) mod equip;
+pub(crate) mod judge;
+pub(crate) mod movement;
+pub(crate) mod request_card;
+pub(crate) mod tricks_multi;
+pub(crate) mod tricks_single;
+pub(crate) mod triggers;
+pub(crate) mod turn;
 
 use crate::deck::card_def;
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, ChooseZoneReason, PlayableCardHint, Prompt, PromptKind, RespondKind,
-    StepOutcome, UsableSkillHint, ZoneCardPick,
+    Action, ActionError, CardView, ChooseZoneReason, JudgeCardView, Prompt, PromptKind,
+    RespondKind, StepOutcome, ZoneCardPick,
 };
-use crate::queries::{alive_seats_in_order, is_valid_card_target};
 use crate::skills::SkillId;
 use crate::state::{
-    ChooseZoneCardFrame, ChooseZoneStage, EQUIP_SLOT_ALL_MASK, Frame, GameState, PendingDecision,
-    PendingDecisionKind, PhaseStage, StackEntry,
+    AxeStage, BladeStage, ChooseZoneCardFrame, ChooseZoneStage, DoubleSwordsStage,
+    EQUIP_SLOT_ALL_MASK, Frame, GameState, PhaseStage, PindianStage, SingleTrickStage, StackEntry,
+    TriggerStage,
 };
 use crate::types::{
-    CardId, CardKind, CardMask, CardPlay, EquipSlot, MatchResult, MatchStatus, MoveReason, Seat,
-    SpecialPileKind, Zone,
+    CardId, CardKind, CardMask, CardPlay, EquipSlot, GeneralId, HiddenHandSlot, MatchResult,
+    MatchStatus, MoveReason, Phase, Seat, SpecialPileKind, Zone,
 };
 use crate::view::{build_blind_hand_slots, current_prompt, resolve_blind_hand_slot};
 
+/// Canonical slice of all three physical Slash card kinds (shared across prompt construction & validation).
+pub(crate) const SLASH_CARD_KINDS: [CardKind; 3] =
+    [CardKind::Slash, CardKind::FireSlash, CardKind::ThunderSlash];
+
+pub use equip::{active_armor, active_weapon};
+pub use tricks_single::can_pindian;
+
+#[cfg(feature = "test-hooks")]
 pub use combat::{push_damage, push_lose_hp, push_slash};
-pub use equip::{
-    active_armor, active_weapon, armor_blocks_slash, armor_blocks_trick, push_eight_diagram,
-    push_respond_slash,
-};
+#[cfg(feature = "test-hooks")]
+pub use equip::{armor_blocks_slash, armor_blocks_trick, push_eight_diagram, push_respond_slash};
+#[cfg(feature = "test-hooks")]
 pub use judge::{apply_judge_retrial, push_judge, push_nullify_window};
+#[cfg(feature = "test-hooks")]
 pub use movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
+#[cfg(feature = "test-hooks")]
 pub use tricks_multi::{apply_iron_chain_recast, push_multi_trick};
-pub use tricks_single::{can_pindian, push_pindian};
+#[cfg(feature = "test-hooks")]
+pub use tricks_single::push_pindian;
 
-/// Pure uncached computation of all playable cards for `seat` during `Phase::Play`.
-pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<PlayableCardHint> {
-    let mut hints = combat::compute_playable_basic_cards(state, seat);
-    hints.extend(tricks_single::compute_playable_single_tricks(state, seat));
-    hints.extend(judge::compute_playable_delayed_tricks(state, seat));
-    hints.extend(tricks_multi::compute_playable_multi_tricks(state, seat));
-    hints.extend(equip::compute_playable_equipment_cards(state, seat));
-    hints
+#[cfg(not(feature = "test-hooks"))]
+#[allow(unused_imports)]
+pub(crate) use combat::{push_damage, push_slash};
+#[cfg(not(feature = "test-hooks"))]
+#[allow(unused_imports)]
+pub(crate) use equip::{armor_blocks_slash, armor_blocks_trick, push_eight_diagram};
+#[cfg(not(feature = "test-hooks"))]
+#[allow(unused_imports)]
+pub(crate) use judge::{apply_judge_retrial, push_judge, push_nullify_window};
+#[cfg(not(feature = "test-hooks"))]
+#[allow(unused_imports)]
+pub(crate) use movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
+#[cfg(not(feature = "test-hooks"))]
+#[allow(unused_imports)]
+pub(crate) use tricks_multi::{apply_iron_chain_recast, push_multi_trick};
+
+pub(crate) use triggers::{push_trigger_window, push_trigger_window_for};
+
+/// Typed return value delivered from a popping child continuation frame strictly to its
+/// immediate non-interrupted parent frame (eliminates blind stack scanning & global `last_*` registers).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FrameReturn {
+    Nullify(crate::state::NullifyOutcome),
+    Judge(Option<crate::state::JudgeResult>),
+    EightDiagram(bool),
+    AxeForcedHit,
+    Pindian(crate::state::PindianOutcome),
+    CardResponse(Option<CardPlay>),
 }
 
-/// Pure uncached computation of all usable active/conversion skills for `seat` during `Phase::Play`.
-pub(crate) fn compute_usable_skills(state: &GameState, seat: Seat) -> Vec<UsableSkillHint> {
-    equip::compute_usable_equipment_skills(state, seat)
-}
-
-fn ensure_no_unskilled_conversion(
-    actual: CardKind,
-    as_card: Option<CardKind>,
-) -> Result<(), ActionError> {
-    if let Some(k) = as_card
-        && k != actual
-    {
-        return Err(ActionError::InvalidCardSelection(format!(
-            "cannot treat {actual:?} as {k:?} without a conversion skill"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_play_phase_use_card(
-    state: &GameState,
-    actor: Seat,
-    cards: &[CardId],
-    targets: &[Seat],
-    as_card: Option<CardKind>,
-    recast: bool,
-    skill_id: Option<SkillId>,
-) -> Result<(), ActionError> {
-    if !recast && skill_id == Some(SkillId::Spear) {
-        return equip::validate_spear_play_phase(state, actor, cards, targets, as_card);
-    }
-    if skill_id.is_none() && cards.len() == 1 && state.zones.zone_of(cards[0]) == Zone::Hand(actor)
-    {
-        let def = card_def(cards[0]);
-        if !recast && tricks_single::is_single_target_trick(def.kind) {
-            ensure_no_unskilled_conversion(def.kind, as_card)?;
-            return tricks_single::validate_play_phase_single_trick(
-                state, actor, cards[0], targets,
-            );
-        }
-        if !recast
-            && matches!(
-                def.kind,
-                CardKind::Indulgence | CardKind::SupplyShortage | CardKind::Lightning
-            )
-        {
-            ensure_no_unskilled_conversion(def.kind, as_card)?;
-            return judge::validate_play_phase_delayed_trick(state, actor, cards[0], targets);
-        }
-        if tricks_multi::is_multi_trick_kind(def.kind) {
-            return tricks_multi::validate_play_phase_multi_trick(
-                state, actor, cards[0], targets, as_card, recast,
-            );
-        }
-        if !recast && def.kind.equip_slot().is_some() {
-            ensure_no_unskilled_conversion(def.kind, as_card)?;
-            return equip::validate_play_phase_equipment(state, actor, cards[0], targets);
-        }
-    }
-    combat::validate_play_phase_use_card(state, actor, cards, targets, as_card, recast, skill_id)
-}
-
-fn apply_play_phase_use_card<S: EventSink>(
+/// Deliver `ret` strictly to the immediate non-interrupted parent frame on top of `state.stack`.
+pub(crate) fn deliver_return_to_parent<S: EventSink>(
     state: &mut GameState,
-    actor: Seat,
-    cards: Vec<CardId>,
-    targets: Vec<Seat>,
-    recast: bool,
-    skill_id: Option<SkillId>,
+    ret: FrameReturn,
     sink: &mut S,
 ) {
-    if skill_id == Some(SkillId::Spear) {
-        equip::apply_spear_play_phase(state, actor, cards, targets, sink);
+    let Some(parent_idx) = state.stack.iter().rposition(|e| !e.interrupted) else {
         return;
-    }
-    let kind = card_def(cards[0]).kind;
-    if tricks_single::is_single_target_trick(kind) {
-        tricks_single::apply_play_phase_single_trick(state, actor, cards[0], &targets, sink);
-    } else if matches!(
-        kind,
-        CardKind::Indulgence | CardKind::SupplyShortage | CardKind::Lightning
-    ) {
-        judge::apply_play_phase_delayed_trick(state, actor, cards[0], &targets, sink);
-    } else if tricks_multi::is_multi_trick_kind(kind) {
-        tricks_multi::apply_play_phase_multi_trick(state, actor, cards[0], &targets, recast, sink);
-    } else if kind.equip_slot().is_some() {
-        equip::apply_play_phase_equipment(state, actor, cards[0], sink);
-    } else {
-        combat::apply_play_phase_use_card(state, actor, cards, targets, sink);
+    };
+    match ret {
+        FrameReturn::Nullify(o) => match &mut state.stack.as_mut_slice()[parent_idx].frame {
+            Frame::DelayedTrick(f) => f.nullified = o.was_nullified,
+            Frame::MultiTrick(f) => f.current_target_nullified = o.was_nullified,
+            Frame::SingleTrick(f) => f.nullified = o.was_nullified,
+            _ => {}
+        },
+        FrameReturn::Judge(r) => match &mut state.stack.as_mut_slice()[parent_idx].frame {
+            Frame::DelayedTrick(f) => f.judge_result = r,
+            Frame::EightDiagram(f) => f.judge_result = r,
+            _ => {}
+        },
+        FrameReturn::EightDiagram(succeeded) => {
+            if matches!(
+                state.stack.as_slice()[parent_idx].frame,
+                Frame::RequestCard(_)
+            ) {
+                request_card::on_request_card_eight_diagram(state, succeeded, sink);
+            }
+        }
+        FrameReturn::AxeForcedHit => {
+            if let Frame::Slash(slash) = &mut state.stack.as_mut_slice()[parent_idx].frame {
+                combat::on_slash_axe_forced_hit(slash);
+            }
+        }
+        FrameReturn::CardResponse(response) => match state.stack.as_slice()[parent_idx].frame {
+            Frame::Slash(_) => {
+                if let Frame::Slash(slash) = &mut state.stack.as_mut_slice()[parent_idx].frame {
+                    combat::on_slash_card_response(slash, response);
+                }
+            }
+            Frame::MultiTrick(_) => tricks_multi::on_multi_trick_card_response(state, response),
+            Frame::SingleTrick(_) => {
+                tricks_single::on_single_trick_card_response(state, response, sink);
+            }
+            Frame::Blade(_) => equip::on_blade_card_response(state, response, sink),
+            _ => {}
+        },
+        FrameReturn::Pindian(_) => {}
     }
 }
+pub(crate) use card_play::{compute_playable_cards, compute_usable_skills};
 
 /// Request parameters for pushing a zero-leakage blind-pick `ChooseZoneCard` continuation frame.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -197,7 +189,7 @@ pub fn push_choose_zone_card(state: &mut GameState, req: ChooseZoneRequest) {
 /// Mark frames from stack top down to (and including) the nearest boundary frame as `interrupted`
 /// so `step_until_decision` unwinds them strictly LIFO executing each frame's `Cleanup` without panic.
 pub fn interrupt_to_boundary(state: &mut GameState) {
-    state.pending = PendingDecision::default();
+    state.clear_decision();
     state.pending_blind_map.clear();
     for entry in state.stack.iter_mut().rev() {
         entry.interrupted = true;
@@ -275,13 +267,7 @@ pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                 let entry = state.stack.pop().expect("stack non-empty");
                 cleanup_frame(state, entry.frame, sink);
             }
-            Frame::Slash(_) => {
-                if combat::step_slash(state, sink)
-                    && let Some(prompt) = current_prompt(state)
-                {
-                    return StepOutcome::NeedDecision(prompt);
-                }
-            }
+            Frame::Slash(_) => combat::step_slash(state, sink),
             Frame::BasicEffect(_) => combat::step_basic_effect(state, sink),
             Frame::Damage(_) => combat::step_damage(state, sink),
             Frame::LoseHp(_) => combat::step_lose_hp(state, sink),
@@ -338,8 +324,8 @@ pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                     return StepOutcome::NeedDecision(prompt);
                 }
             }
-            Frame::RespondSlash(_) => {
-                if equip::step_respond_slash(state)
+            Frame::RequestCard(_) => {
+                if request_card::step_request_card(state, sink)
                     && let Some(prompt) = current_prompt(state)
                 {
                     return StepOutcome::NeedDecision(prompt);
@@ -384,7 +370,6 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
             let chooser = frame.chooser;
             let target = frame.target;
             let equip_slot_mask = frame.equip_slot_mask;
-            let reason = frame.reason;
             let allow_hand = frame.allow_hand && !state.zones.hand(target).is_empty();
             let allow_equip = frame.allow_equip
                 && EquipSlot::ALL.iter().any(|&slot| {
@@ -398,25 +383,18 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
                 return false;
             }
 
+            // Persist the effective available zones on the frame so prompt & validation stay exact.
+            frame.allow_hand = allow_hand;
+            frame.allow_equip = allow_equip;
+            frame.allow_judge = allow_judge;
+
             if allow_hand {
                 let _ = build_blind_hand_slots(state, target);
             } else {
                 state.pending_blind_map.clear();
             }
 
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: chooser,
-                kind: PendingDecisionKind::ChooseZoneCard {
-                    target,
-                    allow_hand,
-                    allow_equip,
-                    allow_judge,
-                    equip_slot_mask,
-                    reason,
-                },
-            };
+            state.open_decision(chooser);
             true
         }
         ChooseZoneStage::Resolved => {
@@ -437,6 +415,111 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
             false
         }
     }
+}
+
+fn choose_zone_card_prompt(state: &GameState, frame: &ChooseZoneCardFrame) -> PromptKind {
+    let hand_slots = if frame.allow_hand {
+        (0..state.pending_blind_map.len())
+            .map(|i| HiddenHandSlot(i as u8))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let equips = if frame.allow_equip {
+        EquipSlot::ALL
+            .iter()
+            .filter(|slot| (frame.equip_slot_mask & (1 << slot.index())) != 0)
+            .filter_map(|&slot| {
+                state
+                    .zones
+                    .equip(frame.target, slot)
+                    .map(CardView::from_card_id)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let judge_zone = if frame.allow_judge {
+        state
+            .zones
+            .judge_zone(frame.target)
+            .iter()
+            .map(|jc| JudgeCardView {
+                card: CardView::from_card_id(jc.card_id),
+                virtual_as: jc.virtual_as,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    PromptKind::ChooseZoneCard {
+        target: frame.target,
+        hand_slots,
+        equips,
+        judge_zone,
+        allow_hand: frame.allow_hand,
+        allow_equip: frame.allow_equip,
+        allow_judge: frame.allow_judge,
+        reason: frame.reason,
+    }
+}
+
+/// Zero-allocation static prompt label derived directly from the active top continuation `Frame`.
+pub(crate) fn active_prompt_label(state: &GameState) -> Option<&'static str> {
+    if !state.pending.is_active() {
+        return None;
+    }
+    let top = state.stack.last()?;
+    match &top.frame {
+        Frame::Draft(f) => Some(draft::draft_prompt_label(f)),
+        Frame::Phase(f) => turn::phase_prompt_label(f),
+        Frame::TriggerWindow(f) if f.stage == TriggerStage::AwaitChoice => {
+            Some("choose_trigger_skill")
+        }
+        Frame::ChooseZoneCard(_) => Some("choose_zone_card"),
+        Frame::Dying(_) | Frame::Nullify(_) | Frame::RequestCard(_) => Some("respond_card"),
+        Frame::Retrial(_) | Frame::Pindian(_) => Some("select_cards"),
+        Frame::MultiTrick(f) => tricks_multi::multi_trick_prompt_label(f),
+        Frame::SingleTrick(f) => tricks_single::single_trick_prompt_label(f),
+        Frame::EightDiagram(_) | Frame::Blade(_) => Some("choose_trigger_skill"),
+        Frame::DoubleSwords(f) => Some(equip::double_swords_prompt_label(f)),
+        Frame::Axe(f) => Some(equip::axe_prompt_label(f)),
+        _ => None,
+    }
+}
+
+/// Build the active `Prompt` DTO directly from the owning top continuation `Frame`.
+pub(crate) fn build_active_prompt(state: &GameState) -> Option<Prompt> {
+    if !state.pending.is_active() {
+        return None;
+    }
+    let seat = state.pending.seat;
+    let top = state.stack.last()?;
+    let kind = match &top.frame {
+        Frame::Draft(f) => draft::draft_prompt(f),
+        Frame::Phase(f) => turn::phase_prompt(state, f)?,
+        Frame::TriggerWindow(f) if f.stage == TriggerStage::AwaitChoice => {
+            triggers::trigger_window_prompt(state, f)
+        }
+        Frame::ChooseZoneCard(f) => choose_zone_card_prompt(state, f),
+        Frame::Dying(f) => combat::dying_prompt(state, f, seat),
+        Frame::Nullify(f) => judge::nullify_prompt(f),
+        Frame::Retrial(f) => judge::retrial_prompt(state, f),
+        Frame::MultiTrick(f) => tricks_multi::multi_trick_prompt(state, f)?,
+        Frame::SingleTrick(f) => tricks_single::single_trick_prompt(state, f)?,
+        Frame::Pindian(_) => tricks_single::pindian_prompt(state, seat),
+        Frame::RequestCard(f) => request_card::request_card_prompt(f),
+        Frame::EightDiagram(_) => equip::eight_diagram_prompt(),
+        Frame::DoubleSwords(f) => equip::double_swords_prompt(state, f),
+        Frame::Blade(_) => equip::blade_prompt(),
+        Frame::Axe(f) => equip::axe_prompt(state, f),
+        _ => return None,
+    };
+    Some(Prompt {
+        id: state.pending.prompt_id,
+        seat,
+        kind,
+    })
 }
 
 /// Panic-free LIFO `Cleanup` executed when unwinding interrupted frames (ADR-0004).
@@ -554,7 +637,7 @@ fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S
             combat::cleanup_processing_cards_raw(state, in_flight.as_slice(), sink);
             Some("pindian")
         }
-        Frame::RespondSlash(_) => Some("respond_slash"),
+        Frame::RequestCard(_) => Some("request_card"),
         Frame::DoubleSwords(_) => Some("double_swords"),
         Frame::Blade(_) => Some("blade"),
         Frame::Axe(_) => Some("axe"),
@@ -564,6 +647,349 @@ fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S
         sink.emit_with(|| GameEvent::CascadeCleanupExecuted {
             frame_label: frame_label.to_owned(),
         });
+    }
+}
+
+fn validate_play_phase_action(
+    state: &GameState,
+    seat: Seat,
+    action: &Action,
+) -> Result<(), ActionError> {
+    match action {
+        Action::EndPlayPhase => Ok(()),
+        Action::UseCard {
+            cards,
+            targets,
+            as_card,
+            recast,
+            skill_id,
+        } => card_play::validate_play_phase_use_card(
+            state, seat, cards, targets, *as_card, *recast, *skill_id,
+        ),
+        Action::UseActiveSkill {
+            skill_id,
+            cards,
+            targets,
+            option,
+        } => card_play::validate_play_phase_active_skill(
+            state, seat, *skill_id, cards, targets, *option,
+        ),
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+fn validate_select_cards_with(
+    action: &Action,
+    min_count: u8,
+    max_count: u8,
+    allow_pass: bool,
+    is_selectable: impl Fn(CardId) -> bool,
+) -> Result<(), ActionError> {
+    match action {
+        Action::Pass => {
+            if allow_pass {
+                Ok(())
+            } else {
+                Err(ActionError::PassNotAllowed)
+            }
+        }
+        Action::ConfirmCards { cards } => {
+            let len = cards.len();
+            if len < usize::from(min_count) || len > usize::from(max_count) {
+                return Err(ActionError::CardCountOutOfRange {
+                    min: min_count,
+                    max: max_count,
+                    actual: len as u8,
+                });
+            }
+            for (i, &c) in cards.iter().enumerate() {
+                if cards[..i].contains(&c) {
+                    return Err(ActionError::DuplicateCard(c));
+                }
+                if !is_selectable(c) {
+                    return Err(ActionError::InvalidCardSelection(format!(
+                        "card {c:?} is not selectable"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+fn validate_trigger_skill_with(
+    action: &Action,
+    has_option: impl Fn(SkillId) -> bool,
+) -> Result<(), ActionError> {
+    match action {
+        Action::Pass => Ok(()),
+        Action::TriggerSkill { skill_id } => {
+            if has_option(*skill_id) {
+                Ok(())
+            } else {
+                Err(ActionError::InvalidSkillChoice(*skill_id))
+            }
+        }
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+fn validate_draft_pick_with(action: &Action, candidates: &[GeneralId]) -> Result<(), ActionError> {
+    match action {
+        Action::PickGeneral { general_id } if candidates.contains(general_id) => Ok(()),
+        Action::PickGeneral { .. } => Err(ActionError::InvalidCardSelection(
+            "general not in pool".into(),
+        )),
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_respond_card_with(
+    state: &GameState,
+    seat: Seat,
+    action: &Action,
+    respond_kind: RespondKind,
+    required_cards: &[CardKind],
+    min_count: u8,
+    max_count: u8,
+    allow_pass: bool,
+    dying_allow_alcohol: Option<bool>,
+) -> Result<(), ActionError> {
+    match action {
+        Action::Pass if allow_pass => Ok(()),
+        Action::Pass => Err(ActionError::PassNotAllowed),
+        Action::SubmitResponse {
+            cards,
+            as_card,
+            skill_id,
+        } => {
+            if let Some(sid) = *skill_id {
+                return card_play::validate_response_conversion(
+                    state,
+                    seat,
+                    sid,
+                    respond_kind,
+                    required_cards,
+                    cards,
+                    *as_card,
+                );
+            }
+            let len = cards.len();
+            if len < usize::from(min_count) || len > usize::from(max_count) {
+                return Err(ActionError::CardCountOutOfRange {
+                    min: min_count,
+                    max: max_count,
+                    actual: len as u8,
+                });
+            }
+            for (i, &c) in cards.iter().enumerate() {
+                if cards[..i].contains(&c) {
+                    return Err(ActionError::DuplicateCard(c));
+                }
+                if state.zones.zone_of(c) != Zone::Hand(seat) {
+                    return Err(ActionError::InvalidCardSelection(format!(
+                        "card {c:?} is not in {seat:?}'s hand"
+                    )));
+                }
+            }
+            let def = card_def(cards[0]);
+            let effective_kind = as_card.unwrap_or(def.kind);
+            if effective_kind != def.kind {
+                return Err(ActionError::InvalidCardSelection(format!(
+                    "cannot treat {:?} as {effective_kind:?} without a skill",
+                    def.kind
+                )));
+            }
+            if !required_cards.contains(&effective_kind) {
+                return Err(ActionError::InvalidCardSelection(format!(
+                    "card {effective_kind:?} does not match required {required_cards:?}"
+                )));
+            }
+            if let Some(allow_alcohol) = dying_allow_alcohol
+                && effective_kind == CardKind::Alcohol
+                && !allow_alcohol
+            {
+                return Err(ActionError::InvalidCardSelection(
+                    "only the dying seat may use Alcohol".into(),
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+/// Zero-allocation rules validation directly against the awaiting top continuation `Frame`.
+fn validate_active_frame_action(state: &GameState, action: &Action) -> Result<(), ActionError> {
+    if state.status == MatchStatus::Finished {
+        return Err(ActionError::MatchAlreadyFinished);
+    }
+    if !state.pending.is_active() {
+        return Err(ActionError::NoActivePrompt);
+    }
+    let seat = state.pending.seat;
+    let Some(top) = state.stack.last() else {
+        return Err(ActionError::NoActivePrompt);
+    };
+    match &top.frame {
+        Frame::Draft(f) => validate_draft_pick_with(action, draft::draft_candidates(f)),
+        Frame::Phase(f) => match f.phase {
+            Phase::Play => validate_play_phase_action(state, seat, action),
+            Phase::Discard => validate_select_cards_with(
+                action,
+                f.discard_required,
+                f.discard_required,
+                false,
+                |c| turn::is_discard_selectable(state, f, c),
+            ),
+            _ => Err(ActionError::NoActivePrompt),
+        },
+        Frame::TriggerWindow(f) if f.stage == TriggerStage::AwaitChoice => {
+            validate_trigger_skill_with(action, |sid| {
+                triggers::trigger_window_has_option(state, f, sid)
+            })
+        }
+        Frame::ChooseZoneCard(f) => match action {
+            Action::PickZoneCard { pick } => match pick {
+                ZoneCardPick::Hand { slot } => {
+                    if !f.allow_hand {
+                        return Err(ActionError::InvalidZonePick("hand pick not allowed".into()));
+                    }
+                    if resolve_blind_hand_slot(state, *slot).is_none() {
+                        return Err(ActionError::InvalidZonePick(format!(
+                            "invalid hidden hand slot {slot:?}"
+                        )));
+                    }
+                    Ok(())
+                }
+                ZoneCardPick::Equip { slot } => {
+                    if !f.allow_equip {
+                        return Err(ActionError::InvalidZonePick(
+                            "equip pick not allowed".into(),
+                        ));
+                    }
+                    if state.zones.equip(f.target, *slot).is_none() {
+                        return Err(ActionError::InvalidZonePick(format!(
+                            "equip slot {slot:?} is empty"
+                        )));
+                    }
+                    if (f.equip_slot_mask & (1 << slot.index())) == 0 {
+                        return Err(ActionError::InvalidZonePick(format!(
+                            "equip slot {slot:?} is not eligible for this pick"
+                        )));
+                    }
+                    Ok(())
+                }
+                ZoneCardPick::Judge { index } => {
+                    if !f.allow_judge {
+                        return Err(ActionError::InvalidZonePick(
+                            "judge pick not allowed".into(),
+                        ));
+                    }
+                    if usize::from(*index) >= state.zones.judge_zone(f.target).len() {
+                        return Err(ActionError::InvalidZonePick(format!(
+                            "judge index {index} out of bounds"
+                        )));
+                    }
+                    Ok(())
+                }
+            },
+            _ => Err(ActionError::WrongActionForPrompt),
+        },
+        Frame::Dying(f) => {
+            let allow_alcohol = seat == f.dying_seat;
+            let required: &[CardKind] = if allow_alcohol {
+                &[CardKind::Peach, CardKind::Alcohol]
+            } else {
+                &[CardKind::Peach]
+            };
+            validate_respond_card_with(
+                state,
+                seat,
+                action,
+                RespondKind::Use,
+                required,
+                1,
+                1,
+                true,
+                Some(allow_alcohol),
+            )
+        }
+        Frame::Nullify(_) => validate_respond_card_with(
+            state,
+            seat,
+            action,
+            RespondKind::Use,
+            &[CardKind::Nullification],
+            1,
+            1,
+            true,
+            None,
+        ),
+        Frame::Retrial(f) => validate_select_cards_with(action, 1, 1, true, |c| {
+            judge::is_retrial_card_eligible(state, f, c)
+        }),
+        Frame::MultiTrick(f) if f.card_play.kind == CardKind::AmazingGrace => {
+            validate_select_cards_with(action, 1, 1, false, |c| {
+                tricks_multi::is_amazing_grace_card_selectable(state, f, c)
+            })
+        }
+        Frame::SingleTrick(f) => match f.stage {
+            SingleTrickStage::FireAttackAwaitShow => {
+                validate_select_cards_with(action, 1, 1, false, |c| {
+                    state.zones.zone_of(c) == Zone::Hand(f.target)
+                })
+            }
+            SingleTrickStage::FireAttackAwaitDiscard { shown_suit } => {
+                validate_select_cards_with(action, 1, 1, true, |c| {
+                    state.zones.zone_of(c) == Zone::Hand(f.user) && card_def(c).suit == shown_suit
+                })
+            }
+            _ => Err(ActionError::NoActivePrompt),
+        },
+        Frame::Pindian(_) => validate_select_cards_with(action, 1, 1, false, |c| {
+            state.zones.zone_of(c) == Zone::Hand(seat)
+        }),
+        Frame::RequestCard(f) => validate_respond_card_with(
+            state,
+            seat,
+            action,
+            f.respond_kind,
+            request_card::required_cards_slice(f.card_kind),
+            1,
+            1,
+            true,
+            None,
+        ),
+        Frame::EightDiagram(_) => {
+            validate_trigger_skill_with(action, |sid| sid == SkillId::EightDiagram)
+        }
+        Frame::DoubleSwords(f) => match f.stage {
+            DoubleSwordsStage::ChooseOption => match action {
+                Action::SelectOption { option_index } if *option_index < 2 => Ok(()),
+                Action::SelectOption { option_index } => {
+                    Err(ActionError::InvalidOptionIndex(*option_index))
+                }
+                _ => Err(ActionError::WrongActionForPrompt),
+            },
+            DoubleSwordsStage::SelectDiscard => {
+                validate_select_cards_with(action, 1, 1, false, |c| {
+                    state.zones.zone_of(c) == Zone::Hand(f.target)
+                })
+            }
+        },
+        Frame::Blade(f) if f.stage == BladeStage::AskTrigger => {
+            validate_trigger_skill_with(action, |sid| sid == SkillId::Blade)
+        }
+        Frame::Axe(f) => match f.stage {
+            AxeStage::AskTrigger => validate_trigger_skill_with(action, |sid| sid == SkillId::Axe),
+            AxeStage::SelectDiscard => validate_select_cards_with(action, 2, 2, true, |c| {
+                equip::is_axe_card_eligible(state, f.user, c)
+            }),
+        },
+        _ => Err(ActionError::NoActivePrompt),
     }
 }
 
@@ -581,91 +1007,19 @@ pub fn validate_action(
     }
 
     match &prompt.kind {
-        PromptKind::PlayPhase { .. } => match action {
-            Action::EndPlayPhase => Ok(()),
-            Action::UseCard {
-                cards,
-                targets,
-                as_card,
-                recast,
-                skill_id,
-            } => validate_play_phase_use_card(
-                state,
-                prompt.seat,
-                cards,
-                targets,
-                *as_card,
-                *recast,
-                *skill_id,
-            ),
-            Action::UseActiveSkill {
-                skill_id,
-                cards,
-                targets,
-                option,
-            } => {
-                if *skill_id == SkillId::Spear && option.is_none() {
-                    equip::validate_spear_play_phase(
-                        state,
-                        prompt.seat,
-                        cards,
-                        targets,
-                        Some(CardKind::Slash),
-                    )
-                } else {
-                    Err(ActionError::InvalidSkillChoice(*skill_id))
-                }
-            }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
+        PromptKind::PlayPhase { .. } => validate_play_phase_action(state, prompt.seat, action),
         PromptKind::SelectCards {
             min_count,
             max_count,
             allow_pass,
             selectable_cards,
             ..
-        } => match action {
-            Action::Pass => {
-                if *allow_pass {
-                    Ok(())
-                } else {
-                    Err(ActionError::PassNotAllowed)
-                }
-            }
-            Action::ConfirmCards { cards } => {
-                let len = cards.len();
-                if len < usize::from(*min_count) || len > usize::from(*max_count) {
-                    return Err(ActionError::CardCountOutOfRange {
-                        min: *min_count,
-                        max: *max_count,
-                        actual: len as u8,
-                    });
-                }
-                for (i, &c) in cards.iter().enumerate() {
-                    if cards[..i].contains(&c) {
-                        return Err(ActionError::DuplicateCard(c));
-                    }
-                    if !selectable_cards.contains(&c) {
-                        return Err(ActionError::InvalidCardSelection(format!(
-                            "card {c:?} is not selectable"
-                        )));
-                    }
-                }
-                Ok(())
-            }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
-        PromptKind::ChooseTriggerSkill { options, .. } => match action {
-            Action::Pass => Ok(()),
-            Action::TriggerSkill { skill_id } => {
-                if options.iter().any(|o| o.skill_id == *skill_id) {
-                    Ok(())
-                } else {
-                    Err(ActionError::InvalidSkillChoice(*skill_id))
-                }
-            }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
+        } => validate_select_cards_with(action, *min_count, *max_count, *allow_pass, |c| {
+            selectable_cards.contains(&c)
+        }),
+        PromptKind::ChooseTriggerSkill { options, .. } => {
+            validate_trigger_skill_with(action, |sid| options.iter().any(|o| o.skill_id == sid))
+        }
         PromptKind::ChooseZoneCard {
             target,
             hand_slots,
@@ -733,13 +1087,7 @@ pub fn validate_action(
             _ => Err(ActionError::WrongActionForPrompt),
         },
         PromptKind::DraftLord { candidates } | PromptKind::DraftOther { candidates, .. } => {
-            match action {
-                Action::PickGeneral { general_id } if candidates.contains(general_id) => Ok(()),
-                Action::PickGeneral { .. } => Err(ActionError::InvalidCardSelection(
-                    "general not in pool".into(),
-                )),
-                _ => Err(ActionError::WrongActionForPrompt),
-            }
+            validate_draft_pick_with(action, candidates)
         }
         PromptKind::RespondCard {
             respond_kind,
@@ -749,77 +1097,17 @@ pub fn validate_action(
             allow_pass,
             dying_ctx,
             ..
-        } => match action {
-            Action::Pass if *allow_pass => Ok(()),
-            Action::Pass => Err(ActionError::PassNotAllowed),
-            Action::SubmitResponse {
-                cards,
-                as_card,
-                skill_id,
-            } => {
-                if let Some(sid) = *skill_id {
-                    if sid == SkillId::Spear {
-                        if equip::active_weapon(state, prompt.seat) != Some(CardKind::Spear)
-                            || !matches!(respond_kind, RespondKind::Use | RespondKind::Respond)
-                            || !required_cards.contains(&CardKind::Slash)
-                        {
-                            return Err(ActionError::InvalidSkillChoice(SkillId::Spear));
-                        }
-                        if let Some(k) = as_card
-                            && *k != CardKind::Slash
-                        {
-                            return Err(ActionError::InvalidCardSelection(format!(
-                                "Spear only converts into Normal Slash, got {k:?}"
-                            )));
-                        }
-                        return equip::validate_spear_hand_pair(state, prompt.seat, cards);
-                    }
-                    return Err(ActionError::InvalidSkillChoice(sid));
-                }
-                let len = cards.len();
-                if len < usize::from(*min_count) || len > usize::from(*max_count) {
-                    return Err(ActionError::CardCountOutOfRange {
-                        min: *min_count,
-                        max: *max_count,
-                        actual: len as u8,
-                    });
-                }
-                for (i, &c) in cards.iter().enumerate() {
-                    if cards[..i].contains(&c) {
-                        return Err(ActionError::DuplicateCard(c));
-                    }
-                    if state.zones.zone_of(c) != Zone::Hand(prompt.seat) {
-                        return Err(ActionError::InvalidCardSelection(format!(
-                            "card {c:?} is not in {:?}'s hand",
-                            prompt.seat
-                        )));
-                    }
-                }
-                let def = card_def(cards[0]);
-                let effective_kind = as_card.unwrap_or(def.kind);
-                if effective_kind != def.kind {
-                    return Err(ActionError::InvalidCardSelection(format!(
-                        "cannot treat {:?} as {effective_kind:?} without a skill",
-                        def.kind
-                    )));
-                }
-                if !required_cards.contains(&effective_kind) {
-                    return Err(ActionError::InvalidCardSelection(format!(
-                        "card {effective_kind:?} does not match required {required_cards:?}"
-                    )));
-                }
-                if let Some(dying) = dying_ctx
-                    && effective_kind == CardKind::Alcohol
-                    && !dying.allow_alcohol
-                {
-                    return Err(ActionError::InvalidCardSelection(
-                        "only the dying seat may use Alcohol".into(),
-                    ));
-                }
-                Ok(())
-            }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
+        } => validate_respond_card_with(
+            state,
+            prompt.seat,
+            action,
+            *respond_kind,
+            required_cards,
+            *min_count,
+            *max_count,
+            *allow_pass,
+            dying_ctx.as_ref().map(|d| d.allow_alcohol),
+        ),
         PromptKind::SelectTargets {
             min_count,
             max_count,
@@ -1022,33 +1310,7 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
                     }
                 }
             }
-            if usable_skills.iter().any(|s| s.skill_id == SkillId::Spear) {
-                let hand = state.zones.hand(prompt.seat);
-                let dummy = CardPlay::from_virtual(CardKind::Slash, &[], Some(SkillId::Spear));
-                let targets: Vec<Seat> = alive_seats_in_order(state, prompt.seat)
-                    .iter()
-                    .copied()
-                    .filter(|&t| is_valid_card_target(state, prompt.seat, &dummy, t))
-                    .collect();
-                let mut added = 0usize;
-                'spear_loop: for i in 0..hand.len() {
-                    for j in (i + 1)..hand.len() {
-                        for &target in &targets {
-                            out.push(Action::UseCard {
-                                cards: vec![hand[i], hand[j]],
-                                targets: vec![target],
-                                as_card: Some(CardKind::Slash),
-                                recast: false,
-                                skill_id: Some(SkillId::Spear),
-                            });
-                            added += 1;
-                            if added >= 32 {
-                                break 'spear_loop;
-                            }
-                        }
-                    }
-                }
-            }
+            card_play::enumerate_play_phase_conversions(state, prompt.seat, usable_skills, out);
             out.push(Action::EndPlayPhase);
         }
         PromptKind::ChooseTriggerSkill { options, .. } => {
@@ -1160,26 +1422,13 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
                     });
                 }
             }
-            if matches!(respond_kind, RespondKind::Use | RespondKind::Respond)
-                && required_cards.contains(&CardKind::Slash)
-                && equip::active_weapon(state, prompt.seat) == Some(CardKind::Spear)
-            {
-                let hand = state.zones.hand(prompt.seat);
-                let mut added = 0usize;
-                'spear_resp: for i in 0..hand.len() {
-                    for j in (i + 1)..hand.len() {
-                        out.push(Action::SubmitResponse {
-                            cards: vec![hand[i], hand[j]],
-                            as_card: Some(CardKind::Slash),
-                            skill_id: Some(SkillId::Spear),
-                        });
-                        added += 1;
-                        if added >= 16 {
-                            break 'spear_resp;
-                        }
-                    }
-                }
-            }
+            card_play::enumerate_response_conversions(
+                state,
+                prompt.seat,
+                *respond_kind,
+                required_cards,
+                out,
+            );
             if *allow_pass {
                 out.push(Action::Pass);
             }
@@ -1269,28 +1518,24 @@ fn enumerate_combinations(
     }
 }
 
-/// Validate and apply a semantic atomic `Action` to the currently active `Prompt`.
+/// Validate and apply a semantic atomic `Action` directly to the awaiting top continuation `Frame`.
 pub fn apply_action<S: EventSink>(
     state: &mut GameState,
     action: Action,
     sink: &mut S,
 ) -> Result<(), ActionError> {
-    let prompt = current_prompt(state).ok_or(ActionError::NoActivePrompt)?;
-    validate_action(state, &prompt, &action)?;
+    validate_active_frame_action(state, &action)?;
 
-    let actor = prompt.seat;
+    let actor = state.pending.seat;
+    let top_frame = state.stack.last().ok_or(ActionError::NoActivePrompt)?.frame;
     state.frame_seq += 1;
+    state.clear_decision();
 
-    match (state.pending.kind, action) {
-        (
-            PendingDecisionKind::DraftLord { .. } | PendingDecisionKind::DraftOther { .. },
-            Action::PickGeneral { general_id },
-        ) => {
-            state.pending = PendingDecision::default();
+    match (top_frame, action) {
+        (Frame::Draft(_), Action::PickGeneral { general_id }) => {
             draft::apply_draft_pick(state, actor, general_id, sink);
         }
-        (PendingDecisionKind::PlayPhase, Action::EndPlayPhase) => {
-            state.pending = PendingDecision::default();
+        (Frame::Phase(f), Action::EndPlayPhase) if f.phase == Phase::Play => {
             if let Some(top) = state.stack.last_mut()
                 && let Frame::Phase(frame) = &mut top.frame
             {
@@ -1298,7 +1543,7 @@ pub fn apply_action<S: EventSink>(
             }
         }
         (
-            PendingDecisionKind::PlayPhase,
+            Frame::Phase(f),
             Action::UseCard {
                 cards,
                 targets,
@@ -1306,142 +1551,31 @@ pub fn apply_action<S: EventSink>(
                 skill_id,
                 ..
             },
-        ) => {
-            state.pending = PendingDecision::default();
-            apply_play_phase_use_card(state, actor, cards, targets, recast, skill_id, sink);
+        ) if f.phase == Phase::Play => {
+            card_play::apply_play_phase_use_card(
+                state, actor, cards, targets, recast, skill_id, sink,
+            );
         }
         (
-            PendingDecisionKind::PlayPhase,
+            Frame::Phase(f),
             Action::UseActiveSkill {
-                skill_id: SkillId::Spear,
+                skill_id,
                 cards,
                 targets,
                 ..
             },
-        ) => {
-            state.pending = PendingDecision::default();
-            equip::apply_spear_play_phase(state, actor, cards, targets, sink);
-        }
-        (PendingDecisionKind::RespondSlash { .. }, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            equip::apply_respond_slash(state, actor, None, None, sink);
-        }
-        (
-            PendingDecisionKind::RespondSlash { .. },
-            Action::SubmitResponse {
-                cards, skill_id, ..
-            },
-        ) => {
-            state.pending = PendingDecision::default();
-            equip::apply_respond_slash(state, actor, Some(cards), skill_id, sink);
-        }
-        (PendingDecisionKind::RespondSlashJink { target, .. }, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            combat::apply_slash_jink_response(state, target, None, sink);
-        }
-        (
-            PendingDecisionKind::RespondSlashJink { target, .. },
-            Action::SubmitResponse { cards, .. },
-        ) => {
-            state.pending = PendingDecision::default();
-            combat::apply_slash_jink_response(state, target, Some(cards), sink);
-        }
-        (PendingDecisionKind::RespondDying { .. }, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            combat::apply_dying_response(state, actor, None, sink);
-        }
-        (PendingDecisionKind::RespondDying { .. }, Action::SubmitResponse { cards, .. }) => {
-            state.pending = PendingDecision::default();
-            combat::apply_dying_response(state, actor, Some(cards), sink);
-        }
-        (PendingDecisionKind::RespondNullify { .. }, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            judge::apply_nullify_response(state, actor, None, sink);
-        }
-        (PendingDecisionKind::RespondNullify { .. }, Action::SubmitResponse { cards, .. }) => {
-            state.pending = PendingDecision::default();
-            judge::apply_nullify_response(state, actor, Some(cards), sink);
-        }
-        (PendingDecisionKind::RespondMultiTrick { target, .. }, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            tricks_multi::apply_multi_trick_response(state, target, None, None, sink);
-        }
-        (
-            PendingDecisionKind::RespondMultiTrick { target, .. },
-            Action::SubmitResponse {
-                cards, skill_id, ..
-            },
-        ) => {
-            state.pending = PendingDecision::default();
-            tricks_multi::apply_multi_trick_response(state, target, Some(cards), skill_id, sink);
-        }
-        (PendingDecisionKind::SelectAmazingGraceCard, Action::ConfirmCards { cards }) => {
-            state.pending = PendingDecision::default();
-            if let Some(&chosen) = cards.first() {
-                tricks_multi::apply_amazing_grace_pick(state, actor, chosen);
-            }
-        }
-        (PendingDecisionKind::SelectRetrialCard { .. }, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            judge::apply_retrial_selection(state, actor, None, sink);
-        }
-        (PendingDecisionKind::SelectRetrialCard { .. }, Action::ConfirmCards { cards }) => {
-            state.pending = PendingDecision::default();
-            judge::apply_retrial_selection(state, actor, cards.first().copied(), sink);
-        }
-        (PendingDecisionKind::RespondDuelSlash { .. }, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            tricks_single::apply_duel_slash_response(state, actor, None, None, sink);
-        }
-        (
-            PendingDecisionKind::RespondDuelSlash { .. },
-            Action::SubmitResponse {
-                cards, skill_id, ..
-            },
-        ) => {
-            state.pending = PendingDecision::default();
-            tricks_single::apply_duel_slash_response(state, actor, Some(cards), skill_id, sink);
-        }
-        (PendingDecisionKind::RespondCollateralSlash { .. }, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            tricks_single::apply_collateral_slash_response(state, actor, None, None, sink);
-        }
-        (
-            PendingDecisionKind::RespondCollateralSlash { .. },
-            Action::SubmitResponse {
-                cards, skill_id, ..
-            },
-        ) => {
-            state.pending = PendingDecision::default();
-            tricks_single::apply_collateral_slash_response(
+        ) if f.phase == Phase::Play => {
+            card_play::apply_play_phase_use_card(
                 state,
                 actor,
-                Some(cards),
-                skill_id,
+                cards,
+                targets,
+                false,
+                Some(skill_id),
                 sink,
             );
         }
-        (PendingDecisionKind::FireAttackShow { .. }, Action::ConfirmCards { cards }) => {
-            state.pending = PendingDecision::default();
-            tricks_single::apply_fire_attack_show(state, actor, cards[0], sink);
-        }
-        (PendingDecisionKind::FireAttackDiscard { .. }, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            tricks_single::apply_fire_attack_discard(state, actor, None);
-        }
-        (PendingDecisionKind::FireAttackDiscard { .. }, Action::ConfirmCards { cards }) => {
-            state.pending = PendingDecision::default();
-            tricks_single::apply_fire_attack_discard(state, actor, cards.first().copied());
-        }
-        (
-            PendingDecisionKind::SelectPindianCard { is_initiator, .. },
-            Action::ConfirmCards { cards },
-        ) => {
-            state.pending = PendingDecision::default();
-            tricks_single::apply_pindian_card_choice(state, actor, is_initiator, cards[0]);
-        }
-        (PendingDecisionKind::DiscardPhase { .. }, Action::ConfirmCards { cards }) => {
-            state.pending = PendingDecision::default();
+        (Frame::Phase(f), Action::ConfirmCards { cards }) if f.phase == Phase::Discard => {
             if let Some(top) = state.stack.last_mut()
                 && let Frame::Phase(frame) = &mut top.frame
             {
@@ -1453,41 +1587,22 @@ pub fn apply_action<S: EventSink>(
                 .collect();
             push_move_cards(state, &moves, MoveReason::Discard, Some(actor));
         }
-        (PendingDecisionKind::ChooseTriggerSkill { .. }, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            dispatch_trigger_skill_choice(state, None, sink);
+        (Frame::TriggerWindow(_), Action::Pass) => {
+            triggers::apply_trigger_choice(state, None, sink);
         }
-        (PendingDecisionKind::ChooseTriggerSkill { .. }, Action::TriggerSkill { skill_id }) => {
-            state.pending = PendingDecision::default();
-            dispatch_trigger_skill_choice(state, Some(skill_id), sink);
+        (Frame::TriggerWindow(_), Action::TriggerSkill { skill_id }) => {
+            triggers::apply_trigger_choice(state, Some(skill_id), sink);
         }
-        (PendingDecisionKind::BladeSlash { .. }, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            equip::apply_blade_slash_response(state, None, sink);
-        }
-        (PendingDecisionKind::BladeSlash { .. }, Action::SubmitResponse { cards, .. }) => {
-            state.pending = PendingDecision::default();
-            equip::apply_blade_slash_response(state, Some(cards), sink);
-        }
-        (PendingDecisionKind::AxeDiscard, Action::Pass) => {
-            state.pending = PendingDecision::default();
-            equip::apply_axe_discard(state, actor, None);
-        }
-        (PendingDecisionKind::AxeDiscard, Action::ConfirmCards { cards }) => {
-            state.pending = PendingDecision::default();
-            equip::apply_axe_discard(state, actor, Some(cards));
-        }
-        (PendingDecisionKind::ChooseZoneCard { target, .. }, Action::PickZoneCard { pick }) => {
+        (Frame::ChooseZoneCard(f), Action::PickZoneCard { pick }) => {
             let resolved_card = match pick {
                 ZoneCardPick::Hand { slot } => resolve_blind_hand_slot(state, slot),
-                ZoneCardPick::Equip { slot } => state.zones.equip(target, slot),
+                ZoneCardPick::Equip { slot } => state.zones.equip(f.target, slot),
                 ZoneCardPick::Judge { index } => state
                     .zones
-                    .judge_zone(target)
+                    .judge_zone(f.target)
                     .get(usize::from(index))
                     .map(|jc| jc.card_id),
             };
-            state.pending = PendingDecision::default();
             state.pending_blind_map.clear();
             if let Some(top) = state.stack.last_mut()
                 && let Frame::ChooseZoneCard(frame) = &mut top.frame
@@ -1496,18 +1611,96 @@ pub fn apply_action<S: EventSink>(
                 frame.stage = ChooseZoneStage::Resolved;
             }
         }
-        (PendingDecisionKind::DoubleSwordsChoice, Action::SelectOption { option_index }) => {
-            state.pending = PendingDecision::default();
+        (Frame::Dying(_), Action::Pass) => {
+            combat::apply_dying_response(state, actor, None, sink);
+        }
+        (Frame::Dying(_), Action::SubmitResponse { cards, .. }) => {
+            combat::apply_dying_response(state, actor, Some(cards), sink);
+        }
+        (Frame::Nullify(_), Action::Pass) => {
+            judge::apply_nullify_response(state, actor, None, sink);
+        }
+        (Frame::Nullify(_), Action::SubmitResponse { cards, .. }) => {
+            judge::apply_nullify_response(state, actor, Some(cards), sink);
+        }
+        (Frame::Retrial(_), Action::Pass) => {
+            judge::apply_retrial_selection(state, actor, None, sink);
+        }
+        (Frame::Retrial(_), Action::ConfirmCards { cards }) => {
+            judge::apply_retrial_selection(state, actor, cards.first().copied(), sink);
+        }
+        (Frame::MultiTrick(f), Action::ConfirmCards { cards })
+            if f.card_play.kind == CardKind::AmazingGrace =>
+        {
+            if let Some(&chosen) = cards.first() {
+                tricks_multi::apply_amazing_grace_pick(state, actor, chosen);
+            }
+        }
+        (Frame::SingleTrick(f), Action::Pass) => match f.stage {
+            SingleTrickStage::FireAttackAwaitDiscard { .. } => {
+                tricks_single::apply_fire_attack_discard(state, actor, None);
+            }
+            _ => return Err(ActionError::WrongActionForPrompt),
+        },
+        (Frame::SingleTrick(f), Action::ConfirmCards { cards }) => match f.stage {
+            SingleTrickStage::FireAttackAwaitShow => {
+                tricks_single::apply_fire_attack_show(state, actor, cards[0], sink);
+            }
+            SingleTrickStage::FireAttackAwaitDiscard { .. } => {
+                tricks_single::apply_fire_attack_discard(state, actor, cards.first().copied());
+            }
+            _ => return Err(ActionError::WrongActionForPrompt),
+        },
+        (Frame::Pindian(f), Action::ConfirmCards { cards }) => {
+            let is_initiator = f.stage == PindianStage::PickInitiator;
+            tricks_single::apply_pindian_card_choice(state, actor, is_initiator, cards[0]);
+        }
+        (Frame::RequestCard(_), Action::Pass) => {
+            request_card::apply_request_card(state, actor, None, None, sink);
+        }
+        (
+            Frame::RequestCard(_),
+            Action::SubmitResponse {
+                cards, skill_id, ..
+            },
+        ) => {
+            request_card::apply_request_card(state, actor, Some(cards), skill_id, sink);
+        }
+        (Frame::EightDiagram(_), Action::Pass) => {
+            equip::apply_eight_diagram_choice(state, None, sink);
+        }
+        (Frame::EightDiagram(_), Action::TriggerSkill { skill_id }) => {
+            equip::apply_eight_diagram_choice(state, Some(skill_id), sink);
+        }
+        (Frame::DoubleSwords(f), Action::SelectOption { option_index })
+            if f.stage == DoubleSwordsStage::ChooseOption =>
+        {
             equip::apply_double_swords_choice(state, option_index, sink);
         }
-        (PendingDecisionKind::DoubleSwordsDiscard, Action::ConfirmCards { cards }) => {
-            state.pending = PendingDecision::default();
+        (Frame::DoubleSwords(f), Action::ConfirmCards { cards })
+            if f.stage == DoubleSwordsStage::SelectDiscard =>
+        {
             if let Some(&card_id) = cards.first() {
                 equip::apply_double_swords_discard(state, actor, card_id);
             }
         }
-        (PendingDecisionKind::ChooseOption { .. }, Action::SelectOption { .. }) => {
-            state.pending = PendingDecision::default();
+        (Frame::Blade(f), Action::Pass) if f.stage == BladeStage::AskTrigger => {
+            equip::apply_blade_trigger_choice(state, None, sink);
+        }
+        (Frame::Blade(f), Action::TriggerSkill { skill_id })
+            if f.stage == BladeStage::AskTrigger =>
+        {
+            equip::apply_blade_trigger_choice(state, Some(skill_id), sink);
+        }
+        (Frame::Axe(f), Action::Pass) => match f.stage {
+            AxeStage::AskTrigger => equip::apply_axe_trigger_choice(state, None, sink),
+            AxeStage::SelectDiscard => equip::apply_axe_discard(state, actor, None, sink),
+        },
+        (Frame::Axe(f), Action::TriggerSkill { skill_id }) if f.stage == AxeStage::AskTrigger => {
+            equip::apply_axe_trigger_choice(state, Some(skill_id), sink);
+        }
+        (Frame::Axe(f), Action::ConfirmCards { cards }) if f.stage == AxeStage::SelectDiscard => {
+            equip::apply_axe_discard(state, actor, Some(cards), sink);
         }
         _ => return Err(ActionError::WrongActionForPrompt),
     }
@@ -1519,17 +1712,4 @@ pub fn apply_action<S: EventSink>(
     );
 
     Ok(())
-}
-
-fn dispatch_trigger_skill_choice<S: EventSink>(
-    state: &mut GameState,
-    chosen: Option<SkillId>,
-    sink: &mut S,
-) {
-    match state.stack.last().map(|e| &e.frame) {
-        Some(Frame::EightDiagram(_)) => equip::apply_eight_diagram_choice(state, chosen, sink),
-        Some(Frame::Blade(_)) => equip::apply_blade_trigger_choice(state, chosen, sink),
-        Some(Frame::Axe(_)) => equip::apply_axe_trigger_choice(state, chosen, sink),
-        _ => triggers::apply_trigger_choice(state, chosen, sink),
-    }
 }

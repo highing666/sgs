@@ -190,7 +190,7 @@ fn t1_multi_01_savage_assault_seat_order_independent_nullify_respond_and_death()
     assert_eq!(runner.state().zones.hand(Seat(0)).len(), 3); // killed Rebel -> drew 3
     assert_eq!(runner.state().zones.zone_of(sa_card), Zone::DiscardPile);
     assert_eq!(runner.state().zones.zone_of(fire_slash), Zone::DiscardPile);
-    assert!(runner.state().zones.processing_zone.is_empty());
+    assert!(runner.state().zones.processing_zone().is_empty());
 
     // Event checks: CardResponded (not CardUsed) for Seat 2's FireSlash, DamageDealt Normal for Seat 3
     assert!(runner.events().iter().any(|e| matches!(
@@ -297,7 +297,7 @@ fn t1_multi_02_archery_attack_seat_order_jink_respond_and_single_target_nullify(
     assert_eq!(runner.state().players[3].hp, hp3_before - 1);
     assert_eq!(runner.state().zones.zone_of(aa_card), Zone::DiscardPile);
     assert_eq!(runner.state().zones.zone_of(jink_card), Zone::DiscardPile);
-    assert!(runner.state().zones.processing_zone.is_empty());
+    assert!(runner.state().zones.processing_zone().is_empty());
 }
 
 #[test]
@@ -402,7 +402,7 @@ fn t1_multi_03_peach_garden_seat_order_wounded_heal_full_hp_unaffected_and_singl
     assert_eq!(runner.state().players[5].hp, 1); // nullified!
     assert_eq!(runner.state().players[0].hp, 4);
     assert_eq!(runner.state().zones.zone_of(pg_card), Zone::DiscardPile);
-    assert!(runner.state().zones.processing_zone.is_empty());
+    assert!(runner.state().zones.processing_zone().is_empty());
 
     let recovered: Vec<(Seat, u8)> = runner
         .events()
@@ -448,10 +448,10 @@ fn t1_multi_04_amazing_grace_public_pool_seat_order_nullify_and_cleanup_unclaime
     let ag_card = find_hand_card(&runner, Seat(0), CardKind::AmazingGrace);
     let nul_card = find_hand_card(&runner, Seat(0), CardKind::Nullification);
     let pool: [CardId; 4] = [
-        runner.state().zones.draw_pile.as_slice()[0],
-        runner.state().zones.draw_pile.as_slice()[1],
-        runner.state().zones.draw_pile.as_slice()[2],
-        runner.state().zones.draw_pile.as_slice()[3],
+        runner.state().zones.draw_pile()[0],
+        runner.state().zones.draw_pile()[1],
+        runner.state().zones.draw_pile()[2],
+        runner.state().zones.draw_pile()[3],
     ];
 
     runner.act(
@@ -567,7 +567,7 @@ fn t1_multi_04_amazing_grace_public_pool_seat_order_nullify_and_cleanup_unclaime
     assert_eq!(runner.state().zones.zone_of(pool[3]), Zone::Hand(Seat(3)));
     assert_eq!(runner.state().zones.zone_of(pool[1]), Zone::DiscardPile);
     assert_eq!(runner.state().zones.zone_of(ag_card), Zone::DiscardPile);
-    assert!(runner.state().zones.processing_zone.is_empty());
+    assert!(runner.state().zones.processing_zone().is_empty());
 }
 
 #[test]
@@ -589,9 +589,9 @@ fn t1_multi_05_amazing_grace_lifo_cleanup_on_mid_trick_death_and_short_deck_safe
 
     let ag_card = find_hand_card(&runner, Seat(1), CardKind::AmazingGrace);
     let pool: [CardId; 3] = [
-        runner.state().zones.draw_pile.as_slice()[0],
-        runner.state().zones.draw_pile.as_slice()[1],
-        runner.state().zones.draw_pile.as_slice()[2],
+        runner.state().zones.draw_pile()[0],
+        runner.state().zones.draw_pile()[1],
+        runner.state().zones.draw_pile()[2],
     ];
 
     runner.act(
@@ -616,7 +616,7 @@ fn t1_multi_05_amazing_grace_lifo_cleanup_on_mid_trick_death_and_short_deck_safe
     let next_p = runner.expect_prompt(Seat(2));
     assert!(matches!(next_p.kind, PromptKind::PlayPhase { .. }));
     assert!(!runner.state().players[1].alive);
-    assert!(runner.state().zones.processing_zone.is_empty());
+    assert!(runner.state().zones.processing_zone().is_empty());
     assert_eq!(runner.state().zones.zone_of(ag_card), Zone::DiscardPile);
     for &c in &pool {
         assert_eq!(runner.state().zones.zone_of(c), Zone::DiscardPile);
@@ -638,7 +638,7 @@ fn t1_multi_05_amazing_grace_lifo_cleanup_on_mid_trick_death_and_short_deck_safe
         .build();
 
     let ag2 = find_hand_card(&runner_short, Seat(0), CardKind::AmazingGrace);
-    let only_card = runner_short.state().zones.draw_pile.as_slice()[0];
+    let only_card = runner_short.state().zones.draw_pile()[0];
 
     runner_short.act(
         Seat(0),
@@ -888,7 +888,7 @@ fn t1_multi_07_iron_chain_recast_bypasses_nullify_draws_1_and_reshuffles_when_em
 
     let ic_card = find_hand_card(&runner, Seat(0), CardKind::IronChain);
     let slash_card = find_hand_card(&runner, Seat(0), CardKind::Slash);
-    let top_draw = runner.state().zones.draw_pile.as_slice()[0];
+    let top_draw = runner.state().zones.draw_pile()[0];
 
     let _ = runner.expect_prompt(Seat(0));
 
@@ -975,8 +975,8 @@ fn t1_multi_07_iron_chain_recast_bypasses_nullify_draws_1_and_reshuffles_when_em
         .build();
 
     let ic_only = find_hand_card(&runner_empty, Seat(0), CardKind::IronChain);
-    assert!(runner_empty.state().zones.draw_pile.is_empty());
-    assert!(runner_empty.state().zones.discard_pile.is_empty());
+    assert!(runner_empty.state().zones.draw_pile().is_empty());
+    assert!(runner_empty.state().zones.discard_pile().is_empty());
 
     runner_empty.act(
         Seat(0),

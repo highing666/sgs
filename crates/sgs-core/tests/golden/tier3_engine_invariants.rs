@@ -18,8 +18,8 @@ fn t3_01_before_cards_move_interception_skips_relocated_card_without_duplication
         .start_at(Seat(0), Phase::Draw)
         .build();
 
-    let top0 = runner.state().zones.draw_pile.as_slice()[0];
-    let top1 = runner.state().zones.draw_pile.as_slice()[1];
+    let top0 = runner.state().zones.draw_pile()[0];
+    let top1 = runner.state().zones.draw_pile()[1];
 
     // Step through Draw into PlayPhase
     let prompt = runner.expect_prompt(Seat(0));
@@ -60,7 +60,7 @@ fn t3_02_draw_pile_deterministic_reshuffle_and_double_empty_safe_skip() {
 
     let mut r1 = build_reshuffle();
     let mut r2 = build_reshuffle();
-    let pinned_slash = r1.state().zones.draw_pile.as_slice()[0];
+    let pinned_slash = r1.state().zones.draw_pile()[0];
 
     let p1 = r1.expect_prompt(Seat(0));
     let p2 = r2.expect_prompt(Seat(0));
@@ -68,7 +68,7 @@ fn t3_02_draw_pile_deterministic_reshuffle_and_double_empty_safe_skip() {
     assert_eq!(r1.state().state_hash(), r2.state().state_hash());
     assert!(r1.state().zones.hand(Seat(0)).contains(&pinned_slash));
     assert_eq!(r1.state().zones.hand(Seat(0)).len(), 2);
-    assert_eq!(r1.state().zones.discard_pile.len(), 0);
+    assert_eq!(r1.state().zones.discard_pile().len(), 0);
     assert!(
         r1.events()
             .iter()
@@ -86,8 +86,8 @@ fn t3_02_draw_pile_deterministic_reshuffle_and_double_empty_safe_skip() {
         .move_draw_pile_tail_to_hand(0, Seat(7))
         .start_at(Seat(0), Phase::Draw)
         .build();
-    assert_eq!(empty_runner.state().zones.draw_pile.len(), 0);
-    assert_eq!(empty_runner.state().zones.discard_pile.len(), 0);
+    assert_eq!(empty_runner.state().zones.draw_pile().len(), 0);
+    assert_eq!(empty_runner.state().zones.discard_pile().len(), 0);
 
     let p = empty_runner.expect_prompt(Seat(0));
     assert!(matches!(p.kind, PromptKind::PlayPhase { .. }));
@@ -369,8 +369,8 @@ fn t3_08_trigger_window_bucket_order_and_lifo_cleanup_interruption() {
     runner.pass_until(|p| matches!(p.kind, PromptKind::PlayPhase { .. }));
 
     // Now push ProcessingZone card + Qianxun card + nested barriers and trigger LIFO cascade cleanup
-    let proc_card = runner.state().zones.draw_pile.as_slice()[0];
-    let qx_card = runner.state().zones.draw_pile.as_slice()[1];
+    let proc_card = runner.state().zones.draw_pile()[0];
+    let qx_card = runner.state().zones.draw_pile()[1];
     runner
         .state_mut()
         .force_place_card_for_setup(proc_card, Zone::ProcessingZone);

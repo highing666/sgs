@@ -1,7 +1,7 @@
 use crate::deck::{card_def, general_def};
 use crate::protocol::{ChooseZoneReason, RespondKind};
 use crate::rng::{GameRng, StableHasher};
-use crate::skills::{SkillBucket, SkillId, Timing};
+use crate::skills::{SkillId, Timing};
 use crate::types::{
     CARD_COUNT, CardId, CardKind, CardMask, CardPlay, DamageElement, EquipSlot, FixedVec, Gender,
     GeneralId, JudgeCard, Kingdom, MatchConfig, MatchResult, MatchStatus, MoveReason, Phase,
@@ -144,22 +144,23 @@ impl PlayerState {
 }
 
 /// 7 mutually exclusive card zones backed by a single source-of-truth location table `card_zone[160]`.
+/// All container fields are `pub(crate)` so external callers cannot break 160-card conservation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CardZones {
-    pub card_zone: [Zone; CARD_COUNT],
+    pub(crate) card_zone: [Zone; CARD_COUNT],
     /// Ordered draw pile: index 0 is the TOP of the draw pile (next card drawn).
-    pub draw_pile: FixedVec<CardId, CARD_COUNT>,
+    pub(crate) draw_pile: FixedVec<CardId, CARD_COUNT>,
     /// Ordered discard pile: last element is the most recently discarded card.
-    pub discard_pile: FixedVec<CardId, CARD_COUNT>,
-    pub processing_zone: FixedVec<CardId, 32>,
+    pub(crate) discard_pile: FixedVec<CardId, CARD_COUNT>,
+    pub(crate) processing_zone: FixedVec<CardId, 32>,
     /// Optional logical `Virtual Card` kind for cards currently residing in `ProcessingZone`.
-    pub processing_virtual_as: [Option<CardKind>; CARD_COUNT],
-    pub hands: [FixedVec<CardId, CARD_COUNT>; SEAT_COUNT as usize],
-    pub equips: [[Option<CardId>; 4]; SEAT_COUNT as usize],
+    pub(crate) processing_virtual_as: [Option<CardKind>; CARD_COUNT],
+    pub(crate) hands: [FixedVec<CardId, CARD_COUNT>; SEAT_COUNT as usize],
+    pub(crate) equips: [[Option<CardId>; 4]; SEAT_COUNT as usize],
     /// LIFO judge zones: last element is judged first.
-    pub judge_zones: [FixedVec<JudgeCard, 4>; SEAT_COUNT as usize],
+    pub(crate) judge_zones: [FixedVec<JudgeCard, 4>; SEAT_COUNT as usize],
     /// Ordered physical cards currently residing in any `SpecialPile(seat, kind)`.
-    pub special_pile_cards: FixedVec<CardId, CARD_COUNT>,
+    pub(crate) special_pile_cards: FixedVec<CardId, CARD_COUNT>,
 }
 
 impl Default for CardZones {
@@ -206,6 +207,22 @@ impl CardZones {
         if self.card_zone[card_id.index()] == Zone::ProcessingZone {
             self.processing_virtual_as[card_id.index()] = virtual_as;
         }
+    }
+
+    pub fn draw_pile(&self) -> &[CardId] {
+        self.draw_pile.as_slice()
+    }
+
+    pub fn discard_pile(&self) -> &[CardId] {
+        self.discard_pile.as_slice()
+    }
+
+    pub fn processing_zone(&self) -> &[CardId] {
+        self.processing_zone.as_slice()
+    }
+
+    pub fn special_pile_cards(&self) -> &[CardId] {
+        self.special_pile_cards.as_slice()
     }
 
     pub fn hand(&self, seat: Seat) -> &[CardId] {
@@ -328,6 +345,87 @@ impl CardZones {
         self.remove_from_zone(card_id, from);
         self.draw_pile.insert(0, card_id);
         self.card_zone[card_id.index()] = Zone::DrawPile;
+    }
+
+    /// Atomically gather all hidden cards (unknown hands, hidden `SpecialPile`s of any kind,
+    /// and `DrawPile`), redistribute them while preserving exact zone counts and the 160-card
+    /// `card_zone` bijection, and return the count of redistributed hand cards per seat.
+    pub(crate) fn resample_hidden_zones<R, FK, FS, FP>(
+        &mut self,
+        is_hand_known: FK,
+        is_special_visible: FS,
+        mut pick_hand_card: FP,
+        rng: &mut R,
+    ) -> [usize; SEAT_COUNT as usize]
+    where
+        R: rand_core::RngCore,
+        FK: Fn(Seat) -> bool,
+        FS: Fn(Seat, SpecialPileKind) -> bool,
+        FP: FnMut(&mut FixedVec<CardId, CARD_COUNT>, Seat, &mut R) -> CardId,
+    {
+        let mut pool: FixedVec<CardId, CARD_COUNT> = FixedVec::new();
+        let mut hidden_hand_counts = [0usize; SEAT_COUNT as usize];
+
+        for s in 0..usize::from(SEAT_COUNT) {
+            let seat = Seat(s as u8);
+            if !is_hand_known(seat) {
+                hidden_hand_counts[s] = self.hands[s].len();
+                for &c in self.hands[s].iter() {
+                    pool.push(c);
+                }
+                self.hands[s].clear();
+            }
+        }
+
+        let mut hidden_special_slots: FixedVec<(Seat, SpecialPileKind), CARD_COUNT> =
+            FixedVec::new();
+        let mut kept_special: FixedVec<CardId, CARD_COUNT> = FixedVec::new();
+        for &c in self.special_pile_cards.iter() {
+            if let Zone::SpecialPile(owner, kind) = self.card_zone[c.index()] {
+                if is_special_visible(owner, kind) {
+                    kept_special.push(c);
+                } else {
+                    hidden_special_slots.push((owner, kind));
+                    pool.push(c);
+                }
+            }
+        }
+        self.special_pile_cards = kept_special;
+
+        for &c in self.draw_pile.iter() {
+            pool.push(c);
+        }
+        self.draw_pile.clear();
+
+        let mut seat_order: [usize; SEAT_COUNT as usize] = core::array::from_fn(|i| i);
+        crate::rng::shuffle_slice(&mut seat_order, rng);
+        for s_idx in seat_order {
+            let need = hidden_hand_counts[s_idx];
+            if need == 0 {
+                continue;
+            }
+            let seat = Seat(s_idx as u8);
+            for _ in 0..need {
+                let card = pick_hand_card(&mut pool, seat, rng);
+                self.hands[s_idx].push(card);
+                self.card_zone[card.index()] = Zone::Hand(seat);
+            }
+        }
+
+        crate::rng::shuffle_slice(pool.as_mut_slice(), rng);
+
+        for &(seat, kind) in hidden_special_slots.iter() {
+            let card = pool.pop().expect("pool count matches hidden zones");
+            self.special_pile_cards.push(card);
+            self.card_zone[card.index()] = Zone::SpecialPile(seat, kind);
+        }
+
+        while let Some(card) = pool.pop() {
+            self.draw_pile.push(card);
+            self.card_zone[card.index()] = Zone::DrawPile;
+        }
+
+        hidden_hand_counts
     }
 
     pub fn hash_into(&self, h: &mut StableHasher) {
@@ -499,6 +597,8 @@ pub struct PhaseFrame {
     pub phase: Phase,
     pub stage: PhaseStage,
     pub draw_count: u8,
+    /// Number of hand cards required to be discarded during `Phase::Discard`.
+    pub discard_required: u8,
     /// Delayed-trick physical cards already judged during this `Phase::Judge`
     /// (prevents infinite re-judging if Lightning wraps back to self).
     pub judged_cards: FixedVec<CardId, 4>,
@@ -540,6 +640,9 @@ pub struct TriggerWindowFrame {
     pub resolved_mask: u16,
     /// Optional index into `move_batches` when `timing == BeforeCardsMove` or `AfterCardsMove`.
     pub move_batch_idx: Option<u8>,
+    /// Stack index of the originating frame that opened this `TriggerWindow`.
+    /// Scopes skill condition/effect lookups so nested `Timing` windows cannot clobber outer frames.
+    pub subject_frame_idx: Option<u8>,
 }
 
 pub const EQUIP_SLOT_ALL_MASK: u8 = 0b1111;
@@ -622,7 +725,6 @@ pub struct SlashFrame {
     pub jinks_used: u8,
     pub dodged: bool,
     pub cancel_current_target: bool,
-    pub eight_diagram_checked: bool,
     pub offset_checked: bool,
 }
 
@@ -857,7 +959,6 @@ pub struct MultiTrickFrame {
     pub stage: MultiTrickStage,
     pub current_target_nullified: bool,
     pub cancel_current_target: bool,
-    pub eight_diagram_checked: bool,
     /// Revealed public cards in `ProcessingZone` for `AmazingGrace`.
     pub amazing_grace_pool: FixedVec<CardId, 8>,
 }
@@ -943,23 +1044,46 @@ pub struct PindianFrame {
     pub stage: PindianStage,
 }
 
-/// Reusable continuation frame for requesting a `Slash` via `RespondCard` (`Use` / `Respond` / `Discard`),
-/// supporting physical Slash cards as well as `Spear` 2-hand-card conversion on `Use` and `Respond`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum RequestCardKind {
+    #[default]
+    Slash,
+    Jink,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum RequestCardStage {
+    #[default]
+    CheckArmor,
+    AwaitCard,
+}
+
+/// Unified single-seat continuation frame for requesting a `Slash` or `Jink` via `RespondCard`
+/// (`Use` / `Respond` / `Discard`), absorbing `EightDiagram`, `Virtual Card` conversion skills,
+/// and `Processing Zone` cleanup.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct RespondSlashFrame {
+pub struct RequestCardFrame {
     pub responder: Seat,
+    pub card_kind: RequestCardKind,
     pub respond_kind: RespondKind,
     pub source_seat: Option<Seat>,
     pub target_seat: Option<Seat>,
+    pub ignore_armor: bool,
+    pub auto_consume: bool,
+    pub stage: RequestCardStage,
 }
 
-impl Default for RespondSlashFrame {
+impl Default for RequestCardFrame {
     fn default() -> Self {
         Self {
             responder: Seat(0),
+            card_kind: RequestCardKind::Slash,
             respond_kind: RespondKind::Respond,
             source_seat: None,
             target_seat: None,
+            ignore_armor: false,
+            auto_consume: true,
+            stage: RequestCardStage::CheckArmor,
         }
     }
 }
@@ -1042,7 +1166,7 @@ pub enum Frame {
     ChainPropagate(ChainPropagateFrame),
     SingleTrick(SingleTrickFrame),
     Pindian(PindianFrame),
-    RespondSlash(RespondSlashFrame),
+    RequestCard(RequestCardFrame),
     DoubleSwords(DoubleSwordsFrame),
     Blade(BladeFrame),
     Axe(AxeFrame),
@@ -1106,7 +1230,7 @@ enum FrameTag {
     ChainPropagate = 19,
     SingleTrick = 20,
     Pindian = 21,
-    RespondSlash = 22,
+    RequestCard = 22,
     DoubleSwords = 23,
     Blade = 24,
     Axe = 25,
@@ -1163,7 +1287,7 @@ impl Frame {
             Frame::ChainPropagate(_) => FrameTag::ChainPropagate,
             Frame::SingleTrick(_) => FrameTag::SingleTrick,
             Frame::Pindian(_) => FrameTag::Pindian,
-            Frame::RespondSlash(_) => FrameTag::RespondSlash,
+            Frame::RequestCard(_) => FrameTag::RequestCard,
             Frame::DoubleSwords(_) => FrameTag::DoubleSwords,
             Frame::Blade(_) => FrameTag::Blade,
             Frame::Axe(_) => FrameTag::Axe,
@@ -1244,6 +1368,7 @@ impl StackEntry {
                 h.write_u8(f.phase as u8);
                 h.write_u8(f.stage as u8);
                 h.write_u8(f.draw_count);
+                h.write_u8(f.discard_required);
                 h.write_u8(f.judged_cards.len() as u8);
                 for &c in f.judged_cards.iter() {
                     h.write_u8(c.0);
@@ -1261,6 +1386,13 @@ impl StackEntry {
                 h.write_u8(f.seat_offset);
                 h.write_u16(f.resolved_mask);
                 match f.move_batch_idx {
+                    Some(idx) => {
+                        h.write_u8(1);
+                        h.write_u8(idx);
+                    }
+                    None => h.write_u8(0),
+                }
+                match f.subject_frame_idx {
                     Some(idx) => {
                         h.write_u8(1);
                         h.write_u8(idx);
@@ -1314,7 +1446,6 @@ impl StackEntry {
                 h.write_u8(f.jinks_used);
                 h.write_bool(f.dodged);
                 h.write_bool(f.cancel_current_target);
-                h.write_bool(f.eight_diagram_checked);
                 h.write_bool(f.offset_checked);
             }
             Frame::BasicEffect(f) => {
@@ -1479,7 +1610,6 @@ impl StackEntry {
                 h.write_u8(f.stage as u8);
                 h.write_bool(f.current_target_nullified);
                 h.write_bool(f.cancel_current_target);
-                h.write_bool(f.eight_diagram_checked);
                 h.write_u8(f.amazing_grace_pool.len() as u8);
                 for &c in f.amazing_grace_pool.iter() {
                     h.write_u8(c.0);
@@ -1563,8 +1693,9 @@ impl StackEntry {
                 }
                 h.write_u8(f.stage as u8);
             }
-            Frame::RespondSlash(f) => {
+            Frame::RequestCard(f) => {
                 h.write_u8(f.responder.0);
+                h.write_u8(f.card_kind as u8);
                 h.write_u8(f.respond_kind as u8);
                 match f.source_seat {
                     Some(s) => {
@@ -1580,6 +1711,9 @@ impl StackEntry {
                     }
                     None => h.write_u8(0),
                 }
+                h.write_bool(f.ignore_armor);
+                h.write_bool(f.auto_consume);
+                h.write_u8(f.stage as u8);
             }
             Frame::DoubleSwords(f) => {
                 h.write_u8(f.attacker.0);
@@ -1635,338 +1769,24 @@ fn hash_card_play(cp: &CardPlay, h: &mut StableHasher) {
     }
 }
 
-/// Compact `Copy` record of the currently active pending decision (if any).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum PendingDecisionKind {
-    #[default]
-    None,
-    DraftLord {
-        candidates: [GeneralId; 5],
-    },
-    DraftOther {
-        candidates: [GeneralId; 3],
-        lord_general: GeneralId,
-    },
-    PlayPhase,
-    DiscardPhase {
-        required_count: u8,
-    },
-    ChooseTriggerSkill {
-        timing: Timing,
-        bucket: SkillBucket,
-        options: FixedVec<SkillId, 8>,
-    },
-    ChooseZoneCard {
-        target: Seat,
-        allow_hand: bool,
-        allow_equip: bool,
-        allow_judge: bool,
-        equip_slot_mask: u8,
-        reason: ChooseZoneReason,
-    },
-    ChooseOption {
-        option_count: u8,
-    },
-    RespondSlashJink {
-        slash_user: Seat,
-        target: Seat,
-    },
-    RespondDying {
-        dying_seat: Seat,
-        allow_alcohol: bool,
-        damage_source: Option<Seat>,
-    },
-    RespondNullify {
-        trick_kind: CardKind,
-        source_seat: Option<Seat>,
-        target_seat: Option<Seat>,
-        depth: u8,
-        currently_effective: bool,
-    },
-    SelectRetrialCard {
-        black_only: bool,
-    },
-    RespondMultiTrick {
-        trick_kind: CardKind,
-        user: Seat,
-        target: Seat,
-    },
-    SelectAmazingGraceCard,
-    RespondDuelSlash {
-        opponent: Seat,
-    },
-    RespondCollateralSlash {
-        trick_user: Seat,
-        victim_seat: Seat,
-    },
-    FireAttackShow {
-        trick_user: Seat,
-    },
-    FireAttackDiscard {
-        target: Seat,
-        required_suit: Suit,
-    },
-    SelectPindianCard {
-        opponent: Seat,
-        is_initiator: bool,
-    },
-    RespondSlash {
-        respond_kind: RespondKind,
-        source_seat: Option<Seat>,
-        target_seat: Option<Seat>,
-    },
-    DoubleSwordsChoice,
-    DoubleSwordsDiscard,
-    BladeSlash {
-        target: Seat,
-    },
-    AxeDiscard,
-}
-
+/// Compact `Copy` ticket identifying the active `Prompt` owned by the top stack `Frame`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingDecision {
+    pub active: bool,
     pub prompt_id: PromptId,
     pub seat: Seat,
-    pub kind: PendingDecisionKind,
-}
-
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum PendingDecisionTag {
-    None = 0,
-    PlayPhase = 1,
-    DiscardPhase = 2,
-    ChooseTriggerSkill = 3,
-    ChooseZoneCard = 4,
-    ChooseOption = 5,
-    DraftLord = 6,
-    DraftOther = 7,
-    RespondSlashJink = 8,
-    RespondDying = 9,
-    RespondNullify = 10,
-    SelectRetrialCard = 11,
-    RespondMultiTrick = 12,
-    SelectAmazingGraceCard = 13,
-    RespondDuelSlash = 14,
-    RespondCollateralSlash = 15,
-    FireAttackShow = 16,
-    FireAttackDiscard = 17,
-    SelectPindianCard = 18,
-    RespondSlash = 19,
-    DoubleSwordsChoice = 20,
-    DoubleSwordsDiscard = 21,
-    BladeSlash = 22,
-    AxeDiscard = 23,
-}
-
-impl PendingDecisionKind {
-    const fn tag(&self) -> PendingDecisionTag {
-        match self {
-            PendingDecisionKind::None => PendingDecisionTag::None,
-            PendingDecisionKind::PlayPhase => PendingDecisionTag::PlayPhase,
-            PendingDecisionKind::DiscardPhase { .. } => PendingDecisionTag::DiscardPhase,
-            PendingDecisionKind::ChooseTriggerSkill { .. } => {
-                PendingDecisionTag::ChooseTriggerSkill
-            }
-            PendingDecisionKind::ChooseZoneCard { .. } => PendingDecisionTag::ChooseZoneCard,
-            PendingDecisionKind::ChooseOption { .. } => PendingDecisionTag::ChooseOption,
-            PendingDecisionKind::DraftLord { .. } => PendingDecisionTag::DraftLord,
-            PendingDecisionKind::DraftOther { .. } => PendingDecisionTag::DraftOther,
-            PendingDecisionKind::RespondSlashJink { .. } => PendingDecisionTag::RespondSlashJink,
-            PendingDecisionKind::RespondDying { .. } => PendingDecisionTag::RespondDying,
-            PendingDecisionKind::RespondNullify { .. } => PendingDecisionTag::RespondNullify,
-            PendingDecisionKind::SelectRetrialCard { .. } => PendingDecisionTag::SelectRetrialCard,
-            PendingDecisionKind::RespondMultiTrick { .. } => PendingDecisionTag::RespondMultiTrick,
-            PendingDecisionKind::SelectAmazingGraceCard => {
-                PendingDecisionTag::SelectAmazingGraceCard
-            }
-            PendingDecisionKind::RespondDuelSlash { .. } => PendingDecisionTag::RespondDuelSlash,
-            PendingDecisionKind::RespondCollateralSlash { .. } => {
-                PendingDecisionTag::RespondCollateralSlash
-            }
-            PendingDecisionKind::FireAttackShow { .. } => PendingDecisionTag::FireAttackShow,
-            PendingDecisionKind::FireAttackDiscard { .. } => PendingDecisionTag::FireAttackDiscard,
-            PendingDecisionKind::SelectPindianCard { .. } => PendingDecisionTag::SelectPindianCard,
-            PendingDecisionKind::RespondSlash { .. } => PendingDecisionTag::RespondSlash,
-            PendingDecisionKind::DoubleSwordsChoice => PendingDecisionTag::DoubleSwordsChoice,
-            PendingDecisionKind::DoubleSwordsDiscard => PendingDecisionTag::DoubleSwordsDiscard,
-            PendingDecisionKind::BladeSlash { .. } => PendingDecisionTag::BladeSlash,
-            PendingDecisionKind::AxeDiscard => PendingDecisionTag::AxeDiscard,
-        }
-    }
 }
 
 impl PendingDecision {
-    pub fn is_active(&self) -> bool {
-        !matches!(self.kind, PendingDecisionKind::None)
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.active
     }
 
     pub fn hash_into(&self, h: &mut StableHasher) {
+        h.write_bool(self.active);
         h.write_u64(self.prompt_id.0);
         h.write_u8(self.seat.0);
-        h.write_u8(self.kind.tag() as u8);
-        match self.kind {
-            PendingDecisionKind::None
-            | PendingDecisionKind::PlayPhase
-            | PendingDecisionKind::SelectAmazingGraceCard
-            | PendingDecisionKind::DoubleSwordsChoice
-            | PendingDecisionKind::DoubleSwordsDiscard
-            | PendingDecisionKind::AxeDiscard => {}
-            PendingDecisionKind::DraftLord { candidates } => {
-                for g in candidates {
-                    h.write_u8(g.0);
-                }
-            }
-            PendingDecisionKind::DraftOther {
-                candidates,
-                lord_general,
-            } => {
-                for g in candidates {
-                    h.write_u8(g.0);
-                }
-                h.write_u8(lord_general.0);
-            }
-            PendingDecisionKind::DiscardPhase { required_count } => {
-                h.write_u8(required_count);
-            }
-            PendingDecisionKind::ChooseTriggerSkill {
-                timing,
-                bucket,
-                options,
-            } => {
-                h.write_u8(timing as u8);
-                h.write_u8(bucket as u8);
-                h.write_u8(options.len() as u8);
-                for &s in options.iter() {
-                    h.write_u16(s as u16);
-                }
-            }
-            PendingDecisionKind::ChooseZoneCard {
-                target,
-                allow_hand,
-                allow_equip,
-                allow_judge,
-                equip_slot_mask,
-                reason,
-            } => {
-                h.write_u8(target.0);
-                h.write_bool(allow_hand);
-                h.write_bool(allow_equip);
-                h.write_bool(allow_judge);
-                h.write_u8(equip_slot_mask);
-                h.write_u8(reason as u8);
-            }
-            PendingDecisionKind::ChooseOption { option_count } => {
-                h.write_u8(option_count);
-            }
-            PendingDecisionKind::RespondSlashJink { slash_user, target } => {
-                h.write_u8(slash_user.0);
-                h.write_u8(target.0);
-            }
-            PendingDecisionKind::RespondDying {
-                dying_seat,
-                allow_alcohol,
-                damage_source,
-            } => {
-                h.write_u8(dying_seat.0);
-                h.write_bool(allow_alcohol);
-                match damage_source {
-                    Some(s) => {
-                        h.write_u8(1);
-                        h.write_u8(s.0);
-                    }
-                    None => h.write_u8(0),
-                }
-            }
-            PendingDecisionKind::RespondNullify {
-                trick_kind,
-                source_seat,
-                target_seat,
-                depth,
-                currently_effective,
-            } => {
-                h.write_u8(trick_kind as u8);
-                match source_seat {
-                    Some(s) => {
-                        h.write_u8(1);
-                        h.write_u8(s.0);
-                    }
-                    None => h.write_u8(0),
-                }
-                match target_seat {
-                    Some(s) => {
-                        h.write_u8(1);
-                        h.write_u8(s.0);
-                    }
-                    None => h.write_u8(0),
-                }
-                h.write_u8(depth);
-                h.write_bool(currently_effective);
-            }
-            PendingDecisionKind::SelectRetrialCard { black_only } => {
-                h.write_bool(black_only);
-            }
-            PendingDecisionKind::RespondMultiTrick {
-                trick_kind,
-                user,
-                target,
-            } => {
-                h.write_u8(trick_kind as u8);
-                h.write_u8(user.0);
-                h.write_u8(target.0);
-            }
-            PendingDecisionKind::RespondDuelSlash { opponent } => {
-                h.write_u8(opponent.0);
-            }
-            PendingDecisionKind::RespondCollateralSlash {
-                trick_user,
-                victim_seat,
-            } => {
-                h.write_u8(trick_user.0);
-                h.write_u8(victim_seat.0);
-            }
-            PendingDecisionKind::FireAttackShow { trick_user } => {
-                h.write_u8(trick_user.0);
-            }
-            PendingDecisionKind::FireAttackDiscard {
-                target,
-                required_suit,
-            } => {
-                h.write_u8(target.0);
-                h.write_u8(required_suit as u8);
-            }
-            PendingDecisionKind::SelectPindianCard {
-                opponent,
-                is_initiator,
-            } => {
-                h.write_u8(opponent.0);
-                h.write_bool(is_initiator);
-            }
-            PendingDecisionKind::RespondSlash {
-                respond_kind,
-                source_seat,
-                target_seat,
-            } => {
-                h.write_u8(respond_kind as u8);
-                match source_seat {
-                    Some(s) => {
-                        h.write_u8(1);
-                        h.write_u8(s.0);
-                    }
-                    None => h.write_u8(0),
-                }
-                match target_seat {
-                    Some(s) => {
-                        h.write_u8(1);
-                        h.write_u8(s.0);
-                    }
-                    None => h.write_u8(0),
-                }
-            }
-            PendingDecisionKind::BladeSlash { target } => {
-                h.write_u8(target.0);
-            }
-        }
     }
 }
 
@@ -2020,16 +1840,6 @@ pub struct GameState {
     pub pending_blind_map: FixedVec<CardId, CARD_COUNT>,
     /// General picks archived in `Seat Order` (populated during two-stage `Drafting`).
     pub draft_picks: [GeneralId; SEAT_COUNT as usize],
-    /// Outcome of the most recently resolved `NullifyFrame` window.
-    pub last_nullify_outcome: Option<NullifyOutcome>,
-    /// Result of the most recently resolved `JudgeFrame` window (`None` on empty-deck skip).
-    pub last_judge_result: Option<JudgeResult>,
-    /// Outcome of the most recently resolved `PindianFrame` window.
-    pub last_pindian_result: Option<PindianOutcome>,
-    /// Outcome of the most recently resolved `EightDiagramFrame` (`Some(true)` = virtual Jink succeeded).
-    pub last_eight_diagram_succeeded: Option<bool>,
-    /// Outcome of the most recently resolved `RespondSlashFrame` (`Some(CardPlay)` if responded, `None` if passed).
-    pub last_slash_response: Option<CardPlay>,
 }
 
 impl GameState {
@@ -2073,6 +1883,19 @@ impl GameState {
         let id = PromptId(self.next_prompt_id);
         self.next_prompt_id += 1;
         id
+    }
+
+    pub(crate) fn open_decision(&mut self, seat: Seat) {
+        let prompt_id = self.alloc_prompt_id();
+        self.pending = PendingDecision {
+            active: true,
+            prompt_id,
+            seat,
+        };
+    }
+
+    pub(crate) fn clear_decision(&mut self) {
+        self.pending = PendingDecision::default();
     }
 
     pub(crate) fn alloc_move_batch(&mut self, reason: MoveReason, actor: Option<Seat>) -> u8 {
@@ -2145,50 +1968,6 @@ impl GameState {
         }
         for &g in &self.draft_picks {
             h.write_u8(g.0);
-        }
-        match self.last_nullify_outcome {
-            Some(o) => {
-                h.write_u8(1);
-                h.write_bool(o.was_nullified);
-                h.write_u8(o.depth);
-            }
-            None => h.write_u8(0),
-        }
-        match self.last_judge_result {
-            Some(r) => {
-                h.write_u8(1);
-                h.write_u8(r.card_id.0);
-                h.write_u8(r.suit as u8);
-                h.write_u8(r.rank.0);
-            }
-            None => h.write_u8(0),
-        }
-        match self.last_pindian_result {
-            Some(p) => {
-                h.write_u8(1);
-                h.write_u8(p.initiator.0);
-                h.write_u8(p.target.0);
-                h.write_u8(p.initiator_card.0);
-                h.write_u8(p.initiator_rank.0);
-                h.write_u8(p.target_card.0);
-                h.write_u8(p.target_rank.0);
-                h.write_bool(p.initiator_won);
-            }
-            None => h.write_u8(0),
-        }
-        match self.last_eight_diagram_succeeded {
-            Some(v) => {
-                h.write_u8(1);
-                h.write_bool(v);
-            }
-            None => h.write_u8(0),
-        }
-        match &self.last_slash_response {
-            Some(cp) => {
-                h.write_u8(1);
-                hash_card_play(cp, &mut h);
-            }
-            None => h.write_u8(0),
         }
         h.finish()
     }

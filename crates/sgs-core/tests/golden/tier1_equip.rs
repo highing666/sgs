@@ -721,8 +721,8 @@ fn t1_equip_05_eight_diagram_judge_red_black_decline_retrial_ignore_armor_and_re
     let slash4 = runner.state().zones.hand(Seat(0))[3];
     let slash5 = runner.state().zones.hand(Seat(0))[4];
     let hand_jink = runner.state().zones.hand(Seat(1))[0];
-    let judge1_card = runner.state().zones.draw_pile.as_slice()[0];
-    let judge2_card = runner.state().zones.draw_pile.as_slice()[1];
+    let judge1_card = runner.state().zones.draw_pile()[0];
+    let judge2_card = runner.state().zones.draw_pile()[1];
 
     // A. Slash 1: trigger EightDiagram -> flips Heart -> virtual Jink (0 physical cards)!
     runner.take_events();
@@ -826,7 +826,7 @@ fn t1_equip_05_eight_diagram_judge_red_black_decline_retrial_ignore_armor_and_re
     assert_eq!(runner.state().players[1].hp, 4);
 
     // C. Slash 4: decline EightDiagram -> no judge card flipped, goes straight to RespondCard(Jink).
-    let draw_before = runner.state().zones.draw_pile.len();
+    let draw_before = runner.state().zones.draw_pile().len();
     runner.act(
         Seat(0),
         Action::UseCard {
@@ -840,7 +840,7 @@ fn t1_equip_05_eight_diagram_judge_red_black_decline_retrial_ignore_armor_and_re
     runner.act(Seat(1), Action::Pass); // decline EightDiagram
     let resp = runner.expect_prompt(Seat(1));
     assert!(matches!(resp.kind, PromptKind::RespondCard { .. }));
-    assert_eq!(runner.state().zones.draw_pile.len(), draw_before);
+    assert_eq!(runner.state().zones.draw_pile().len(), draw_before);
     runner.apply(Action::Pass).unwrap();
     let _ = runner.expect_prompt(Seat(0));
     assert_eq!(runner.state().players[1].hp, 3);
@@ -984,10 +984,6 @@ fn t1_equip_05_eight_diagram_judge_red_black_decline_retrial_ignore_armor_and_re
         },
     );
     let _ = multi_runner.expect_prompt(Seat(0));
-    assert_eq!(
-        multi_runner.state().last_eight_diagram_succeeded,
-        Some(true)
-    );
     assert!(multi_runner.take_events().iter().any(|e| matches!(
         e,
         GameEvent::CardResponded {
@@ -1586,10 +1582,14 @@ fn t1_equip_08_skills_sealed_preserves_equipment_armors_and_state_hash_tracks_ei
         .unwrap();
     let _ = runner.expect_prompt(Seat(0));
     assert_eq!(runner.state().players[1].hp, 5);
-    assert_eq!(runner.state().last_eight_diagram_succeeded, Some(true));
-
-    // Mutating last_eight_diagram_succeeded changes state_hash() deterministically.
-    let mut mutated = *runner.state();
-    mutated.last_eight_diagram_succeeded = Some(false);
-    assert_ne!(runner.state().state_hash(), mutated.state_hash());
+    assert!(runner.events().iter().any(|e| matches!(
+        e,
+        GameEvent::CardUsed {
+            seat: Seat(1),
+            kind: CardKind::Jink,
+            cards,
+            ..
+        } if cards.is_empty()
+    )));
+    assert_ne!(hash_during_eight_diagram, runner.state().state_hash());
 }

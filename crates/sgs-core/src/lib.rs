@@ -11,15 +11,20 @@ pub mod skills;
 pub mod state;
 pub mod types;
 pub mod view;
+pub(crate) mod visibility;
 
 pub use deck::{CardDef, DECK_CARDS, GENERALS, GeneralDef, card_def, general_def};
 pub use determinize::{HandNegEvidence, MIN_NEG_EVIDENCE_WEIGHT, SeatHandEvidence, determinize};
+#[cfg(feature = "test-hooks")]
 pub use engine::{
-    ChooseZoneRequest, active_armor, active_weapon, apply_action, apply_judge_retrial,
-    armor_blocks_slash, armor_blocks_trick, can_pindian, interrupt_to_boundary, legal_actions,
-    push_choose_zone_card, push_damage, push_draw_cards, push_eight_diagram, push_judge,
-    push_lose_hp, push_move_cards, push_nullify_window, push_pindian, push_respond_slash,
-    push_slash, reshuffle_discard_into_draw_pile, step_until_decision, validate_action,
+    ChooseZoneRequest, apply_judge_retrial, armor_blocks_slash, armor_blocks_trick,
+    interrupt_to_boundary, push_choose_zone_card, push_damage, push_draw_cards, push_eight_diagram,
+    push_judge, push_lose_hp, push_move_cards, push_nullify_window, push_pindian,
+    push_respond_slash, push_slash, reshuffle_discard_into_draw_pile,
+};
+pub use engine::{
+    active_armor, active_weapon, apply_action, can_pindian, legal_actions, step_until_decision,
+    validate_action,
 };
 pub use events::{EventSink, GameEvent, NoopSink, RecordingSink};
 pub use protocol::{
@@ -38,20 +43,20 @@ pub use rng::{GameRng, StableHasher};
 pub use scenario::{CardSpec, ScenarioBuilder, ScenarioRunner};
 pub use skills::{SkillBucket, SkillId, SkillMeta, Timing, TimingMask, skill_meta};
 pub use state::{
-    CONTINUATION_STACK_CAP, CardZones, Frame, GameState, InvariantError, JudgeResult,
-    MOVE_BATCH_MAX_CARDS, MOVE_BATCH_POOL_CAP, NullifyOutcome, PendingDecision,
-    PendingDecisionKind, PindianOutcome, PlayerState, StackEntry,
+    CONTINUATION_STACK_CAP, CardZones, GameState, InvariantError, MOVE_BATCH_MAX_CARDS,
+    MOVE_BATCH_POOL_CAP, PlayerState,
 };
+#[cfg(feature = "test-hooks")]
+pub use state::{Frame, JudgeResult, NullifyOutcome, PendingDecision, PindianOutcome, StackEntry};
 pub use types::{
     CARD_COUNT, CardCategory, CardColor, CardId, CardKind, CardMask, CardPlay, CardSet,
     DamageElement, EquipSlot, FixedVec, GENERAL_COUNT, Gender, GeneralId, HiddenHandSlot,
     JudgeCard, Kingdom, MatchConfig, MatchResult, MatchStatus, MoveReason, Phase, PromptId, Rank,
     Role, SEAT_COUNT, Seat, SpecialPileKind, Suit, TURN_LIMIT, Zone,
 };
-pub use view::{
-    LeakError, build_blind_hand_slots, current_prompt, project_god_view, project_view,
-    resolve_blind_hand_slot, verify_zero_leakage,
-};
+pub use view::{LeakError, current_prompt, project_god_view, project_view, verify_zero_leakage};
+#[cfg(feature = "test-hooks")]
+pub use view::{build_blind_hand_slots, resolve_blind_hand_slot};
 
 #[cfg(test)]
 mod tests {

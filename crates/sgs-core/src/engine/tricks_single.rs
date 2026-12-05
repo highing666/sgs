@@ -2,192 +2,34 @@
 //! and generic Pindian framework (M1-4 / #24).
 
 use crate::deck::card_def;
-use crate::engine::combat::{
-    push_card_response_to_processing, push_damage, push_processing_cards_to_discard, push_slash,
-};
+use crate::engine::combat::{push_damage, push_processing_cards_to_discard, push_slash};
 use crate::engine::judge::push_nullify_window;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
-use crate::engine::{ChooseZoneRequest, push_choose_zone_card};
-use crate::events::{EventSink, GameEvent};
-use crate::protocol::{ActionError, ChooseZoneReason, CollateralTargetHint, PlayableCardHint};
-use crate::queries::{
-    alive_seats_in_order, in_attack_range, is_valid_card_target, seat_has_any_area_card,
+use crate::engine::request_card::{CardRequest, push_request_card};
+use crate::engine::{
+    ChooseZoneRequest, FrameReturn, deliver_return_to_parent, push_choose_zone_card,
+    push_trigger_window,
 };
+use crate::events::{EventSink, GameEvent};
+use crate::protocol::{ChooseZoneReason, PromptKind, RespondKind, SelectCardsReason};
+use crate::queries::seat_has_any_area_card;
 use crate::skills::Timing;
+#[cfg(feature = "test-hooks")]
+use crate::state::PindianFrame;
 use crate::state::{
-    Frame, GameState, PendingDecision, PendingDecisionKind, PindianFrame, PindianOutcome,
-    PindianStage, SingleTrickFrame, SingleTrickStage, StackEntry, TriggerStage, TriggerWindowFrame,
+    Frame, GameState, PindianOutcome, PindianStage, RequestCardKind, SingleTrickFrame,
+    SingleTrickStage, StackEntry,
 };
 use crate::types::{CardId, CardKind, CardPlay, DamageElement, EquipSlot, MoveReason, Seat, Zone};
 
-pub(crate) fn is_single_target_trick(kind: CardKind) -> bool {
-    matches!(
-        kind,
-        CardKind::ExNihilo
-            | CardKind::Dismantlement
-            | CardKind::Snatch
-            | CardKind::Duel
-            | CardKind::Collateral
-            | CardKind::FireAttack
-    )
-}
-
-/// Pure uncached computation of playable single-target normal tricks for `seat` during `Phase::Play`.
-pub(crate) fn compute_playable_single_tricks(
-    state: &GameState,
-    seat: Seat,
-) -> Vec<PlayableCardHint> {
-    let mut hints = Vec::new();
-    if !state.players[seat.index()].alive {
-        return hints;
-    }
-
-    for &card_id in state.zones.hand(seat) {
-        let def = card_def(card_id);
-        let play = CardPlay::from_physical(card_id);
-        match def.kind {
-            CardKind::ExNihilo => {
-                if is_valid_card_target(state, seat, &play, seat) {
-                    hints.push(PlayableCardHint {
-                        card_id,
-                        min_targets: 0,
-                        max_targets: 0,
-                        valid_targets: Vec::new(),
-                        secondary_targets: Vec::new(),
-                        can_recast: false,
-                    });
-                }
-            }
-            CardKind::Dismantlement | CardKind::Snatch | CardKind::Duel | CardKind::FireAttack => {
-                let valid_targets: Vec<Seat> = alive_seats_in_order(state, seat)
-                    .iter()
-                    .copied()
-                    .filter(|&t| is_valid_card_target(state, seat, &play, t))
-                    .collect();
-                if !valid_targets.is_empty() {
-                    hints.push(PlayableCardHint {
-                        card_id,
-                        min_targets: 1,
-                        max_targets: 1,
-                        valid_targets,
-                        secondary_targets: Vec::new(),
-                        can_recast: false,
-                    });
-                }
-            }
-            CardKind::Collateral => {
-                let mut valid_targets = Vec::new();
-                let mut secondary_targets = Vec::new();
-                for &armed in alive_seats_in_order(state, seat).iter() {
-                    if !is_valid_card_target(state, seat, &play, armed) {
-                        continue;
-                    }
-                    let slash_targets: Vec<Seat> = alive_seats_in_order(state, seat)
-                        .iter()
-                        .copied()
-                        .filter(|&victim| in_attack_range(state, armed, victim))
-                        .collect();
-                    if !slash_targets.is_empty() {
-                        valid_targets.push(armed);
-                        secondary_targets.push(CollateralTargetHint {
-                            weapon_holder: armed,
-                            valid_slash_targets: slash_targets,
-                        });
-                    }
-                }
-                if !secondary_targets.is_empty() {
-                    hints.push(PlayableCardHint {
-                        card_id,
-                        min_targets: 2,
-                        max_targets: 2,
-                        valid_targets,
-                        secondary_targets,
-                        can_recast: false,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    hints
-}
-
-/// Validate a single-target normal trick used in `Phase::Play`.
-pub(crate) fn validate_play_phase_single_trick(
-    state: &GameState,
-    actor: Seat,
-    card_id: CardId,
-    targets: &[Seat],
-) -> Result<(), ActionError> {
-    let def = card_def(card_id);
-    let play = CardPlay::from_physical(card_id);
-    match def.kind {
-        CardKind::ExNihilo => {
-            if !(targets.is_empty() || targets == [actor]) {
-                return Err(ActionError::InvalidTargetSelection(
-                    "ExNihilo only targets self".into(),
-                ));
-            }
-            if !is_valid_card_target(state, actor, &play, actor) {
-                return Err(ActionError::InvalidTargetSelection(
-                    "actor cannot use ExNihilo".into(),
-                ));
-            }
-            Ok(())
-        }
-        CardKind::Dismantlement | CardKind::Snatch | CardKind::Duel | CardKind::FireAttack => {
-            if targets.len() != 1 {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "{:?} requires exactly 1 target",
-                    def.kind
-                )));
-            }
-            let target = targets[0];
-            if !is_valid_card_target(state, actor, &play, target) {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "{target:?} is not a valid {:?} target for {actor:?}",
-                    def.kind
-                )));
-            }
-            Ok(())
-        }
-        CardKind::Collateral => {
-            if targets.len() != 2 {
-                return Err(ActionError::InvalidTargetSelection(
-                    "Collateral requires 2 ordered targets [armed_seat, victim_seat]".into(),
-                ));
-            }
-            let armed = targets[0];
-            let victim = targets[1];
-            if !is_valid_card_target(state, actor, &play, armed) {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "{armed:?} is not a valid armed Collateral target for {actor:?}"
-                )));
-            }
-            if !in_attack_range(state, armed, victim) {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "{victim:?} is not in {armed:?}'s attack range"
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::InvalidCardSelection(format!(
-            "card {:?} is not yet supported as a single-target trick",
-            def.kind
-        ))),
-    }
-}
-
-/// Apply a validated single-target normal trick `UseCard` in `Phase::Play`.
+/// Apply a validated single-target normal trick `CardPlay` in `Phase::Play`.
 pub(crate) fn apply_play_phase_single_trick<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
-    card_id: CardId,
+    play: CardPlay,
     targets: &[Seat],
     sink: &mut S,
 ) {
-    let play = CardPlay::from_physical(card_id);
     let (target, secondary_target) = match play.kind {
         CardKind::ExNihilo => (actor, None),
         _ => (targets[0], targets.get(1).copied()),
@@ -216,12 +58,13 @@ pub(crate) fn apply_play_phase_single_trick<S: EventSink>(
             duel_slashes_required_by_user: 1,
         })));
 
-    push_move_cards(
-        state,
-        &[(card_id, Zone::ProcessingZone, None)],
-        MoveReason::Use,
-        Some(actor),
-    );
+    let virtual_as = play.source_skill.map(|_| play.kind);
+    let moves: Vec<(CardId, Zone, Option<CardKind>)> = play
+        .cards
+        .iter()
+        .map(|&c| (c, Zone::ProcessingZone, virtual_as))
+        .collect();
+    push_move_cards(state, &moves, MoveReason::Use, Some(actor));
 }
 
 /// Advance the top `SingleTrickFrame`. Returns `true` if awaiting a player decision.
@@ -239,17 +82,7 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::SingleTrick(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::CardUsing,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::CardUsing, state.active_turn_seat, None);
             false
         }
         SingleTrickStage::TargetSpecified => {
@@ -257,17 +90,7 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::SingleTrick(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::TargetSpecified,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::TargetSpecified, state.active_turn_seat, None);
             false
         }
         SingleTrickStage::TargetConfirmed => {
@@ -275,17 +98,7 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::SingleTrick(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::TargetConfirmed,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::TargetConfirmed, state.active_turn_seat, None);
             false
         }
         SingleTrickStage::Nullify => {
@@ -455,13 +268,19 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
                 }
                 return false;
             }
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: responder,
-                kind: PendingDecisionKind::RespondDuelSlash { opponent },
-            };
-            true
+            push_request_card(
+                state,
+                CardRequest {
+                    responder,
+                    card_kind: RequestCardKind::Slash,
+                    respond_kind: RespondKind::Respond,
+                    source_seat: Some(opponent),
+                    target_seat: Some(responder),
+                    ignore_armor: false,
+                    auto_consume: true,
+                },
+            );
+            false
         }
         SingleTrickStage::CollateralAwaitSlash => {
             let Some(victim_seat) = frame.secondary_target else {
@@ -478,16 +297,19 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
                 }
                 return false;
             }
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.target,
-                kind: PendingDecisionKind::RespondCollateralSlash {
-                    trick_user: frame.user,
-                    victim_seat,
+            push_request_card(
+                state,
+                CardRequest {
+                    responder: frame.target,
+                    card_kind: RequestCardKind::Slash,
+                    respond_kind: RespondKind::Use,
+                    source_seat: Some(frame.user),
+                    target_seat: Some(victim_seat),
+                    ignore_armor: false,
+                    auto_consume: false,
                 },
-            };
-            true
+            );
+            false
         }
         SingleTrickStage::FireAttackAwaitShow => {
             if !state.players[frame.target.index()].alive
@@ -499,17 +321,10 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
                 }
                 return false;
             }
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.target,
-                kind: PendingDecisionKind::FireAttackShow {
-                    trick_user: frame.user,
-                },
-            };
+            state.open_decision(frame.target);
             true
         }
-        SingleTrickStage::FireAttackAwaitDiscard { shown_suit } => {
+        SingleTrickStage::FireAttackAwaitDiscard { .. } => {
             if !state.players[frame.user.index()].alive
                 || !state.players[frame.target.index()].alive
                 || state.zones.hand(frame.user).is_empty()
@@ -520,15 +335,7 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
                 }
                 return false;
             }
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.user,
-                kind: PendingDecisionKind::FireAttackDiscard {
-                    target: frame.target,
-                    required_suit: shown_suit,
-                },
-            };
+            state.open_decision(frame.user);
             true
         }
         SingleTrickStage::FireAttackApplyDamage => {
@@ -558,12 +365,10 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
     }
 }
 
-/// Apply `Action::Pass` or `Action::SubmitResponse` (Slash) to an awaiting Duel `SingleTrickFrame`.
-pub(crate) fn apply_duel_slash_response<S: EventSink>(
+/// Handle a `RequestCard` (`Slash`) return delivered to an awaiting Duel or Collateral `SingleTrickFrame`.
+pub(crate) fn on_single_trick_card_response<S: EventSink>(
     state: &mut GameState,
-    responder: Seat,
-    cards: Option<Vec<CardId>>,
-    skill_id: Option<crate::SkillId>,
+    response: Option<CardPlay>,
     sink: &mut S,
 ) {
     let Some(&top) = state.stack.last() else {
@@ -572,43 +377,56 @@ pub(crate) fn apply_duel_slash_response<S: EventSink>(
     let Frame::SingleTrick(mut frame) = top.frame else {
         return;
     };
-    let SingleTrickStage::DuelAwaitSlash {
-        responder: expected_responder,
-        opponent,
-        slashes_responded,
-    } = frame.stage
-    else {
-        return;
-    };
-    debug_assert_eq!(responder, expected_responder);
 
-    match cards {
-        None => {
+    match frame.stage {
+        SingleTrickStage::DuelAwaitSlash {
+            responder,
+            opponent,
+            slashes_responded,
+        } => match response {
+            None => {
+                frame.stage = SingleTrickStage::Cleanup;
+                if let Some(slot) = state.stack.last_mut() {
+                    slot.frame = Frame::SingleTrick(frame);
+                }
+                push_damage(
+                    state,
+                    Some(opponent),
+                    responder,
+                    1,
+                    DamageElement::Normal,
+                    false,
+                    Some(frame.card_play),
+                );
+            }
+            Some(_) => {
+                frame.stage = SingleTrickStage::DuelAwaitSlash {
+                    responder,
+                    opponent,
+                    slashes_responded: slashes_responded.saturating_add(1),
+                };
+                if let Some(slot) = state.stack.last_mut() {
+                    slot.frame = Frame::SingleTrick(frame);
+                }
+            }
+        },
+        SingleTrickStage::CollateralAwaitSlash => {
+            let armed_seat = frame.target;
             frame.stage = SingleTrickStage::Cleanup;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::SingleTrick(frame);
             }
-            push_damage(
-                state,
-                Some(opponent),
-                responder,
-                1,
-                DamageElement::Normal,
-                false,
-                Some(frame.card_play),
-            );
-        }
-        Some(slash_cards) => {
-            frame.stage = SingleTrickStage::DuelAwaitSlash {
-                responder,
-                opponent,
-                slashes_responded: slashes_responded.saturating_add(1),
-            };
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SingleTrick(frame);
+            match response {
+                None => transfer_collateral_weapon(state, frame.user, armed_seat),
+                Some(play) => {
+                    if let Some(victim) = frame.secondary_target {
+                        // Does NOT increment `slash_used_in_play` (Collateral-granted Slash).
+                        push_slash(state, armed_seat, play, &[victim], false, false, 1, sink);
+                    }
+                }
             }
-            push_card_response_to_processing(state, responder, slash_cards, skill_id, sink);
         }
+        _ => {}
     }
 }
 
@@ -622,57 +440,6 @@ fn transfer_collateral_weapon(state: &mut GameState, trick_user: Seat, armed_sea
             MoveReason::Obtain,
             Some(trick_user),
         );
-    }
-}
-
-/// Apply `Action::Pass` or `Action::SubmitResponse` (Use Slash) to an awaiting Collateral `SingleTrickFrame`.
-pub(crate) fn apply_collateral_slash_response<S: EventSink>(
-    state: &mut GameState,
-    armed_seat: Seat,
-    cards: Option<Vec<CardId>>,
-    skill_id: Option<crate::SkillId>,
-    sink: &mut S,
-) {
-    let Some(&top) = state.stack.last() else {
-        return;
-    };
-    let Frame::SingleTrick(mut frame) = top.frame else {
-        return;
-    };
-    if frame.stage != SingleTrickStage::CollateralAwaitSlash {
-        return;
-    }
-    debug_assert_eq!(armed_seat, frame.target);
-
-    frame.stage = SingleTrickStage::Cleanup;
-    if let Some(slot) = state.stack.last_mut() {
-        slot.frame = Frame::SingleTrick(frame);
-    }
-
-    match cards {
-        None => {
-            transfer_collateral_weapon(state, frame.user, armed_seat);
-        }
-        Some(slash_cards) => {
-            if let Some(victim) = frame.secondary_target {
-                let play = if skill_id == Some(crate::SkillId::Spear) {
-                    sink.emit(GameEvent::SkillTriggered {
-                        seat: armed_seat,
-                        skill_id: crate::SkillId::Spear,
-                        timing: Timing::CardUsing,
-                    });
-                    CardPlay::from_virtual(
-                        CardKind::Slash,
-                        &slash_cards,
-                        Some(crate::SkillId::Spear),
-                    )
-                } else {
-                    CardPlay::from_physical(slash_cards[0])
-                };
-                // Does NOT increment `slash_used_in_play` (Collateral-granted Slash).
-                push_slash(state, armed_seat, play, &[victim], false, false, 1, sink);
-            }
-        }
     }
 }
 
@@ -765,6 +532,7 @@ pub fn can_pindian(state: &GameState, initiator: Seat, target: Seat) -> bool {
 
 /// Push a reusable `PindianFrame` onto the continuation stack.
 /// Returns `false` without mutating the stack if preconditions (`can_pindian`) are not met.
+#[cfg(feature = "test-hooks")]
 pub fn push_pindian(state: &mut GameState, initiator: Seat, target: Seat) -> bool {
     if !can_pindian(state, initiator, target) {
         return false;
@@ -796,15 +564,7 @@ pub(crate) fn step_pindian<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                 state.stack.pop();
                 return false;
             }
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.initiator,
-                kind: PendingDecisionKind::SelectPindianCard {
-                    opponent: frame.target,
-                    is_initiator: true,
-                },
-            };
+            state.open_decision(frame.initiator);
             true
         }
         PindianStage::PickTarget => {
@@ -815,15 +575,7 @@ pub(crate) fn step_pindian<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                 state.stack.pop();
                 return false;
             }
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.target,
-                kind: PendingDecisionKind::SelectPindianCard {
-                    opponent: frame.initiator,
-                    is_initiator: false,
-                },
-            };
+            state.open_decision(frame.target);
             true
         }
         PindianStage::RevealMove => {
@@ -859,16 +611,6 @@ pub(crate) fn step_pindian<S: EventSink>(state: &mut GameState, sink: &mut S) ->
             let tgt_rank = card_def(tgt_card).rank;
             // K(13) > ... > A(1), ignoring suit; strict greater wins, tie counts as initiator loss.
             let initiator_won = init_rank > tgt_rank;
-            let outcome = PindianOutcome {
-                initiator: frame.initiator,
-                target: frame.target,
-                initiator_card: init_card,
-                initiator_rank: init_rank,
-                target_card: tgt_card,
-                target_rank: tgt_rank,
-                initiator_won,
-            };
-            state.last_pindian_result = Some(outcome);
             sink.emit(GameEvent::PindianResult {
                 initiator: frame.initiator,
                 target: frame.target,
@@ -888,6 +630,23 @@ pub(crate) fn step_pindian<S: EventSink>(state: &mut GameState, sink: &mut S) ->
             let init_card = frame.initiator_card;
             let tgt_card = frame.target_card;
             state.stack.pop();
+            if let (Some(ic), Some(tc)) = (init_card, tgt_card) {
+                let init_rank = card_def(ic).rank;
+                let tgt_rank = card_def(tc).rank;
+                deliver_return_to_parent(
+                    state,
+                    FrameReturn::Pindian(PindianOutcome {
+                        initiator: frame.initiator,
+                        target: frame.target,
+                        initiator_card: ic,
+                        initiator_rank: init_rank,
+                        target_card: tc,
+                        target_rank: tgt_rank,
+                        initiator_won: init_rank > tgt_rank,
+                    }),
+                    sink,
+                );
+            }
             let mut moves = Vec::with_capacity(2);
             if let Some(c) = init_card
                 && state.zones.zone_of(c) == Zone::ProcessingZone
@@ -904,6 +663,62 @@ pub(crate) fn step_pindian<S: EventSink>(state: &mut GameState, sink: &mut S) ->
             }
             false
         }
+    }
+}
+
+/// Build the `PromptKind` owned by the awaiting `SingleTrickFrame` (`FireAttack`).
+pub(crate) fn single_trick_prompt(
+    state: &GameState,
+    frame: &SingleTrickFrame,
+) -> Option<PromptKind> {
+    match frame.stage {
+        SingleTrickStage::FireAttackAwaitShow => Some(PromptKind::SelectCards {
+            min_count: 1,
+            max_count: 1,
+            allow_pass: false,
+            selectable_cards: state.zones.hand(frame.target).to_vec(),
+            reason: SelectCardsReason::FireAttackShow,
+            is_combinatorial: false,
+        }),
+        SingleTrickStage::FireAttackAwaitDiscard { shown_suit } => {
+            let selectable_cards: Vec<CardId> = state
+                .zones
+                .hand(frame.user)
+                .iter()
+                .copied()
+                .filter(|&c| card_def(c).suit == shown_suit)
+                .collect();
+            Some(PromptKind::SelectCards {
+                min_count: 1,
+                max_count: 1,
+                allow_pass: true,
+                selectable_cards,
+                reason: SelectCardsReason::FireAttackDiscard,
+                is_combinatorial: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn single_trick_prompt_label(frame: &SingleTrickFrame) -> Option<&'static str> {
+    match frame.stage {
+        SingleTrickStage::FireAttackAwaitShow | SingleTrickStage::FireAttackAwaitDiscard { .. } => {
+            Some("select_cards")
+        }
+        _ => None,
+    }
+}
+
+/// Build the `PromptKind::SelectCards` owned by the awaiting `PindianFrame`.
+pub(crate) fn pindian_prompt(state: &GameState, seat: Seat) -> PromptKind {
+    PromptKind::SelectCards {
+        min_count: 1,
+        max_count: 1,
+        allow_pass: false,
+        selectable_cards: state.zones.hand(seat).to_vec(),
+        reason: SelectCardsReason::Pindian,
+        is_combinatorial: false,
     }
 }
 

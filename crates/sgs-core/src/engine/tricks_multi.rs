@@ -3,193 +3,33 @@
 
 use crate::deck::card_def;
 use crate::engine::combat::{
-    push_card_response_to_processing, push_damage, push_processing_cards_to_discard,
-    push_propagated_damage,
+    push_damage, push_processing_cards_to_discard, push_propagated_damage,
 };
 use crate::engine::equip;
 use crate::engine::judge::push_nullify_window;
 use crate::engine::movement::{push_move_cards, reshuffle_discard_into_draw_pile};
+use crate::engine::push_trigger_window;
+use crate::engine::request_card::{CardRequest, push_request_card};
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{ActionError, PlayableCardHint, RespondKind};
+use crate::protocol::{PromptKind, RespondKind, SelectCardsReason};
 use crate::queries::{alive_seats_in_order, is_valid_card_target};
 use crate::skills::Timing;
 use crate::state::{
     BasicEffectFrame, BasicEffectKind, ChainPropagateFrame, Frame, GameState, MultiTrickFrame,
-    MultiTrickStage, PendingDecision, PendingDecisionKind, StackEntry, TriggerStage,
-    TriggerWindowFrame,
+    MultiTrickStage, RequestCardKind, StackEntry,
 };
 use crate::types::{
     CardId, CardKind, CardPlay, DamageElement, FixedVec, MoveReason, SEAT_COUNT, Seat, Zone,
 };
 
-/// Returns `true` if `kind` is handled by `engine::tricks_multi`.
-pub(crate) const fn is_multi_trick_kind(kind: CardKind) -> bool {
-    matches!(
-        kind,
-        CardKind::SavageAssault
-            | CardKind::ArcheryAttack
-            | CardKind::PeachGarden
-            | CardKind::AmazingGrace
-            | CardKind::IronChain
-    )
-}
-
-/// Pure uncached computation of playable multi-target tricks for `seat` during `Phase::Play`.
-pub(crate) fn compute_playable_multi_tricks(
-    state: &GameState,
-    seat: Seat,
-) -> Vec<PlayableCardHint> {
-    let mut hints = Vec::new();
-    if !state.players[seat.index()].alive {
-        return hints;
-    }
-
-    for &card_id in state.zones.hand(seat) {
-        let def = card_def(card_id);
-        match def.kind {
-            CardKind::SavageAssault
-            | CardKind::ArcheryAttack
-            | CardKind::PeachGarden
-            | CardKind::AmazingGrace => {
-                let play = CardPlay::from_physical(card_id);
-                let has_target = alive_seats_in_order(state, seat)
-                    .iter()
-                    .copied()
-                    .any(|t| is_valid_card_target(state, seat, &play, t));
-                if has_target {
-                    hints.push(PlayableCardHint {
-                        card_id,
-                        min_targets: 0,
-                        max_targets: 0,
-                        valid_targets: Vec::new(),
-                        secondary_targets: Vec::new(),
-                        can_recast: false,
-                    });
-                }
-            }
-            CardKind::IronChain => {
-                let play = CardPlay::from_physical(card_id);
-                let valid_targets: Vec<Seat> = alive_seats_in_order(state, seat)
-                    .iter()
-                    .copied()
-                    .filter(|&t| is_valid_card_target(state, seat, &play, t))
-                    .collect();
-                let max_targets = valid_targets.len().min(2) as u8;
-                hints.push(PlayableCardHint {
-                    card_id,
-                    min_targets: if max_targets > 0 { 1 } else { 0 },
-                    max_targets,
-                    valid_targets,
-                    secondary_targets: Vec::new(),
-                    can_recast: true,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    hints
-}
-
-/// Validate a multi-target trick `Action::UseCard` submitted during `Phase::Play`.
-pub(crate) fn validate_play_phase_multi_trick(
-    state: &GameState,
-    actor: Seat,
-    card_id: CardId,
-    targets: &[Seat],
-    as_card: Option<CardKind>,
-    recast: bool,
-) -> Result<(), ActionError> {
-    let def = card_def(card_id);
-    if let Some(k) = as_card
-        && k != def.kind
-    {
-        return Err(ActionError::InvalidCardSelection(format!(
-            "cannot treat {:?} as {k:?} without a conversion skill",
-            def.kind
-        )));
-    }
-
-    if recast {
-        if def.kind != CardKind::IronChain {
-            return Err(ActionError::InvalidCardSelection(
-                "recast is only allowed for IronChain".into(),
-            ));
-        }
-        if !targets.is_empty() {
-            return Err(ActionError::InvalidTargetSelection(
-                "IronChain Recast takes no targets".into(),
-            ));
-        }
-        return Ok(());
-    }
-
-    let play = CardPlay::from_physical(card_id);
-    match def.kind {
-        CardKind::SavageAssault
-        | CardKind::ArcheryAttack
-        | CardKind::PeachGarden
-        | CardKind::AmazingGrace => {
-            if !targets.is_empty() {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "{:?} automatically determines its targets",
-                    def.kind
-                )));
-            }
-            let has_target = alive_seats_in_order(state, actor)
-                .iter()
-                .copied()
-                .any(|t| is_valid_card_target(state, actor, &play, t));
-            if !has_target {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "no valid targets for {:?}",
-                    def.kind
-                )));
-            }
-            Ok(())
-        }
-        CardKind::IronChain => {
-            if targets.is_empty() || targets.len() > 2 {
-                return Err(ActionError::InvalidTargetSelection(
-                    "IronChain Use requires 1 or 2 targets".into(),
-                ));
-            }
-            if targets.len() == 2 && targets[0] == targets[1] {
-                return Err(ActionError::InvalidTargetSelection(
-                    "IronChain targets must be distinct".into(),
-                ));
-            }
-            for &t in targets {
-                if !is_valid_card_target(state, actor, &play, t) {
-                    return Err(ActionError::InvalidTargetSelection(format!(
-                        "{t:?} is not a valid IronChain target"
-                    )));
-                }
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::InvalidCardSelection(format!(
-            "card {:?} is not a multi-target trick",
-            def.kind
-        ))),
-    }
-}
-
-/// Apply a validated multi-target trick `Action::UseCard` in `Phase::Play`.
+/// Apply a validated multi-target trick `CardPlay` in `Phase::Play`.
 pub(crate) fn apply_play_phase_multi_trick<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
-    card_id: CardId,
+    play: CardPlay,
     targets: &[Seat],
-    recast: bool,
     sink: &mut S,
 ) {
-    let play = CardPlay::from_physical(card_id);
-    if recast && play.kind == CardKind::IronChain {
-        apply_iron_chain_recast(state, actor, card_id, sink);
-        return;
-    }
-
     match play.kind {
         CardKind::SavageAssault | CardKind::ArcheryAttack => {
             let targets: Vec<Seat> = alive_seats_in_order(state, actor.next())
@@ -283,7 +123,6 @@ pub fn push_multi_trick<S: EventSink>(
             stage: MultiTrickStage::MoveToProcessing,
             current_target_nullified: false,
             cancel_current_target: false,
-            eight_diagram_checked: false,
             amazing_grace_pool: FixedVec::new(),
         })));
 
@@ -320,19 +159,6 @@ pub fn active_multi_trick_frame(state: &GameState) -> Option<&MultiTrickFrame> {
     None
 }
 
-/// Mutably access the active (topmost non-interrupted) `MultiTrickFrame` on the continuation stack.
-pub fn active_multi_trick_frame_mut(state: &mut GameState) -> Option<&mut MultiTrickFrame> {
-    for entry in state.stack.iter_mut().rev() {
-        if entry.interrupted {
-            continue;
-        }
-        if let Frame::MultiTrick(frame) = &mut entry.frame {
-            return Some(frame);
-        }
-    }
-    None
-}
-
 /// Remaining unclaimed `AmazingGrace` public pool cards still residing in `Zone::ProcessingZone`.
 pub(crate) fn remaining_amazing_grace_cards(state: &GameState) -> Vec<CardId> {
     let Some(frame) = active_multi_trick_frame(state) else {
@@ -344,6 +170,37 @@ pub(crate) fn remaining_amazing_grace_cards(state: &GameState) -> Vec<CardId> {
         .copied()
         .filter(|&c| state.zones.zone_of(c) == Zone::ProcessingZone)
         .collect()
+}
+
+/// Apply a `RequestCard` (`Slash` / `Jink`) return directly to the owning `MultiTrickFrame`.
+pub(crate) fn on_multi_trick_card_response(state: &mut GameState, response: Option<CardPlay>) {
+    let Some(&top) = state.stack.last() else {
+        return;
+    };
+    let Frame::MultiTrick(mut frame) = top.frame else {
+        return;
+    };
+    let target = frame.targets.as_slice()[usize::from(frame.target_idx)];
+    let user = frame.user;
+    let card_play = frame.card_play;
+
+    frame.target_idx = frame.target_idx.saturating_add(1);
+    frame.stage = MultiTrickStage::TargetConfirmed;
+    if let Some(slot) = state.stack.last_mut() {
+        slot.frame = Frame::MultiTrick(frame);
+    }
+
+    if response.is_none() && state.players[target.index()].alive {
+        push_damage(
+            state,
+            Some(user),
+            target,
+            1,
+            DamageElement::Normal,
+            false,
+            Some(card_play),
+        );
+    }
 }
 
 /// Advance the top `MultiTrickFrame`. Returns `true` when awaiting a player decision.
@@ -365,17 +222,7 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::MultiTrick(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::CardUsing,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::CardUsing, state.active_turn_seat, None);
             false
         }
         MultiTrickStage::RevealAmazingGrace => {
@@ -428,22 +275,11 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
 
             frame.current_target_nullified = false;
             frame.cancel_current_target = false;
-            frame.eight_diagram_checked = false;
             frame.stage = MultiTrickStage::Nullify;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::MultiTrick(frame);
             }
-            state
-                .stack
-                .push(StackEntry::new(Frame::TriggerWindow(TriggerWindowFrame {
-                    timing: Timing::TargetConfirmed,
-                    origin_seat: state.active_turn_seat,
-                    stage: TriggerStage::PreRefresh,
-                    bucket_idx: 0,
-                    seat_offset: 0,
-                    resolved_mask: 0,
-                    move_batch_idx: None,
-                })));
+            push_trigger_window(state, Timing::TargetConfirmed, state.active_turn_seat, None);
             false
         }
         MultiTrickStage::Nullify => {
@@ -495,28 +331,24 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
                         }
                         return false;
                     }
-                    if frame.card_play.kind == CardKind::ArcheryAttack
-                        && !frame.eight_diagram_checked
-                        && equip::active_armor(state, target, false) == Some(CardKind::EightDiagram)
-                    {
-                        frame.eight_diagram_checked = true;
-                        if let Some(slot) = state.stack.last_mut() {
-                            slot.frame = Frame::MultiTrick(frame);
-                        }
-                        equip::push_eight_diagram(state, target, RespondKind::Respond);
-                        return false;
-                    }
-                    let prompt_id = state.alloc_prompt_id();
-                    state.pending = PendingDecision {
-                        prompt_id,
-                        seat: target,
-                        kind: PendingDecisionKind::RespondMultiTrick {
-                            trick_kind: frame.card_play.kind,
-                            user: frame.user,
-                            target,
-                        },
+                    let card_kind = if frame.card_play.kind == CardKind::SavageAssault {
+                        RequestCardKind::Slash
+                    } else {
+                        RequestCardKind::Jink
                     };
-                    true
+                    push_request_card(
+                        state,
+                        CardRequest {
+                            responder: target,
+                            card_kind,
+                            respond_kind: RespondKind::Respond,
+                            source_seat: Some(frame.user),
+                            target_seat: Some(target),
+                            ignore_armor: false,
+                            auto_consume: true,
+                        },
+                    );
+                    false
                 }
                 CardKind::PeachGarden => {
                     let p = &mut state.players[target.index()];
@@ -547,12 +379,7 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
                         }
                         return false;
                     }
-                    let prompt_id = state.alloc_prompt_id();
-                    state.pending = PendingDecision {
-                        prompt_id,
-                        seat: target,
-                        kind: PendingDecisionKind::SelectAmazingGraceCard,
-                    };
+                    state.open_decision(target);
                     true
                 }
                 CardKind::IronChain => {
@@ -595,49 +422,36 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
     }
 }
 
-/// Apply `Action::Pass` or `Action::SubmitResponse` to an awaiting `SavageAssault` / `ArcheryAttack`.
-pub(crate) fn apply_multi_trick_response<S: EventSink>(
-    state: &mut GameState,
-    target: Seat,
-    cards: Option<Vec<CardId>>,
-    skill_id: Option<crate::SkillId>,
-    sink: &mut S,
-) {
-    let Some(&top) = state.stack.last() else {
-        return;
-    };
-    let Frame::MultiTrick(mut frame) = top.frame else {
-        return;
-    };
-
-    let user = frame.user;
-    let card_play = frame.card_play;
-
-    // Advance to next target before pushing any child frame (Damage or Respond card cleanup).
-    frame.target_idx = frame.target_idx.saturating_add(1);
-    frame.stage = MultiTrickStage::TargetConfirmed;
-    if let Some(slot) = state.stack.last_mut() {
-        slot.frame = Frame::MultiTrick(frame);
+/// Build the `PromptKind` owned by the awaiting `MultiTrickFrame` (`AmazingGrace`).
+pub(crate) fn multi_trick_prompt(state: &GameState, frame: &MultiTrickFrame) -> Option<PromptKind> {
+    match frame.card_play.kind {
+        CardKind::AmazingGrace => Some(PromptKind::SelectCards {
+            min_count: 1,
+            max_count: 1,
+            allow_pass: false,
+            selectable_cards: remaining_amazing_grace_cards(state),
+            reason: SelectCardsReason::AmazingGrace,
+            is_combinatorial: false,
+        }),
+        _ => None,
     }
+}
 
-    match cards {
-        None => {
-            if state.players[target.index()].alive {
-                push_damage(
-                    state,
-                    Some(user),
-                    target,
-                    1,
-                    DamageElement::Normal,
-                    false,
-                    Some(card_play),
-                );
-            }
-        }
-        Some(resp_cards) => {
-            push_card_response_to_processing(state, target, resp_cards, skill_id, sink);
-        }
+pub(crate) fn multi_trick_prompt_label(frame: &MultiTrickFrame) -> Option<&'static str> {
+    match frame.card_play.kind {
+        CardKind::AmazingGrace => Some("select_cards"),
+        _ => None,
     }
+}
+
+#[inline]
+pub(crate) fn is_amazing_grace_card_selectable(
+    state: &GameState,
+    frame: &MultiTrickFrame,
+    card_id: CardId,
+) -> bool {
+    frame.amazing_grace_pool.contains(&card_id)
+        && state.zones.zone_of(card_id) == Zone::ProcessingZone
 }
 
 /// Apply a chosen card from the `AmazingGrace` public pool to `target`'s `Hand`.

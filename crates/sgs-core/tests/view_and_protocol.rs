@@ -33,7 +33,7 @@ fn project_view_enforces_strict_zero_leakage_across_all_8_seats_and_dead_observe
     let mut state = new_post_draft_match(99);
 
     // Put a card into seat 2's hidden SpecialPile (Qianxun)
-    let hidden_sp_card = state.zones.draw_pile.as_slice()[0];
+    let hidden_sp_card = state.zones.draw_pile()[0];
     state.force_place_card_for_setup(
         hidden_sp_card,
         Zone::SpecialPile(Seat(2), SpecialPileKind::Qianxun),
@@ -50,7 +50,7 @@ fn project_view_enforces_strict_zero_leakage_across_all_8_seats_and_dead_observe
         let view = project_view(&state, ViewerScope::Seat(viewer));
 
         // Draw pile count matches, no draw pile array exists on PlayerView
-        assert_eq!(view.draw_pile_count as usize, state.zones.draw_pile.len());
+        assert_eq!(view.draw_pile_count as usize, state.zones.draw_pile().len());
 
         // Check role visibility rules
         for target_idx in 0..usize::from(SEAT_COUNT) {
@@ -116,7 +116,7 @@ fn project_view_enforces_strict_zero_leakage_across_all_8_seats_and_dead_observe
 
     let god = project_god_view(&state);
     assert_eq!(god.state_hash, state.state_hash());
-    assert_eq!(god.draw_pile.len(), state.zones.draw_pile.len());
+    assert_eq!(god.draw_pile.len(), state.zones.draw_pile().len());
     for i in 0..usize::from(SEAT_COUNT) {
         assert_eq!(god.seats[i].role, state.players[i].role);
         assert_eq!(
@@ -216,7 +216,7 @@ fn player_view_and_god_view_expose_match_id_and_processing_zone_virtual_as() {
     // Finish resolution -> ProcessingZone and virtual_as cleared
     runner.act(Seat(1), Action::Pass);
     let _ = runner.expect_prompt(Seat(0));
-    assert!(runner.state().zones.processing_zone.is_empty());
+    assert!(runner.state().zones.processing_zone().is_empty());
     assert_eq!(runner.state().zones.processing_virtual_as(c0), None);
     assert_eq!(runner.state().zones.processing_virtual_as(c1), None);
 
@@ -271,24 +271,21 @@ fn player_view_and_god_view_expose_match_id_and_processing_zone_virtual_as() {
 #[test]
 fn validate_action_enforces_guanxing_permutation_and_distribute_cards_rules() {
     use sgs_core::engine::validate_action;
-    use sgs_core::{
-        ActionError, CardAssignment, CardView, PendingDecision, PendingDecisionKind, Prompt,
-        PromptId,
-    };
+    use sgs_core::{ActionError, CardAssignment, CardView, PendingDecision, Prompt, PromptId};
 
     let mut state = new_post_draft_match(555);
     state.players[3].alive = false; // Seat(3) dead
     let pid = PromptId(77);
     state.pending = PendingDecision {
+        active: true,
         prompt_id: pid,
         seat: Seat(0),
-        kind: PendingDecisionKind::PlayPhase,
     };
 
-    let c0 = state.zones.draw_pile.as_slice()[0];
-    let c1 = state.zones.draw_pile.as_slice()[1];
-    let c2 = state.zones.draw_pile.as_slice()[2];
-    let outsider = state.zones.draw_pile.as_slice()[3];
+    let c0 = state.zones.draw_pile()[0];
+    let c1 = state.zones.draw_pile()[1];
+    let c2 = state.zones.draw_pile()[2];
+    let outsider = state.zones.draw_pile()[3];
 
     let gx_prompt = Prompt {
         id: pid,

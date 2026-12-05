@@ -8,9 +8,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use sgs_core::{
-    Action, CardId, CardKind, CardSpec, GameState, MatchConfig, NoopSink, PendingDecisionKind,
-    Phase, RecordingSink, ScenarioBuilder, Seat, StepOutcome, apply_action, card_def,
-    step_until_decision,
+    Action, CardId, CardKind, CardSpec, GameState, MatchConfig, NoopSink, Phase, PromptKind,
+    RecordingSink, ScenarioBuilder, Seat, StepOutcome, apply_action, card_def, step_until_decision,
 };
 
 struct CountingAlloc;
@@ -146,11 +145,14 @@ fn noop_sink_erases_event_allocations_on_hot_path() {
     apply_action(&mut lethal_state, Action::Pass, &mut NoopSink).unwrap();
     loop {
         match step_until_decision(&mut lethal_state, &mut NoopSink) {
-            StepOutcome::NeedDecision(_) => {
-                if lethal_state.pending.seat == Seat(1)
+            StepOutcome::NeedDecision(prompt) => {
+                if prompt.seat == Seat(1)
                     && matches!(
-                        lethal_state.pending.kind,
-                        PendingDecisionKind::RespondDying { .. }
+                        prompt.kind,
+                        PromptKind::RespondCard {
+                            dying_ctx: Some(_),
+                            ..
+                        }
                     )
                 {
                     break;
@@ -296,13 +298,10 @@ fn drive_turn<S: sgs_core::EventSink>(
     ));
     apply_action(state, use_ex_nihilo, sink).unwrap();
     loop {
-        assert!(matches!(
-            step_until_decision(state, sink),
-            StepOutcome::NeedDecision(_)
-        ));
-        if state.pending.seat == Seat(0)
-            && matches!(state.pending.kind, PendingDecisionKind::PlayPhase)
-        {
+        let StepOutcome::NeedDecision(prompt) = step_until_decision(state, sink) else {
+            panic!("expected decision");
+        };
+        if prompt.seat == Seat(0) && matches!(prompt.kind, PromptKind::PlayPhase { .. }) {
             apply_action(state, Action::EndPlayPhase, sink).unwrap();
             break;
         }

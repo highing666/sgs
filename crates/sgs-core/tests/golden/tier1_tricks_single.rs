@@ -1,9 +1,9 @@
 use sgs_core::scenario::{CardSpec, ScenarioBuilder};
 use sgs_core::{
     Action, CardId, CardKind, ChooseZoneReason, DamageElement, EquipSlot, GameEvent,
-    HiddenHandSlot, MoveReason, Phase, PindianOutcome, PromptKind, Rank, RespondKind, Seat,
-    SelectCardsReason, SkillId, Suit, Timing, ViewerScope, Zone, ZoneCardPick, can_pindian,
-    card_def, legal_actions, project_view, push_pindian,
+    HiddenHandSlot, MoveReason, Phase, PromptKind, Rank, RespondKind, Seat, SelectCardsReason,
+    SkillId, Suit, Timing, ViewerScope, Zone, ZoneCardPick, can_pindian, card_def, legal_actions,
+    project_view, push_pindian,
 };
 
 fn use_card(card_id: CardId, targets: Vec<Seat>) -> Action {
@@ -49,8 +49,8 @@ fn t1_tricks_01_ex_nihilo_draws_two_and_respects_nullification() {
         .build();
 
     let ex = r.state().zones.hand(Seat(0))[0];
-    let top0 = r.state().zones.draw_pile.as_slice()[0];
-    let top1 = r.state().zones.draw_pile.as_slice()[1];
+    let top0 = r.state().zones.draw_pile()[0];
+    let top1 = r.state().zones.draw_pile()[1];
 
     let prompt = r.expect_prompt(Seat(0));
     let mut actions = Vec::new();
@@ -971,18 +971,6 @@ fn t1_tricks_07_pindian_secret_selection_strict_rank_comparison_tie_loss_and_no_
 
     let back = r.expect_prompt(Seat(0));
     assert!(matches!(back.kind, PromptKind::PlayPhase { .. }));
-    assert_eq!(
-        r.state().last_pindian_result,
-        Some(PindianOutcome {
-            initiator: Seat(0),
-            target: Seat(2),
-            initiator_card: heart_k,
-            initiator_rank: Rank::KING,
-            target_card: spade_a,
-            target_rank: Rank::ACE,
-            initiator_won: true,
-        })
-    );
     assert_eq!(r.state().zones.zone_of(heart_k), Zone::DiscardPile);
     assert_eq!(r.state().zones.zone_of(spade_a), Zone::DiscardPile);
 
@@ -1053,10 +1041,17 @@ fn t1_tricks_07_pindian_secret_selection_strict_rank_comparison_tie_loss_and_no_
     r_tie.act(Seat(2), Action::ConfirmCards { cards: vec![c7] });
     let _ = r_tie.expect_prompt(Seat(0));
 
-    let tie_res = r_tie.state().last_pindian_result.expect("pindian result");
-    assert!(!tie_res.initiator_won, "tie must count as initiator loss");
-    assert_eq!(tie_res.initiator_rank, Rank::SEVEN);
-    assert_eq!(tie_res.target_rank, Rank::SEVEN);
+    assert!(r_tie.events().iter().any(|e| matches!(
+        e,
+        GameEvent::PindianResult {
+            initiator: Seat(0),
+            target: Seat(2),
+            initiator_rank: Rank::SEVEN,
+            target_rank: Rank::SEVEN,
+            initiator_won: false,
+            ..
+        }
+    )));
     assert!(r_tie.events().iter().any(|e| matches!(
         e,
         GameEvent::SkillTriggered {
@@ -1096,8 +1091,17 @@ fn t1_tricks_07_pindian_secret_selection_strict_rank_comparison_tie_loss_and_no_
     r_lose.act(Seat(0), Action::ConfirmCards { cards: vec![a1] });
     r_lose.act(Seat(2), Action::ConfirmCards { cards: vec![c2] });
     let _ = r_lose.expect_prompt(Seat(0));
-    let lose_res = r_lose.state().last_pindian_result.expect("pindian result");
-    assert!(!lose_res.initiator_won);
+    assert!(r_lose.events().iter().any(|e| matches!(
+        e,
+        GameEvent::PindianResult {
+            initiator: Seat(0),
+            target: Seat(2),
+            initiator_rank: Rank::ACE,
+            target_rank: Rank::TWO,
+            initiator_won: false,
+            ..
+        }
+    )));
     assert_eq!(r_lose.state().zones.zone_of(a1), Zone::DiscardPile);
     assert_eq!(r_lose.state().zones.zone_of(c2), Zone::DiscardPile);
 }
@@ -1130,7 +1134,7 @@ fn t1_tricks_08_duel_active_turn_self_death_flushes_processing_zone_and_rewards_
     assert!(!r.state().players[1].alive);
     assert_eq!(r.state().zones.zone_of(duel), Zone::DiscardPile);
     assert_eq!(r.state().zones.zone_of(slash2), Zone::DiscardPile);
-    assert!(r.state().zones.processing_zone.is_empty());
+    assert!(r.state().zones.processing_zone().is_empty());
     // Seat(2) drew 3 (kill Rebel reward) + 2 (Phase::Draw of Seat(2)'s turn) = 5 cards!
     assert_eq!(r.state().zones.hand(Seat(2)).len(), 5);
     assert_eq!(r.state().active_turn_seat, Seat(2));

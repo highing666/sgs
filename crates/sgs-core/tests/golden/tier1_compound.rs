@@ -986,7 +986,7 @@ fn t1_compound_09_active_turn_seat_dies_chained_as_origin_and_mid_chain_still_co
         r_origin.state().zones.zone_of(lightning_id),
         Zone::DiscardPile
     );
-    assert!(r_origin.state().zones.processing_zone.is_empty());
+    assert!(r_origin.state().zones.processing_zone().is_empty());
     assert!(r_origin.state().verify_invariants().is_ok());
 
     // Part B: Active turn seat Seat(1) (1 HP, chained) uses FireSlash on chained Seat(2) (4 HP),
@@ -1027,6 +1027,6 @@ fn t1_compound_09_active_turn_seat_dies_chained_as_origin_and_mid_chain_still_co
     assert!(!r_mid.state().players[2].chained);
     assert!(!r_mid.state().players[3].chained);
     assert_eq!(r_mid.state().zones.zone_of(fslash), Zone::DiscardPile);
-    assert!(r_mid.state().zones.processing_zone.is_empty());
+    assert!(r_mid.state().zones.processing_zone().is_empty());
     assert!(r_mid.state().verify_invariants().is_ok());
 }

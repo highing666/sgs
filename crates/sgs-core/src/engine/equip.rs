@@ -4,21 +4,19 @@ use crate::deck::card_def;
 use crate::engine::combat::push_slash;
 use crate::engine::judge::push_judge;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
+use crate::engine::request_card::{CardRequest, push_request_card};
+use crate::engine::{FrameReturn, deliver_return_to_parent};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    ActionError, ChooseZoneReason, PlayableCardHint, RespondKind, SkillSource, UsableSkillHint,
+    ChooseOptionReason, ChooseZoneReason, PromptKind, PromptOption, RespondKind, SelectCardsReason,
 };
-use crate::queries::{alive_seats_in_order, can_use_slash_in_play_phase, is_valid_card_target};
-use crate::skills::{SkillBucket, SkillId, Timing};
+use crate::skills::{SkillId, Timing};
 use crate::state::{
-    AxeFrame, AxeStage, BasicEffectFrame, BasicEffectKind, BladeFrame, BladeStage,
-    DoubleSwordsFrame, DoubleSwordsStage, EQUIP_SLOT_ALL_MASK, EightDiagramFrame,
-    EightDiagramStage, Frame, GameState, IceSwordFrame, MultiTrickStage, PendingDecision,
-    PendingDecisionKind, RespondSlashFrame, SlashStage, StackEntry,
+    AxeFrame, AxeStage, BladeFrame, BladeStage, DoubleSwordsFrame, DoubleSwordsStage,
+    EQUIP_SLOT_ALL_MASK, EightDiagramFrame, EightDiagramStage, Frame, GameState, IceSwordFrame,
+    RequestCardKind, StackEntry,
 };
-use crate::types::{
-    CardColor, CardId, CardKind, CardPlay, EquipSlot, FixedVec, MoveReason, Seat, Zone,
-};
+use crate::types::{CardColor, CardId, CardKind, CardPlay, EquipSlot, MoveReason, Seat, Zone};
 
 /// Returns the active weapon `CardKind` currently equipped by `seat`, or `None` if dead/unarmed.
 pub fn active_weapon(state: &GameState, seat: Seat) -> Option<CardKind> {
@@ -142,129 +140,12 @@ pub const fn skill_equip_slot(skill_id: SkillId) -> Option<EquipSlot> {
     }
 }
 
-/// Pure uncached computation of usable equipment active/conversion skills in `Phase::Play`
-/// (e.g. Spear: convert 2 Hand cards into a virtual Normal Slash).
-pub(crate) fn compute_usable_equipment_skills(
-    state: &GameState,
-    seat: Seat,
-) -> Vec<UsableSkillHint> {
-    let mut hints = Vec::new();
-    if can_use_spear_in_play_phase(state, seat) {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Spear,
-            source: SkillSource::Equipment,
-            equip_slot: Some(EquipSlot::Weapon),
-        });
-    }
-    hints
-}
-
-/// Pure uncached check whether `seat` can currently activate `Spear` in `Phase::Play`.
-pub(crate) fn can_use_spear_in_play_phase(state: &GameState, seat: Seat) -> bool {
-    if active_weapon(state, seat) != Some(CardKind::Spear)
-        || !can_use_slash_in_play_phase(state, seat)
-        || state.zones.hand(seat).len() < 2
-    {
-        return false;
-    }
-    let dummy_slash = CardPlay::from_virtual(CardKind::Slash, &[], Some(SkillId::Spear));
-    alive_seats_in_order(state, seat)
-        .iter()
-        .any(|&t| is_valid_card_target(state, seat, &dummy_slash, t))
-}
-
-/// Validate `Spear` 2-hand-card conversion to Normal Slash in `Phase::Play`.
-pub(crate) fn validate_spear_play_phase(
-    state: &GameState,
-    actor: Seat,
-    cards: &[CardId],
-    targets: &[Seat],
-    as_card: Option<CardKind>,
-) -> Result<(), ActionError> {
-    if active_weapon(state, actor) != Some(CardKind::Spear) {
-        return Err(ActionError::InvalidSkillChoice(SkillId::Spear));
-    }
-    if !can_use_slash_in_play_phase(state, actor) {
-        return Err(ActionError::InvalidCardSelection(
-            "play-phase slash limit already reached".into(),
-        ));
-    }
-    if let Some(k) = as_card
-        && k != CardKind::Slash
-    {
-        return Err(ActionError::InvalidCardSelection(format!(
-            "Spear only converts into Normal Slash, got {k:?}"
-        )));
-    }
-    validate_spear_hand_pair(state, actor, cards)?;
-    if targets.len() != 1 {
-        return Err(ActionError::InvalidTargetSelection(
-            "Spear Slash requires exactly 1 target".into(),
-        ));
-    }
-    let play = CardPlay::from_virtual(CardKind::Slash, cards, Some(SkillId::Spear));
-    if !is_valid_card_target(state, actor, &play, targets[0]) {
-        return Err(ActionError::InvalidTargetSelection(format!(
-            "{:?} is not a valid Spear Slash target for {actor:?}",
-            targets[0]
-        )));
-    }
-    Ok(())
-}
-
-/// Validate exactly 2 distinct Hand cards belonging to `actor` for `Spear` conversion.
-pub(crate) fn validate_spear_hand_pair(
-    state: &GameState,
-    actor: Seat,
-    cards: &[CardId],
-) -> Result<(), ActionError> {
-    if cards.len() != 2 {
-        return Err(ActionError::CardCountOutOfRange {
-            min: 2,
-            max: 2,
-            actual: cards.len() as u8,
-        });
-    }
-    if cards[0] == cards[1] {
-        return Err(ActionError::DuplicateCard(cards[0]));
-    }
-    for &c in cards {
-        if state.zones.zone_of(c) != Zone::Hand(actor) {
-            return Err(ActionError::InvalidCardSelection(format!(
-                "Spear requires Hand cards; {c:?} is not in {actor:?}'s hand"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Apply validated `Spear` virtual Normal Slash in `Phase::Play`.
-pub(crate) fn apply_spear_play_phase<S: EventSink>(
-    state: &mut GameState,
-    actor: Seat,
-    cards: Vec<CardId>,
-    targets: Vec<Seat>,
-    sink: &mut S,
-) {
-    state.players[actor.index()].slash_used_in_play = state.players[actor.index()]
-        .slash_used_in_play
-        .saturating_add(1);
-    sink.emit(GameEvent::SkillTriggered {
-        seat: actor,
-        skill_id: SkillId::Spear,
-        timing: Timing::CardUsing,
-    });
-    let play = CardPlay::from_virtual(CardKind::Slash, &cards, Some(SkillId::Spear));
-    push_slash(state, actor, play, &targets, false, false, 1, sink);
-}
-
 // =============================================================================
-// Reusable RespondSlash Frame (supports physical Slash + Spear Use/Respond)
+// Reusable Slash Request Helper (delegates to unified `RequestCardFrame`)
 // =============================================================================
 
-/// Push a reusable `RespondSlashFrame` onto the continuation stack requesting a `Slash`
-/// (`RespondKind::Use` e.g. Collateral, `RespondKind::Respond` e.g. Duel/SavageAssault, or `Discard`).
-/// Stores the resulting `Option<CardPlay>` in `state.last_slash_response`.
+/// Push a unified `RequestCardFrame` requesting a `Slash` (`Use` / `Respond` / `Discard`).
+#[cfg(feature = "test-hooks")]
 pub fn push_respond_slash(
     state: &mut GameState,
     responder: Seat,
@@ -272,164 +153,18 @@ pub fn push_respond_slash(
     source_seat: Option<Seat>,
     target_seat: Option<Seat>,
 ) {
-    state
-        .stack
-        .push(StackEntry::new(Frame::RespondSlash(RespondSlashFrame {
+    push_request_card(
+        state,
+        CardRequest {
             responder,
+            card_kind: RequestCardKind::Slash,
             respond_kind,
             source_seat,
             target_seat,
-        })));
-}
-
-pub(crate) fn step_respond_slash(state: &mut GameState) -> bool {
-    let Some(&top) = state.stack.last() else {
-        return false;
-    };
-    let Frame::RespondSlash(frame) = top.frame else {
-        return false;
-    };
-    if !state.players[frame.responder.index()].alive {
-        state.stack.pop();
-        state.last_slash_response = None;
-        return false;
-    }
-    let prompt_id = state.alloc_prompt_id();
-    state.pending = PendingDecision {
-        prompt_id,
-        seat: frame.responder,
-        kind: PendingDecisionKind::RespondSlash {
-            respond_kind: frame.respond_kind,
-            source_seat: frame.source_seat,
-            target_seat: frame.target_seat,
+            ignore_armor: false,
+            auto_consume: true,
         },
-    };
-    true
-}
-
-pub(crate) fn apply_respond_slash<S: EventSink>(
-    state: &mut GameState,
-    responder: Seat,
-    cards: Option<Vec<CardId>>,
-    skill_id: Option<SkillId>,
-    sink: &mut S,
-) {
-    let Some(entry) = state.stack.pop() else {
-        return;
-    };
-    let Frame::RespondSlash(frame) = entry.frame else {
-        return;
-    };
-
-    let Some(submitted_cards) = cards else {
-        state.last_slash_response = None;
-        return;
-    };
-
-    let play = if skill_id == Some(SkillId::Spear) {
-        sink.emit(GameEvent::SkillTriggered {
-            seat: responder,
-            skill_id: SkillId::Spear,
-            timing: Timing::CardUsing,
-        });
-        CardPlay::from_virtual(CardKind::Slash, &submitted_cards, Some(SkillId::Spear))
-    } else {
-        CardPlay::from_physical(submitted_cards[0])
-    };
-
-    match frame.respond_kind {
-        RespondKind::Use => {
-            sink.emit_with(|| GameEvent::CardUsed {
-                seat: responder,
-                kind: play.kind,
-                cards: submitted_cards.clone(),
-                targets: frame.target_seat.into_iter().collect(),
-            });
-        }
-        RespondKind::Respond | RespondKind::Discard => {
-            sink.emit_with(|| GameEvent::CardResponded {
-                seat: responder,
-                kind: play.kind,
-                cards: submitted_cards.clone(),
-            });
-        }
-    }
-
-    state.last_slash_response = Some(play);
-
-    let mut f_cards = FixedVec::new();
-    for &c in &submitted_cards {
-        f_cards.push(c);
-    }
-    let move_reason = match frame.respond_kind {
-        RespondKind::Use => MoveReason::Use,
-        RespondKind::Respond => MoveReason::Respond,
-        RespondKind::Discard => MoveReason::Discard,
-    };
-    state
-        .stack
-        .push(StackEntry::new(Frame::BasicEffect(BasicEffectFrame {
-            actor: responder,
-            target: frame.target_seat.unwrap_or(responder),
-            kind: BasicEffectKind::CleanupOnly,
-            cards: f_cards,
-        })));
-    let virtual_as = if skill_id == Some(SkillId::Spear) {
-        Some(CardKind::Slash)
-    } else {
-        None
-    };
-    let moves: Vec<(CardId, Zone, Option<CardKind>)> = submitted_cards
-        .into_iter()
-        .map(|c| (c, Zone::ProcessingZone, virtual_as))
-        .collect();
-    push_move_cards(state, &moves, move_reason, Some(responder));
-}
-
-/// Pure uncached computation of playable equipment cards for `seat` during `Phase::Play`.
-pub(crate) fn compute_playable_equipment_cards(
-    state: &GameState,
-    seat: Seat,
-) -> Vec<PlayableCardHint> {
-    let mut hints = Vec::new();
-    if !state.players[seat.index()].alive {
-        return hints;
-    }
-    for &card_id in state.zones.hand(seat) {
-        if card_def(card_id).kind.equip_slot().is_some() {
-            hints.push(PlayableCardHint {
-                card_id,
-                min_targets: 0,
-                max_targets: 0,
-                valid_targets: Vec::new(),
-                secondary_targets: Vec::new(),
-                can_recast: false,
-            });
-        }
-    }
-    hints
-}
-
-/// Validate an equipment card used in `Phase::Play`.
-pub(crate) fn validate_play_phase_equipment(
-    _state: &GameState,
-    actor: Seat,
-    card_id: CardId,
-    targets: &[Seat],
-) -> Result<(), ActionError> {
-    let def = card_def(card_id);
-    if def.kind.equip_slot().is_none() {
-        return Err(ActionError::InvalidCardSelection(format!(
-            "card {:?} is not an equipment card",
-            def.kind
-        )));
-    }
-    if !(targets.is_empty() || targets == [actor]) {
-        return Err(ActionError::InvalidTargetSelection(
-            "Equipment in PlayPhase only targets self".into(),
-        ));
-    }
-    Ok(())
+    );
 }
 
 /// Apply a validated equipment `UseCard` in `Phase::Play`:
@@ -493,21 +228,10 @@ pub(crate) fn step_eight_diagram<S: EventSink>(state: &mut GameState, sink: &mut
         EightDiagramStage::AskTrigger => {
             if !state.players[frame.seat.index()].alive {
                 state.stack.pop();
-                deliver_eight_diagram_outcome(state, false);
+                deliver_return_to_parent(state, FrameReturn::EightDiagram(false), sink);
                 return false;
             }
-            let mut options = FixedVec::new();
-            options.push(SkillId::EightDiagram);
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.seat,
-                kind: PendingDecisionKind::ChooseTriggerSkill {
-                    timing: Timing::CardUsing,
-                    bucket: SkillBucket::Equipment,
-                    options,
-                },
-            };
+            state.open_decision(frame.seat);
             true
         }
         EightDiagramStage::Resolve => {
@@ -534,7 +258,7 @@ pub(crate) fn step_eight_diagram<S: EventSink>(state: &mut GameState, sink: &mut
                 }
             }
             state.stack.pop();
-            deliver_eight_diagram_outcome(state, succeeded);
+            deliver_return_to_parent(state, FrameReturn::EightDiagram(succeeded), sink);
             false
         }
     }
@@ -568,36 +292,7 @@ pub(crate) fn apply_eight_diagram_choice<S: EventSink>(
         }
         _ => {
             state.stack.pop();
-            deliver_eight_diagram_outcome(state, false);
-        }
-    }
-}
-
-fn deliver_eight_diagram_outcome(state: &mut GameState, succeeded: bool) {
-    state.last_eight_diagram_succeeded = Some(succeeded);
-    if !succeeded {
-        return;
-    }
-    for entry in state.stack.iter_mut().rev() {
-        if entry.interrupted {
-            continue;
-        }
-        match &mut entry.frame {
-            Frame::Slash(slash) => {
-                slash.jinks_used = slash.jinks_used.saturating_add(1);
-                slash.eight_diagram_checked = false;
-                if slash.jinks_used >= slash.jink_required {
-                    slash.dodged = true;
-                    slash.stage = SlashStage::AfterJink;
-                }
-                return;
-            }
-            Frame::MultiTrick(mt) => {
-                mt.target_idx = mt.target_idx.saturating_add(1);
-                mt.stage = MultiTrickStage::TargetConfirmed;
-                return;
-            }
-            _ => {}
+            deliver_return_to_parent(state, FrameReturn::EightDiagram(false), sink);
         }
     }
 }
@@ -636,12 +331,7 @@ pub(crate) fn step_double_swords<S: EventSink>(state: &mut GameState, sink: &mut
                 push_draw_cards(state, frame.attacker, 1, sink);
                 return false;
             }
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.target,
-                kind: PendingDecisionKind::DoubleSwordsChoice,
-            };
+            state.open_decision(frame.target);
             true
         }
         DoubleSwordsStage::SelectDiscard => {
@@ -650,14 +340,42 @@ pub(crate) fn step_double_swords<S: EventSink>(state: &mut GameState, sink: &mut
                 push_draw_cards(state, frame.attacker, 1, sink);
                 return false;
             }
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.target,
-                kind: PendingDecisionKind::DoubleSwordsDiscard,
-            };
+            state.open_decision(frame.target);
             true
         }
+    }
+}
+
+pub(crate) fn double_swords_prompt(state: &GameState, frame: &DoubleSwordsFrame) -> PromptKind {
+    match frame.stage {
+        DoubleSwordsStage::ChooseOption => PromptKind::ChooseOption {
+            reason: ChooseOptionReason::DoubleSwordsChoice,
+            options: vec![
+                PromptOption {
+                    index: 0,
+                    key: "discard_hand_card".to_owned(),
+                },
+                PromptOption {
+                    index: 1,
+                    key: "attacker_draw_card".to_owned(),
+                },
+            ],
+        },
+        DoubleSwordsStage::SelectDiscard => PromptKind::SelectCards {
+            min_count: 1,
+            max_count: 1,
+            allow_pass: false,
+            selectable_cards: state.zones.hand(frame.target).to_vec(),
+            reason: SelectCardsReason::DoubleSwordsDiscard,
+            is_combinatorial: false,
+        },
+    }
+}
+
+pub(crate) fn double_swords_prompt_label(frame: &DoubleSwordsFrame) -> &'static str {
+    match frame.stage {
+        DoubleSwordsStage::ChooseOption => "choose_option",
+        DoubleSwordsStage::SelectDiscard => "select_cards",
     }
 }
 
@@ -748,31 +466,33 @@ pub(crate) fn step_blade(state: &mut GameState) -> bool {
 
     match frame.stage {
         BladeStage::AskTrigger => {
-            let mut options = FixedVec::new();
-            options.push(SkillId::Blade);
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.user,
-                kind: PendingDecisionKind::ChooseTriggerSkill {
-                    timing: Timing::CardUsing,
-                    bucket: SkillBucket::Equipment,
-                    options,
-                },
-            };
+            state.open_decision(frame.user);
             true
         }
         BladeStage::SelectSlash => {
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.user,
-                kind: PendingDecisionKind::BladeSlash {
-                    target: frame.target,
+            push_request_card(
+                state,
+                CardRequest {
+                    responder: frame.user,
+                    card_kind: RequestCardKind::Slash,
+                    respond_kind: RespondKind::Use,
+                    source_seat: Some(frame.user),
+                    target_seat: Some(frame.target),
+                    ignore_armor: false,
+                    auto_consume: false,
                 },
-            };
-            true
+            );
+            false
         }
+    }
+}
+
+pub(crate) fn blade_prompt() -> PromptKind {
+    PromptKind::ChooseTriggerSkill {
+        timing: Timing::CardUsing,
+        options: vec![crate::engine::triggers::trigger_skill_option(
+            SkillId::Blade,
+        )],
     }
 }
 
@@ -805,9 +525,10 @@ pub(crate) fn apply_blade_trigger_choice<S: EventSink>(
     }
 }
 
-pub(crate) fn apply_blade_slash_response<S: EventSink>(
+/// Handle a `RequestCard` (`Slash`) return delivered to an awaiting `BladeFrame` (preserves `skill_id`!).
+pub(crate) fn on_blade_card_response<S: EventSink>(
     state: &mut GameState,
-    cards: Option<Vec<CardId>>,
+    response: Option<CardPlay>,
     sink: &mut S,
 ) {
     let Some(entry) = state.stack.pop() else {
@@ -816,12 +537,9 @@ pub(crate) fn apply_blade_slash_response<S: EventSink>(
     let Frame::Blade(frame) = entry.frame else {
         return;
     };
-    if let Some(slash_cards) = cards
-        && let Some(&card_id) = slash_cards.first()
-    {
+    if let Some(play) = response {
         // Follow-up Slash: does NOT consume PlayPhase slash quota and `is_followup = true`
         // guarantees it NEVER inherits prior Alcohol drunk bonus!
-        let play = CardPlay::from_physical(card_id);
         push_slash(
             state,
             frame.user,
@@ -859,30 +577,56 @@ pub(crate) fn step_axe(state: &mut GameState) -> bool {
     }
 
     match frame.stage {
-        AxeStage::AskTrigger => {
-            let mut options = FixedVec::new();
-            options.push(SkillId::Axe);
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.user,
-                kind: PendingDecisionKind::ChooseTriggerSkill {
-                    timing: Timing::CardUsing,
-                    bucket: SkillBucket::Equipment,
-                    options,
-                },
-            };
+        AxeStage::AskTrigger | AxeStage::SelectDiscard => {
+            state.open_decision(frame.user);
             true
         }
+    }
+}
+
+pub(crate) fn axe_prompt(state: &GameState, frame: &AxeFrame) -> PromptKind {
+    match frame.stage {
+        AxeStage::AskTrigger => PromptKind::ChooseTriggerSkill {
+            timing: Timing::CardUsing,
+            options: vec![crate::engine::triggers::trigger_skill_option(SkillId::Axe)],
+        },
         AxeStage::SelectDiscard => {
-            let prompt_id = state.alloc_prompt_id();
-            state.pending = PendingDecision {
-                prompt_id,
-                seat: frame.user,
-                kind: PendingDecisionKind::AxeDiscard,
-            };
-            true
+            let selectable_cards = axe_eligible_cards(state, frame.user);
+            let is_combinatorial = selectable_cards.len() >= 6;
+            PromptKind::SelectCards {
+                min_count: 2,
+                max_count: 2,
+                allow_pass: true,
+                selectable_cards,
+                reason: SelectCardsReason::AxeForceHit,
+                is_combinatorial,
+            }
         }
+    }
+}
+
+pub(crate) fn axe_prompt_label(frame: &AxeFrame) -> &'static str {
+    match frame.stage {
+        AxeStage::AskTrigger => "choose_trigger_skill",
+        AxeStage::SelectDiscard => "select_cards",
+    }
+}
+
+#[inline]
+pub(crate) fn is_axe_card_eligible(state: &GameState, seat: Seat, card_id: CardId) -> bool {
+    match state.zones.zone_of(card_id) {
+        Zone::Hand(s) => s == seat,
+        Zone::EquipmentZone(s, slot) => s == seat && slot != EquipSlot::Weapon,
+        _ => false,
+    }
+}
+
+pub(crate) fn eight_diagram_prompt() -> PromptKind {
+    PromptKind::ChooseTriggerSkill {
+        timing: Timing::CardUsing,
+        options: vec![crate::engine::triggers::trigger_skill_option(
+            SkillId::EightDiagram,
+        )],
     }
 }
 
@@ -915,7 +659,12 @@ pub(crate) fn apply_axe_trigger_choice<S: EventSink>(
     }
 }
 
-pub(crate) fn apply_axe_discard(state: &mut GameState, user: Seat, cards: Option<Vec<CardId>>) {
+pub(crate) fn apply_axe_discard<S: EventSink>(
+    state: &mut GameState,
+    user: Seat,
+    cards: Option<Vec<CardId>>,
+    sink: &mut S,
+) {
     let Some(entry) = state.stack.pop() else {
         return;
     };
@@ -928,10 +677,8 @@ pub(crate) fn apply_axe_discard(state: &mut GameState, user: Seat, cards: Option
     if discard_cards.len() != 2 {
         return;
     }
-    // Force the underlying SlashFrame to hit despite the Jink!
-    if let Some(slash) = crate::engine::combat::active_slash_frame_mut(state) {
-        slash.dodged = false;
-    }
+    // Deliver forced-hit outcome directly to the immediate owning SlashFrame.
+    deliver_return_to_parent(state, FrameReturn::AxeForcedHit, sink);
     let moves: Vec<(CardId, Zone, Option<CardKind>)> = discard_cards
         .into_iter()
         .map(|c| (c, Zone::DiscardPile, None))
