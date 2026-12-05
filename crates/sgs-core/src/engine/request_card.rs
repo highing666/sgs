@@ -242,16 +242,22 @@ pub(crate) fn step_lord_chain<S: EventSink>(state: &mut GameState, sink: &mut S)
                     if let Some(slot) = state.stack.last_mut() {
                         slot.frame = Frame::LordChain(frame);
                     }
+                    let slash_use_chain = frame.card_kind == RequestCardKind::Slash
+                        && (frame.from_play_phase || frame.respond_kind == RespondKind::Use);
                     push_request_card(
                         state,
                         CardRequest {
                             responder: candidate,
                             card_kind: frame.card_kind,
-                            respond_kind: frame.respond_kind,
+                            respond_kind: if slash_use_chain {
+                                RespondKind::Respond
+                            } else {
+                                frame.respond_kind
+                            },
                             source_seat: frame.source_seat,
                             target_seat: frame.target_seat,
                             ignore_armor: false,
-                            auto_consume: !frame.from_play_phase,
+                            auto_consume: !slash_use_chain,
                             allow_lord_chain: false,
                         },
                     );
@@ -444,6 +450,12 @@ pub(crate) fn apply_request_card<S: EventSink>(
                 });
             }
         }
+    } else if frame.respond_kind == RespondKind::Respond {
+        sink.emit_with(|| GameEvent::CardResponded {
+            seat: responder,
+            kind: play.kind,
+            cards: submitted_cards.clone(),
+        });
     }
 
     deliver_return_to_parent(state, FrameReturn::CardResponse(Some(play)), sink);
@@ -479,5 +491,26 @@ pub(crate) fn apply_request_card<S: EventSink>(
             moves.push((c, Zone::ProcessingZone, virtual_as));
         }
         push_move_cards(state, moves.as_slice(), move_reason, Some(responder));
+    } else if frame.respond_kind == RespondKind::Respond {
+        // Non-auto-consume Respond (e.g. PlayPhase Jijiang Shu ally): fire `Timing::CardResponded`
+        // for the responder without discarding the card that the parent `SlashFrame` will consume.
+        state
+            .stack
+            .push(StackEntry::new(Frame::BasicEffect(BasicEffectFrame {
+                actor: responder,
+                target: frame.target_seat.unwrap_or(responder),
+                kind: BasicEffectKind::CleanupOnly,
+                cards: FixedVec::new(),
+                card_play: play,
+                from_hand,
+            })));
+        let effect_idx = state.stack.len().checked_sub(1).map(|i| i as u8);
+        push_trigger_window_for(
+            state,
+            Timing::CardResponded,
+            state.active_turn_seat,
+            None,
+            effect_idx,
+        );
     }
 }
