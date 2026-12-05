@@ -4,18 +4,16 @@
 use crate::deck::card_def;
 use crate::engine::equip;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
-use crate::engine::push_trigger_window;
 use crate::engine::request_card::{CardRequest, push_request_card};
+use crate::engine::{push_trigger_window, push_trigger_window_for};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{DyingContext, PromptKind, RespondKind};
 use crate::queries::alive_seats_in_order;
-use crate::skills::Timing;
-#[cfg(feature = "test-hooks")]
-use crate::state::LoseHpFrame;
+use crate::skills::{SkillId, Timing};
 use crate::state::{
     BasicEffectFrame, BasicEffectKind, DamageFrame, DamageStage, DeathFrame, DeathStage,
-    DyingFrame, DyingStage, Frame, GameState, MOVE_BATCH_MAX_CARDS, RequestCardKind, SlashFrame,
-    SlashStage, StackEntry, TurnStage,
+    DyingFrame, DyingStage, Frame, GameState, LoseHpFrame, LoseHpStage, MOVE_BATCH_MAX_CARDS,
+    RequestCardKind, SlashFrame, SlashStage, StackEntry, TurnStage,
 };
 use crate::types::{
     CardId, CardKind, CardPlay, DamageElement, EquipSlot, FixedVec, MatchResult, MatchStatus,
@@ -30,6 +28,11 @@ pub(crate) fn apply_play_phase_basic_self_card<S: EventSink>(
     sink: &mut S,
 ) {
     let virtual_as = play.source_skill.map(|_| play.kind);
+    let from_hand = !play.cards.is_empty()
+        && play
+            .cards
+            .iter()
+            .any(|&c| state.zones.zone_of(c) == Zone::Hand(actor));
     match play.kind {
         CardKind::Peach => {
             sink.emit_with(|| GameEvent::CardUsed {
@@ -38,20 +41,35 @@ pub(crate) fn apply_play_phase_basic_self_card<S: EventSink>(
                 cards: play.cards.as_slice().to_vec(),
                 targets: vec![actor],
             });
+            let heal_amount =
+                1u8.saturating_add(crate::engine::skills::peach_heal_bonus(state, actor, actor));
             state
                 .stack
                 .push(StackEntry::new(Frame::BasicEffect(BasicEffectFrame {
                     actor,
                     target: actor,
-                    kind: BasicEffectKind::Heal { amount: 1 },
+                    kind: BasicEffectKind::Heal {
+                        amount: heal_amount,
+                    },
                     cards: play.cards,
+                    card_play: play,
+                    from_hand,
                 })));
-            let moves: Vec<(CardId, Zone, Option<CardKind>)> = play
-                .cards
-                .iter()
-                .map(|&c| (c, Zone::ProcessingZone, virtual_as))
-                .collect();
-            push_move_cards(state, &moves, MoveReason::Use, Some(actor));
+            let effect_idx = state.stack.len().checked_sub(1).map(|i| i as u8);
+            push_trigger_window_for(
+                state,
+                Timing::CardUsing,
+                state.active_turn_seat,
+                None,
+                effect_idx,
+            );
+            let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), 4> = FixedVec::new();
+            for &c in play.cards.iter() {
+                moves.push((c, Zone::ProcessingZone, virtual_as));
+            }
+            if !moves.is_empty() {
+                push_move_cards(state, moves.as_slice(), MoveReason::Use, Some(actor));
+            }
         }
         CardKind::Alcohol => {
             state.players[actor.index()].alcohol_used_in_play = state.players[actor.index()]
@@ -70,13 +88,24 @@ pub(crate) fn apply_play_phase_basic_self_card<S: EventSink>(
                     target: actor,
                     kind: BasicEffectKind::DrinkDrunk,
                     cards: play.cards,
+                    card_play: play,
+                    from_hand,
                 })));
-            let moves: Vec<(CardId, Zone, Option<CardKind>)> = play
-                .cards
-                .iter()
-                .map(|&c| (c, Zone::ProcessingZone, virtual_as))
-                .collect();
-            push_move_cards(state, &moves, MoveReason::Use, Some(actor));
+            let effect_idx = state.stack.len().checked_sub(1).map(|i| i as u8);
+            push_trigger_window_for(
+                state,
+                Timing::CardUsing,
+                state.active_turn_seat,
+                None,
+                effect_idx,
+            );
+            let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), 4> = FixedVec::new();
+            for &c in play.cards.iter() {
+                moves.push((c, Zone::ProcessingZone, virtual_as));
+            }
+            if !moves.is_empty() {
+                push_move_cards(state, moves.as_slice(), MoveReason::Use, Some(actor));
+            }
         }
         _ => {}
     }
@@ -117,6 +146,9 @@ pub fn push_slash<S: EventSink>(
         targets: ordered.as_slice().to_vec(),
     });
 
+    let effective_jink_req = jink_required
+        .max(crate::engine::skills::slash_jink_required(state, user))
+        .max(1);
     state.stack.push(StackEntry::new(Frame::Slash(SlashFrame {
         user,
         targets: ordered,
@@ -126,11 +158,13 @@ pub fn push_slash<S: EventSink>(
         drunk_bonus,
         ignore_armor,
         is_followup,
-        jink_required: jink_required.max(1),
+        jink_required: effective_jink_req,
         jinks_used: 0,
         dodged: false,
         cancel_current_target: false,
         offset_checked: false,
+        cannot_jink: false,
+        target_transferred: false,
     })));
 
     let is_virtual = card_play.source_skill.is_some();
@@ -205,8 +239,8 @@ pub(crate) fn push_propagated_damage(
 }
 
 /// Push a `LoseHpFrame` onto the continuation stack (strictly bypasses all Damage modifiers,
-/// prevention, hurt triggers, and elemental chain conduction).
-#[cfg(feature = "test-hooks")]
+/// prevention, hurt triggers, and elemental chain conduction; runs Dying before `AfterLoseHp`).
+#[allow(dead_code)]
 pub fn push_lose_hp(state: &mut GameState, target: Seat, amount: u8) {
     if amount == 0 || !state.players[target.index()].alive {
         return;
@@ -214,27 +248,53 @@ pub fn push_lose_hp(state: &mut GameState, target: Seat, amount: u8) {
     state.stack.push(StackEntry::new(Frame::LoseHp(LoseHpFrame {
         target,
         amount,
+        stage: LoseHpStage::Apply,
     })));
 }
 
-/// Advance the top `LoseHpFrame`.
+/// Advance the top `LoseHpFrame`:
+/// `Apply` (deduct HP + Dying if hp <= 0) -> `AfterLoseHp` (fire `Timing::AfterLoseHp` if alive) -> `Done`.
 pub(crate) fn step_lose_hp<S: EventSink>(state: &mut GameState, sink: &mut S) {
-    let Some(entry) = state.stack.pop() else {
+    let Some(&top) = state.stack.last() else {
         return;
     };
-    let Frame::LoseHp(frame) = entry.frame else {
+    let Frame::LoseHp(mut frame) = top.frame else {
         return;
     };
-    if frame.amount == 0 || !state.players[frame.target.index()].alive {
-        return;
-    }
-    state.players[frame.target.index()].hp -= frame.amount as i8;
-    sink.emit(GameEvent::HpLost {
-        seat: frame.target,
-        amount: frame.amount,
-    });
-    if state.players[frame.target.index()].hp <= 0 {
-        push_dying(state, frame.target, None);
+
+    match frame.stage {
+        LoseHpStage::Apply => {
+            if frame.amount == 0 || !state.players[frame.target.index()].alive {
+                state.stack.pop();
+                return;
+            }
+            state.players[frame.target.index()].hp -= frame.amount as i8;
+            sink.emit(GameEvent::HpLost {
+                seat: frame.target,
+                amount: frame.amount,
+            });
+            frame.stage = LoseHpStage::AfterLoseHp;
+            if let Some(slot) = state.stack.last_mut() {
+                slot.frame = Frame::LoseHp(frame);
+            }
+            if state.players[frame.target.index()].hp <= 0 {
+                push_dying(state, frame.target, None);
+            }
+        }
+        LoseHpStage::AfterLoseHp => {
+            if !state.players[frame.target.index()].alive {
+                state.stack.pop();
+                return;
+            }
+            frame.stage = LoseHpStage::Done;
+            if let Some(slot) = state.stack.last_mut() {
+                slot.frame = Frame::LoseHp(frame);
+            }
+            push_trigger_window(state, Timing::AfterLoseHp, state.active_turn_seat, None);
+        }
+        LoseHpStage::Done => {
+            state.stack.pop();
+        }
     }
 }
 
@@ -280,7 +340,13 @@ pub(crate) fn step_dying<S: EventSink>(state: &mut GameState, _sink: &mut S) -> 
         DyingStage::AskNext => {
             while frame.seat_offset < SEAT_COUNT {
                 let asking_seat = Seat((frame.origin_seat.0 + frame.seat_offset) % SEAT_COUNT);
-                if !state.players[asking_seat.index()].alive {
+                if !state.players[asking_seat.index()].alive
+                    || !crate::engine::skills::can_use_peach_in_dying(
+                        state,
+                        asking_seat,
+                        dying_seat,
+                    )
+                {
                     frame.seat_offset += 1;
                     continue;
                 }
@@ -591,11 +657,12 @@ pub(crate) fn step_death<S: EventSink>(state: &mut GameState, sink: &mut S) {
     }
 }
 
-/// Apply `Action::Pass` or `Action::SubmitResponse` (Peach / self-Alcohol) to the awaiting `DyingFrame`.
+/// Apply `Action::Pass` or `Action::SubmitResponse` (Peach / self-Alcohol / Jijiu) to the awaiting `DyingFrame`.
 pub(crate) fn apply_dying_response<S: EventSink>(
     state: &mut GameState,
     asking_seat: Seat,
     cards: Option<Vec<CardId>>,
+    skill_id: Option<SkillId>,
     sink: &mut S,
 ) {
     let Some(top) = state.stack.last_mut() else {
@@ -613,15 +680,40 @@ pub(crate) fn apply_dying_response<S: EventSink>(
         }
         Some(rescue_cards) => {
             // Single-seat consecutive rescue: do NOT increment `seat_offset`!
-            // If `dying_seat` still has hp <= 0 after healing 1 HP, `step_dying` re-prompts this same seat.
+            // If `dying_seat` still has hp <= 0 after healing, `step_dying` re-prompts this same seat.
             // Dying self-Alcohol heals 1 HP without setting `drunk` and without consuming `alcohol_used_in_play`.
-            let kind = card_def(rescue_cards[0]).kind;
+            let from_hand = rescue_cards
+                .iter()
+                .any(|&c| state.zones.zone_of(c) == Zone::Hand(asking_seat));
+            let (play, virtual_as) = if let Some(sid) = skill_id {
+                sink.emit(GameEvent::SkillTriggered {
+                    seat: asking_seat,
+                    skill_id: sid,
+                    timing: Timing::CardUsing,
+                });
+                (
+                    CardPlay::from_virtual(CardKind::Peach, &rescue_cards, Some(sid)),
+                    Some(CardKind::Peach),
+                )
+            } else {
+                (CardPlay::from_physical(rescue_cards[0]), None)
+            };
+            let kind = play.kind;
             sink.emit_with(|| GameEvent::CardUsed {
                 seat: asking_seat,
                 kind,
                 cards: rescue_cards.clone(),
                 targets: vec![dying_seat],
             });
+            let heal_amount = if kind == CardKind::Peach {
+                1u8.saturating_add(crate::engine::skills::peach_heal_bonus(
+                    state,
+                    asking_seat,
+                    dying_seat,
+                ))
+            } else {
+                1
+            };
             let mut f_cards = FixedVec::new();
             for &c in &rescue_cards {
                 f_cards.push(c);
@@ -631,14 +723,26 @@ pub(crate) fn apply_dying_response<S: EventSink>(
                 .push(StackEntry::new(Frame::BasicEffect(BasicEffectFrame {
                     actor: asking_seat,
                     target: dying_seat,
-                    kind: BasicEffectKind::Heal { amount: 1 },
+                    kind: BasicEffectKind::Heal {
+                        amount: heal_amount,
+                    },
                     cards: f_cards,
+                    card_play: play,
+                    from_hand,
                 })));
-            let moves: Vec<(CardId, Zone, Option<CardKind>)> = rescue_cards
-                .into_iter()
-                .map(|c| (c, Zone::ProcessingZone, None))
-                .collect();
-            push_move_cards(state, &moves, MoveReason::Use, Some(asking_seat));
+            let effect_idx = state.stack.len().checked_sub(1).map(|i| i as u8);
+            push_trigger_window_for(
+                state,
+                Timing::CardUsing,
+                state.active_turn_seat,
+                None,
+                effect_idx,
+            );
+            let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), 4> = FixedVec::new();
+            for c in rescue_cards {
+                moves.push((c, Zone::ProcessingZone, virtual_as));
+            }
+            push_move_cards(state, moves.as_slice(), MoveReason::Use, Some(asking_seat));
         }
     }
 }
@@ -702,6 +806,13 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) {
             frame.dodged = false;
             frame.cancel_current_target = false;
             frame.offset_checked = false;
+            frame.cannot_jink = crate::engine::skills::is_slash_undodgeable(
+                state,
+                frame.user,
+                target,
+                &frame.card_play,
+            );
+            frame.target_transferred = false;
             frame.stage = SlashStage::TargetConfirmed;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Slash(frame);
@@ -718,6 +829,7 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) {
                 }
                 return;
             }
+            frame.target_transferred = false;
             frame.stage = SlashStage::AwaitJink;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Slash(frame);
@@ -725,6 +837,14 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) {
             push_trigger_window(state, Timing::TargetConfirmed, state.active_turn_seat, None);
         }
         SlashStage::AwaitJink => {
+            if frame.target_transferred {
+                frame.target_transferred = false;
+                frame.stage = SlashStage::TargetConfirmed;
+                if let Some(slot) = state.stack.last_mut() {
+                    slot.frame = Frame::Slash(frame);
+                }
+                return;
+            }
             let target = frame.targets.as_slice()[usize::from(frame.target_idx)];
             if frame.cancel_current_target || !state.players[target.index()].alive {
                 frame.target_idx += 1;
@@ -750,6 +870,14 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) {
                 }
                 return;
             }
+            if frame.cannot_jink {
+                frame.dodged = false;
+                frame.stage = SlashStage::AfterJink;
+                if let Some(slot) = state.stack.last_mut() {
+                    slot.frame = Frame::Slash(frame);
+                }
+                return;
+            }
             if frame.jinks_used >= frame.jink_required {
                 frame.dodged = true;
                 frame.stage = SlashStage::AfterJink;
@@ -768,6 +896,7 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) {
                     target_seat: Some(target),
                     ignore_armor: frame.ignore_armor,
                     auto_consume: true,
+                    allow_lord_chain: true,
                 },
             );
         }
@@ -789,6 +918,14 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) {
                         Some(CardKind::Blade)
                             if equip::seat_has_slash_in_hand(state, frame.user) =>
                         {
+                            // First Slash is definitively dodged; credit Paoxiao before the Blade
+                            // follow-up Slash resolves and advance past AfterJink so it is not double-credited.
+                            frame.target_idx += 1;
+                            frame.stage = SlashStage::TargetSpecified;
+                            if let Some(slot) = state.stack.last_mut() {
+                                slot.frame = Frame::Slash(frame);
+                            }
+                            crate::engine::skills::on_slash_dodged(state, frame.user);
                             equip::push_blade(state, frame.user, target);
                             return;
                         }
@@ -802,8 +939,18 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) {
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Slash(frame);
             }
-            if !dodged && state.players[target.index()].alive {
-                let amount = 1 + u8::from(frame.drunk_bonus);
+            if dodged {
+                crate::engine::skills::on_slash_dodged(state, frame.user);
+            } else if state.players[target.index()].alive {
+                let skill_bonus = crate::engine::skills::slash_damage_bonus(
+                    state,
+                    frame.user,
+                    target,
+                    &frame.card_play,
+                );
+                let amount = 1u8
+                    .saturating_add(u8::from(frame.drunk_bonus))
+                    .saturating_add(skill_bonus);
                 let element = frame.card_play.kind.damage_element();
                 push_damage(
                     state,
@@ -878,7 +1025,7 @@ pub(crate) fn step_damage<S: EventSink>(state: &mut GameState, sink: &mut S) {
         // before ApplyHp, dead/prevented/zero damage simply aborts.
         if !matches!(
             frame.stage,
-            DamageStage::AfterDamaged | DamageStage::ChainPropagate
+            DamageStage::AfterDamageDealt | DamageStage::AfterDamaged | DamageStage::ChainPropagate
         ) {
             state.stack.pop();
             return;
@@ -894,6 +1041,14 @@ pub(crate) fn step_damage<S: EventSink>(state: &mut GameState, sink: &mut S) {
             push_trigger_window(state, Timing::BeforeDamage, state.active_turn_seat, None);
         }
         DamageStage::Modify => {
+            if !frame.is_chained_propagation
+                && frame.from_card.is_some_and(|cp| cp.kind.is_slash())
+                && let Some(source) = frame.source
+            {
+                let paoxiao_bonus =
+                    crate::engine::skills::consume_paoxiao_damage_bonus(state, source);
+                frame.amount = frame.amount.saturating_add(paoxiao_bonus);
+            }
             frame.stage = DamageStage::Taken;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Damage(frame);
@@ -929,12 +1084,21 @@ pub(crate) fn step_damage<S: EventSink>(state: &mut GameState, sink: &mut S) {
                 amount: frame.amount,
                 element: frame.element,
             });
-            frame.stage = DamageStage::AfterDamaged;
+            frame.stage = DamageStage::AfterDamageDealt;
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::Damage(frame);
             }
             if state.players[target.index()].hp <= 0 {
                 push_dying(state, target, frame.source);
+            }
+        }
+        DamageStage::AfterDamageDealt => {
+            frame.stage = DamageStage::AfterDamaged;
+            if let Some(slot) = state.stack.last_mut() {
+                slot.frame = Frame::Damage(frame);
+            }
+            if frame.source.is_some_and(|s| state.players[s.index()].alive) {
+                push_trigger_window(state, Timing::DamageDealt, state.active_turn_seat, None);
             }
         }
         DamageStage::AfterDamaged => {

@@ -15,22 +15,40 @@ pub fn push_move_cards(
     reason: MoveReason,
     actor: Option<Seat>,
 ) {
+    push_move_cards_inner(state, moves, reason, actor, false);
+}
+
+/// Push a unified `MoveCards` continuation frame that places any `Zone::DrawPile` destinations
+/// at the TOP of `DrawPile` (`draw_pile[0]`) instead of the bottom, without bypassing
+/// `BeforeCardsMove`, per-card zone re-validation, or `AfterCardsMove`.
+pub(crate) fn push_move_cards_to_draw_top(
+    state: &mut GameState,
+    moves: &[(CardId, Zone, Option<CardKind>)],
+    reason: MoveReason,
+    actor: Option<Seat>,
+) {
+    push_move_cards_inner(state, moves, reason, actor, true);
+}
+
+fn push_move_cards_inner(
+    state: &mut GameState,
+    moves: &[(CardId, Zone, Option<CardKind>)],
+    reason: MoveReason,
+    actor: Option<Seat>,
+    to_draw_pile_top: bool,
+) {
     if moves.is_empty() {
         return;
     }
     // Chunk into batches of MOVE_BATCH_MAX_CARDS in reverse order so LIFO stack executes in order.
     for chunk in moves.chunks(MOVE_BATCH_MAX_CARDS).rev() {
         let batch_idx = state.alloc_move_batch(reason, actor);
+        state.move_batches[usize::from(batch_idx)].to_draw_pile_top = to_draw_pile_top;
         for &(card_id, to, judge_virtual_as) in chunk {
             let expected_from = state.zones.zone_of(card_id);
             state.move_batches[usize::from(batch_idx)]
                 .entries
-                .push(MoveEntry {
-                    card_id,
-                    expected_from,
-                    to,
-                    judge_virtual_as,
-                });
+                .push(MoveEntry::new(card_id, expected_from, to, judge_virtual_as));
         }
         state
             .stack
@@ -121,22 +139,24 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
             let mut executed: FixedVec<MoveEntry, MOVE_BATCH_MAX_CARDS> = FixedVec::new();
 
             for entry in batch.entries.iter() {
+                let expected_from = entry.expected_from();
+                let to = entry.to();
                 let actual_zone = state.zones.zone_of(entry.card_id);
-                if actual_zone != entry.expected_from {
+                if actual_zone != expected_from {
                     sink.emit(GameEvent::CardMoveSkipped {
                         card_id: entry.card_id,
-                        expected_from: entry.expected_from,
+                        expected_from,
                         actual_zone,
                         reason,
                     });
                     continue;
                 }
-                if entry.expected_from == entry.to {
+                if expected_from == to {
                     continue;
                 }
 
                 // If moving into an occupied equipment slot, discard existing equip first
-                if let Zone::EquipmentZone(seat, slot) = entry.to
+                if let Zone::EquipmentZone(seat, slot) = to
                     && let Some(old_equip) = state.zones.equip(seat, slot)
                     && old_equip != entry.card_id
                 {
@@ -154,12 +174,12 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
                     state
                         .zones
                         .relocate_card_raw(old_equip, Zone::DiscardPile, None);
-                    let _ = executed.try_push(MoveEntry {
-                        card_id: old_equip,
-                        expected_from: Zone::EquipmentZone(seat, slot),
-                        to: Zone::DiscardPile,
-                        judge_virtual_as: None,
-                    });
+                    let _ = executed.try_push(MoveEntry::new(
+                        old_equip,
+                        Zone::EquipmentZone(seat, slot),
+                        Zone::DiscardPile,
+                        None,
+                    ));
                     sink.emit_with(|| GameEvent::CardsMoved {
                         cards: vec![old_equip],
                         from: Zone::EquipmentZone(seat, slot),
@@ -168,13 +188,17 @@ pub(crate) fn step_move_cards<S: EventSink>(state: &mut GameState, sink: &mut S)
                     });
                 }
 
-                state
-                    .zones
-                    .relocate_card_raw(entry.card_id, entry.to, entry.judge_virtual_as);
+                if to == Zone::DrawPile && batch.to_draw_pile_top {
+                    state.zones.pin_to_draw_pile_top(entry.card_id);
+                } else {
+                    state
+                        .zones
+                        .relocate_card_raw(entry.card_id, to, entry.judge_virtual_as);
+                }
                 let _ = executed.try_push(*entry);
 
                 if S::ENABLED {
-                    let pair = (entry.expected_from, entry.to);
+                    let pair = (expected_from, to);
                     if last_pair == Some(pair) {
                         moved_cards.push(entry.card_id);
                     } else {

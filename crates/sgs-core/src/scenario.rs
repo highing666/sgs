@@ -125,6 +125,7 @@ impl ScenarioBuilder {
             pending: PendingDecision::default(),
             pending_blind_map: FixedVec::new(),
             draft_picks: core::array::from_fn(|i| GeneralId(i as u8)),
+            general_skills_enabled_mask: 0x00,
         };
 
         Self {
@@ -181,6 +182,19 @@ impl ScenarioBuilder {
         p.max_hp = def.max_hp + bonus;
         p.hp = p.max_hp;
         self.state.draft_picks[seat.index()] = general;
+        self.state.general_skills_enabled_mask |= 1u8 << seat.0;
+        self
+    }
+
+    /// Enable real general skills for all 8 seats in this scenario.
+    pub fn enable_all_general_skills(mut self) -> Self {
+        self.state.general_skills_enabled_mask = 0xFF;
+        self
+    }
+
+    /// Explicitly disable general skills for a single `seat` (keeps metadata & HP intact).
+    pub fn disable_general_skills(mut self, seat: Seat) -> Self {
+        self.state.general_skills_enabled_mask &= !(1u8 << seat.0);
         self
     }
 
@@ -344,6 +358,7 @@ impl ScenarioBuilder {
             .push(StackEntry::boundary(Frame::Turn(TurnFrame {
                 seat: self.start_seat,
                 stage,
+                turn_end_triggered: false,
             })));
 
         let runner = ScenarioRunner {

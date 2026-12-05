@@ -14,11 +14,9 @@ use crate::events::{EventSink, GameEvent};
 use crate::protocol::{ChooseZoneReason, PromptKind, RespondKind, SelectCardsReason};
 use crate::queries::seat_has_any_area_card;
 use crate::skills::Timing;
-#[cfg(feature = "test-hooks")]
-use crate::state::PindianFrame;
 use crate::state::{
-    Frame, GameState, PindianOutcome, PindianStage, RequestCardKind, SingleTrickFrame,
-    SingleTrickStage, StackEntry,
+    Frame, GameState, PindianFrame, PindianOutcome, PindianStage, RequestCardKind,
+    SingleTrickFrame, SingleTrickStage, StackEntry,
 };
 use crate::types::{CardId, CardKind, CardPlay, DamageElement, EquipSlot, MoveReason, Seat, Zone};
 
@@ -45,6 +43,8 @@ pub(crate) fn apply_play_phase_single_trick<S: EventSink>(
         },
     });
 
+    let duel_req_target = crate::engine::skills::duel_slashes_required(state, actor);
+    let duel_req_user = crate::engine::skills::duel_slashes_required(state, target);
     state
         .stack
         .push(StackEntry::new(Frame::SingleTrick(SingleTrickFrame {
@@ -54,8 +54,10 @@ pub(crate) fn apply_play_phase_single_trick<S: EventSink>(
             card_play: play,
             stage: SingleTrickStage::CardUsing,
             nullified: false,
-            duel_slashes_required_by_target: 1,
-            duel_slashes_required_by_user: 1,
+            skip_nullify: false,
+            before_effect_checked: false,
+            duel_slashes_required_by_target: duel_req_target,
+            duel_slashes_required_by_user: duel_req_user,
         })));
 
     let virtual_as = play.source_skill.map(|_| play.kind);
@@ -106,12 +108,14 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::SingleTrick(frame);
             }
-            push_nullify_window(
-                state,
-                frame.card_play.kind,
-                Some(frame.user),
-                Some(frame.target),
-            );
+            if !frame.skip_nullify {
+                push_nullify_window(
+                    state,
+                    frame.card_play.kind,
+                    Some(frame.user),
+                    Some(frame.target),
+                );
+            }
             false
         }
         SingleTrickStage::Resolve => {
@@ -120,6 +124,19 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
                 if let Some(slot) = state.stack.last_mut() {
                     slot.frame = Frame::SingleTrick(frame);
                 }
+                return false;
+            }
+            if !frame.before_effect_checked {
+                frame.before_effect_checked = true;
+                if let Some(slot) = state.stack.last_mut() {
+                    slot.frame = Frame::SingleTrick(frame);
+                }
+                push_trigger_window(
+                    state,
+                    Timing::BeforeTrickEffect,
+                    state.active_turn_seat,
+                    None,
+                );
                 return false;
             }
 
@@ -278,6 +295,7 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
                     target_seat: Some(responder),
                     ignore_armor: false,
                     auto_consume: true,
+                    allow_lord_chain: true,
                 },
             );
             false
@@ -307,6 +325,7 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
                     target_seat: Some(victim_seat),
                     ignore_armor: false,
                     auto_consume: false,
+                    allow_lord_chain: true,
                 },
             );
             false
@@ -527,7 +546,7 @@ pub fn can_pindian(state: &GameState, initiator: Seat, target: Seat) -> bool {
 
 /// Push a reusable `PindianFrame` onto the continuation stack.
 /// Returns `false` without mutating the stack if preconditions (`can_pindian`) are not met.
-#[cfg(feature = "test-hooks")]
+#[allow(dead_code)]
 pub fn push_pindian(state: &mut GameState, initiator: Seat, target: Seat) -> bool {
     if !can_pindian(state, initiator, target) {
         return false;

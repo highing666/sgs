@@ -46,11 +46,11 @@ export type MoveReason = "Rule" | "Draw" | "Use" | "Respond" | "Discard" | "Reca
 
 export type MatchConfig = { seat_count: number, turn_limit: number, };
 
-export type Timing = "TurnStart" | "PhasePrepareStart" | "PhaseJudgeStart" | "PhaseDrawStart" | "PhaseDrawCount" | "PhasePlayStart" | "PhaseDiscardStart" | "PhaseEndStart" | "TurnEnd" | "BeforeCardsMove" | "AfterCardsMove" | "CardUsing" | "TargetSpecified" | "TargetConfirmed" | "BeforeDamage" | "DamageModify" | "DamageTaken" | "Damaged" | "Dying" | "BeforeDeath" | "Death" | "JudgeRetrial" | "JudgeResolved";
+export type Timing = "TurnStart" | "PhasePrepareStart" | "PhaseJudgeStart" | "PhaseDrawStart" | "PhaseDrawCount" | "PhasePlayStart" | "PhaseDiscardStart" | "PhaseEndStart" | "TurnEnd" | "BeforeCardsMove" | "AfterCardsMove" | "CardUsing" | "TargetSpecified" | "TargetConfirmed" | "BeforeDamage" | "DamageModify" | "DamageTaken" | "Damaged" | "Dying" | "BeforeDeath" | "Death" | "JudgeRetrial" | "JudgeResolved" | "CardResponded" | "BeforeTrickEffect" | "AfterLoseHp" | "DamageDealt";
 
 export type SkillBucket = "General" | "Equipment" | "Rule";
 
-export type SkillId = "None" | "ZhugeCrossbow" | "DoubleSwords" | "QinggangSword" | "Blade" | "Spear" | "Axe" | "Halberd" | "KylinBow" | "IceSword" | "GudingBlade" | "Fan" | "EightDiagram" | "RenwangShield" | "VineArmor" | "SilverLion";
+export type SkillId = "None" | "ZhugeCrossbow" | "DoubleSwords" | "QinggangSword" | "Blade" | "Spear" | "Axe" | "Halberd" | "KylinBow" | "IceSword" | "GudingBlade" | "Fan" | "EightDiagram" | "RenwangShield" | "VineArmor" | "SilverLion" | "Jianxiong" | "Hujia" | "Fankui" | "Guicai" | "Tiandu" | "Yiji" | "Tuxi" | "Qingguo" | "Luoshen" | "Quhu" | "Jieming" | "Xingshang" | "Fangzhu" | "Songwei" | "Qiaobian" | "Rende" | "Jijiang" | "Wusheng" | "Yijue" | "Paoxiao" | "Longdan" | "Yajiao" | "Mashu" | "Tieqi" | "Guanxing" | "Kongcheng" | "Jizhi" | "Qicai" | "Bazhen" | "Huoji" | "Kanpo" | "Lianhuan" | "Niepan" | "Zhiheng" | "Jiuyuan" | "Qixi" | "Fenwei" | "Kurou" | "Zhaxiang" | "Yingzi" | "Fanjian" | "Guose" | "Liuli" | "Qianxun" | "Lianying" | "Jieyin" | "Xiaoji" | "Haoshi" | "Dimeng" | "Tianyi" | "Jijiu" | "Qingnang" | "Wushuang" | "Liyu" | "Lijian" | "Biyue" | "Luanji" | "Xueyi" | "Leiji" | "Guidao" | "Huangtian" | "Wansha" | "Luanwu" | "Weimu";
 
 export type CardView = { id: CardId, kind: CardKind, suit: Suit, rank: Rank, color: CardColor, };
 
@@ -122,13 +122,13 @@ export type NullifyContext = { trick_kind: CardKind, target_seat: Seat | null, d
 
 export type DyingContext = { dying_seat: Seat, peaches_needed: number, allow_alcohol: boolean, };
 
-export type ChooseZoneReason = "Snatch" | "Dismantlement" | "IceSword" | "KylinBow" | "SkillPick";
+export type ChooseZoneReason = "Snatch" | "Dismantlement" | "IceSword" | "KylinBow" | "SkillPick" | "Fankui" | "Tuxi" | "QiaobianDraw" | "QiaobianMove" | "Liyu";
 
-export type SelectCardsReason = "DiscardPhase" | "Pindian" | "FireAttackShow" | "FireAttackDiscard" | "AxeForceHit" | "DoubleSwordsDiscard" | "AmazingGrace" | "SkillDiscard";
+export type SelectCardsReason = "DiscardPhase" | "Pindian" | "FireAttackShow" | "FireAttackDiscard" | "AxeForceHit" | "DoubleSwordsDiscard" | "AmazingGrace" | "SkillDiscard" | "Retrial" | "QiaobianSkip" | "YijueShow" | "TieqiDiscard" | "LiuliDiscard" | "JizhiDiscard";
 
-export type SelectTargetsReason = "SkillTarget" | "ExtraTargets" | "TransferTarget";
+export type SelectTargetsReason = "SkillTarget" | "ExtraTargets" | "TransferTarget" | "CancelTarget" | "Fangzhu" | "Jieming" | "Tuxi" | "QiaobianDraw" | "QiaobianMoveSource" | "QiaobianMoveDest" | "YajiaoGive" | "Lianying" | "QuhuDamage" | "LiyuDuel" | "Leiji" | "LuanwuSlash";
 
-export type ChooseOptionReason = "DoubleSwordsChoice" | "BladeFollowUp" | "FanConvertFire" | "IceSwordPrevent" | "FanjianChoice" | "LuanwuChoice" | "GenericChoice";
+export type ChooseOptionReason = "DoubleSwordsChoice" | "BladeFollowUp" | "FanConvertFire" | "IceSwordPrevent" | "FanjianChoice" | "LuanwuChoice" | "GenericChoice" | "RendeVirtualBasic" | "YijueHeal" | "YajiaoDiscard";
 
 export type TriggerSkillOption = { skill_id: SkillId, source: SkillSource, equip_slot: EquipSlot | null, };
 

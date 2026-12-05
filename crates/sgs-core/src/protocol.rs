@@ -264,6 +264,11 @@ pub enum ChooseZoneReason {
     KylinBow,
     #[default]
     SkillPick,
+    Fankui,
+    Tuxi,
+    QiaobianDraw,
+    QiaobianMove,
+    Liyu,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -277,6 +282,12 @@ pub enum SelectCardsReason {
     DoubleSwordsDiscard,
     AmazingGrace,
     SkillDiscard,
+    Retrial,
+    QiaobianSkip,
+    YijueShow,
+    TieqiDiscard,
+    LiuliDiscard,
+    JizhiDiscard,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -285,6 +296,19 @@ pub enum SelectTargetsReason {
     SkillTarget,
     ExtraTargets,
     TransferTarget,
+    CancelTarget,
+    Fangzhu,
+    Jieming,
+    Tuxi,
+    QiaobianDraw,
+    QiaobianMoveSource,
+    QiaobianMoveDest,
+    YajiaoGive,
+    Lianying,
+    QuhuDamage,
+    LiyuDuel,
+    Leiji,
+    LuanwuSlash,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -297,6 +321,9 @@ pub enum ChooseOptionReason {
     FanjianChoice,
     LuanwuChoice,
     GenericChoice,
+    RendeVirtualBasic,
+    YijueHeal,
+    YajiaoDiscard,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
