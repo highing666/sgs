@@ -5,15 +5,16 @@ use std::fmt;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 use sgs_core::{
-    Action, ActionError, GameState, InvariantError, LeakError, MatchConfig, MatchResult, NoopSink,
-    Prompt, Replay, ReplayError, ReplayRecorder, StepOutcome, apply_action, legal_actions,
-    step_until_decision, verify_zero_leakage,
+    Action, ActionError, GENERAL_COUNT, GameState, GeneralId, InvariantError, LeakError,
+    MatchConfig, MatchResult, NoopSink, Prompt, Replay, ReplayError, ReplayRecorder, SEAT_COUNT,
+    StepOutcome, apply_action, general_def, legal_actions, step_until_decision,
+    verify_zero_leakage,
 };
 
-/// Default number of games run by the M1 headless smoke suite.
-pub const DEFAULT_SMOKE_GAMES: usize = 100;
+/// Default number of games run by the M2 32-general headless deep smoke gate.
+pub const DEFAULT_SMOKE_GAMES: usize = 1_000;
 
-/// Fixed deterministic base seed for the M1 100-game headless smoke suite.
+/// Fixed deterministic base seed for the headless smoke suite.
 pub const DEFAULT_SMOKE_BASE_SEED: u64 = 2026_0100;
 
 /// Default periodic checkpoint interval recorded into each smoke game's `Replay`.
@@ -22,6 +23,24 @@ pub const DEFAULT_CHECKPOINT_INTERVAL: Option<u32> = Some(50);
 /// Generous upper bound on decision steps per game to fail fast on any deadlock/infinite loop.
 pub const DEFAULT_MAX_ACTIONS_PER_GAME: usize = 20_000;
 
+/// Minimum appearance floor enforced for every one of the 32 generals across 1,000 games.
+/// (In 8-player two-stage draft, non-Lord generals average ~238 appearances and Lord generals ~303.)
+pub const DEFAULT_MIN_GENERAL_APPEARANCES: u32 = 100;
+
+/// Strict upper bound on `DrawByTurnLimit` percentage (`draws * 100 < games * max_pct`, i.e. `< 5%`).
+pub const DEFAULT_MAX_DRAW_RATE_PERCENT: u8 = 5;
+
+/// Compute a sensible default per-general minimum appearance floor scaled to `games`.
+pub const fn scaled_min_general_appearances(games: usize) -> Option<u32> {
+    if games >= DEFAULT_SMOKE_GAMES {
+        Some(DEFAULT_MIN_GENERAL_APPEARANCES)
+    } else if games >= 100 {
+        Some((games / 10) as u32)
+    } else {
+        None
+    }
+}
+
 /// Configuration for running a batch of fixed-seed headless random self-play smoke matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SmokeConfig {
@@ -29,6 +48,10 @@ pub struct SmokeConfig {
     pub base_seed: u64,
     pub checkpoint_interval: Option<u32>,
     pub max_actions_per_game: usize,
+    /// Optional minimum appearance floor enforced for every one of the 32 generals.
+    pub min_general_appearances: Option<u32>,
+    /// Optional strict upper bound on `DrawByTurnLimit` percentage (`draws * 100 < games * max_pct`).
+    pub max_draw_rate_percent: Option<u8>,
 }
 
 impl Default for SmokeConfig {
@@ -38,6 +61,8 @@ impl Default for SmokeConfig {
             base_seed: DEFAULT_SMOKE_BASE_SEED,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
             max_actions_per_game: DEFAULT_MAX_ACTIONS_PER_GAME,
+            min_general_appearances: Some(DEFAULT_MIN_GENERAL_APPEARANCES),
+            max_draw_rate_percent: Some(DEFAULT_MAX_DRAW_RATE_PERCENT),
         }
     }
 }
@@ -51,6 +76,7 @@ pub struct GameSummary {
     pub actions: usize,
     pub final_state_hash: u64,
     pub replay_bytes: usize,
+    pub generals: [GeneralId; SEAT_COUNT as usize],
 }
 
 /// Aggregate report across a batch of smoke matches.
@@ -63,12 +89,87 @@ pub struct SmokeReport {
     pub renegade_wins: usize,
     pub draws_by_turn_limit: usize,
     pub replays_verified: usize,
+    pub general_appearances: [u32; GENERAL_COUNT],
     pub summaries: Vec<GameSummary>,
 }
 
-/// Structured failure returned if any invariant, leakage, liveness, or replay check fails.
+impl SmokeReport {
+    /// Return `(GeneralId, appearances)` for the least-frequently drafted general.
+    pub fn min_general_appearances(&self) -> (GeneralId, u32) {
+        let mut best_idx = 0usize;
+        let mut best_val = self.general_appearances[0];
+        for (i, &count) in self.general_appearances.iter().enumerate().skip(1) {
+            if count < best_val {
+                best_idx = i;
+                best_val = count;
+            }
+        }
+        (GeneralId(best_idx as u8), best_val)
+    }
+
+    /// Return `(GeneralId, appearances)` for the most-frequently drafted general.
+    pub fn max_general_appearances(&self) -> (GeneralId, u32) {
+        let mut best_idx = 0usize;
+        let mut best_val = self.general_appearances[0];
+        for (i, &count) in self.general_appearances.iter().enumerate().skip(1) {
+            if count > best_val {
+                best_idx = i;
+                best_val = count;
+            }
+        }
+        (GeneralId(best_idx as u8), best_val)
+    }
+
+    /// Return `DrawByTurnLimit` percentage (`0.0..=100.0`).
+    pub fn draw_rate_pct(&self) -> f64 {
+        if self.games_run == 0 {
+            0.0
+        } else {
+            (self.draws_by_turn_limit as f64) * 100.0 / (self.games_run as f64)
+        }
+    }
+
+    /// Enforce configured M2 DoD assertions (100% replay verification, 32-general appearance floor,
+    /// and strict `< max_draw_rate_percent%` draw-rate cap).
+    pub fn validate_gates(&self, config: SmokeConfig) -> Result<(), SmokeError> {
+        if self.replays_verified != self.games_run {
+            return Err(SmokeError::ReplayCountMismatch {
+                expected: self.games_run,
+                actual: self.replays_verified,
+            });
+        }
+        if let Some(min_required) = config.min_general_appearances {
+            let (general, appearances) = self.min_general_appearances();
+            if appearances < min_required {
+                return Err(SmokeError::GeneralCoverageBelowFloor {
+                    general,
+                    appearances,
+                    min_required,
+                });
+            }
+        }
+        if let Some(max_pct) = config.max_draw_rate_percent
+            && self.games_run > 0
+            && self.draws_by_turn_limit.saturating_mul(100)
+                >= self.games_run.saturating_mul(usize::from(max_pct))
+        {
+            return Err(SmokeError::DrawRateExceeded {
+                draws: self.draws_by_turn_limit,
+                games: self.games_run,
+                max_draw_rate_percent: max_pct,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Structured failure returned if any invariant, leakage, liveness, replay, or DoD gate check fails.
 #[derive(Clone, Debug)]
 pub enum SmokeError {
+    GeneralSkillsDisabled {
+        seed: u64,
+        mask: u8,
+    },
     EmptyLegalActions {
         seed: u64,
         step: usize,
@@ -111,11 +212,29 @@ pub enum SmokeError {
         expected: u64,
         actual: u64,
     },
+    ReplayCountMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    GeneralCoverageBelowFloor {
+        general: GeneralId,
+        appearances: u32,
+        min_required: u32,
+    },
+    DrawRateExceeded {
+        draws: usize,
+        games: usize,
+        max_draw_rate_percent: u8,
+    },
 }
 
 impl fmt::Display for SmokeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::GeneralSkillsDisabled { seed, mask } => write!(
+                f,
+                "seed={seed}: expected all 8 seats general skills enabled (0xFF), got {mask:#04x}"
+            ),
             Self::EmptyLegalActions { seed, step, prompt } => write!(
                 f,
                 "seed={seed} step={step}: legal_actions returned empty for prompt {prompt:?}"
@@ -165,16 +284,40 @@ impl fmt::Display for SmokeError {
                 f,
                 "seed={seed}: replay final_state_hash mismatch (expected {expected:#018x}, actual {actual:#018x})"
             ),
+            Self::ReplayCountMismatch { expected, actual } => write!(
+                f,
+                "replay verification count mismatch: expected {expected}, verified {actual}"
+            ),
+            Self::GeneralCoverageBelowFloor {
+                general,
+                appearances,
+                min_required,
+            } => write!(
+                f,
+                "general {:?} ({}) appeared {appearances} times, below minimum floor {min_required}",
+                general,
+                general_def(*general).code
+            ),
+            Self::DrawRateExceeded {
+                draws,
+                games,
+                max_draw_rate_percent,
+            } => write!(
+                f,
+                "DrawByTurnLimit rate {:.2}% ({draws}/{games}) is not strictly below {max_draw_rate_percent}%",
+                (*draws as f64) * 100.0 / (*games as f64)
+            ),
         }
     }
 }
 
 impl std::error::Error for SmokeError {}
 
-/// Run a single complete 8-player blank-general Junzheng match using uniformly random legal
+/// Run a single complete 8-player 32-general Junzheng match using uniformly random legal
 /// actions driven by a deterministic per-game `ChaCha8Rng`.
 ///
 /// On step 0 and immediately after every `apply_action`:
+/// - asserts `state.general_skills_enabled_mask == 0xFF` (all 32 generals active);
 /// - asserts `state.verify_invariants()` (160-card conservation across 7 zones + valid stack);
 /// - asserts `verify_zero_leakage(&state)` (all 8 seats + `PublicObserver`);
 /// - enforces `max_actions` cap to fail immediately on any deadlock or infinite loop.
@@ -188,6 +331,12 @@ pub fn run_single_random_game(
 ) -> Result<GameSummary, SmokeError> {
     let config = MatchConfig::standard_eight_player();
     let mut state = GameState::new_match(config, seed);
+    if state.general_skills_enabled_mask != 0xFF {
+        return Err(SmokeError::GeneralSkillsDisabled {
+            seed,
+            mask: state.general_skills_enabled_mask,
+        });
+    }
     state
         .verify_invariants()
         .map_err(|error| SmokeError::InvariantViolation {
@@ -273,6 +422,7 @@ pub fn run_single_random_game(
 
     let final_state_hash = state.state_hash();
     let turns = state.turn_count;
+    let generals = core::array::from_fn(|s| state.players[s].general);
     let replay = recorder.finish(&state, result);
 
     let json = replay
@@ -300,13 +450,15 @@ pub fn run_single_random_game(
         actions: step,
         final_state_hash,
         replay_bytes,
+        generals,
     })
 }
 
 /// Run a deterministic batch of fixed-seed headless random self-play smoke matches.
 ///
 /// Games are executed concurrently across available CPU threads while preserving
-/// exact deterministic seed ordering in `SmokeReport::summaries`.
+/// exact deterministic seed ordering in `SmokeReport::summaries`. Enforces configured
+/// M2 DoD assertions (`min_general_appearances`, `< max_draw_rate_percent%`, and 100% replay).
 pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -363,6 +515,7 @@ pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
         renegade_wins: 0,
         draws_by_turn_limit: 0,
         replays_verified: 0,
+        general_appearances: [0u32; GENERAL_COUNT],
         summaries: Vec::with_capacity(config.games),
     };
 
@@ -371,6 +524,9 @@ pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
         report.games_run += 1;
         report.total_actions += summary.actions;
         report.replays_verified += 1;
+        for &gen_id in &summary.generals {
+            report.general_appearances[gen_id.index()] += 1;
+        }
         match summary.result {
             MatchResult::LordLoyalistWin => report.lord_loyalist_wins += 1,
             MatchResult::RebelWin => report.rebel_wins += 1,
@@ -380,5 +536,103 @@ pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
         report.summaries.push(summary);
     }
 
+    report.validate_gates(config)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_report(games: usize, draws: usize, min_appearances: u32) -> SmokeReport {
+        let mut general_appearances = [min_appearances + 50; GENERAL_COUNT];
+        general_appearances[13] = min_appearances;
+        SmokeReport {
+            games_run: games,
+            total_actions: games * 200,
+            lord_loyalist_wins: games.saturating_sub(draws),
+            rebel_wins: 0,
+            renegade_wins: 0,
+            draws_by_turn_limit: draws,
+            replays_verified: games,
+            general_appearances,
+            summaries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn default_config_targets_1000_games_with_m2_dod_gates() {
+        let cfg = SmokeConfig::default();
+        assert_eq!(cfg.games, 1_000);
+        assert_eq!(cfg.min_general_appearances, Some(100));
+        assert_eq!(cfg.max_draw_rate_percent, Some(5));
+        assert_eq!(scaled_min_general_appearances(1_000), Some(100));
+        assert_eq!(scaled_min_general_appearances(100), Some(10));
+        assert_eq!(scaled_min_general_appearances(10), None);
+    }
+
+    #[test]
+    fn validate_gates_enforces_strict_draw_rate_and_32_general_floor_and_replay_parity() {
+        let cfg = SmokeConfig::default();
+
+        // 49/1000 = 4.9% (< 5%) and min general appearances == 100 -> PASS
+        let ok_report = synthetic_report(1_000, 49, 100);
+        assert!(ok_report.validate_gates(cfg).is_ok());
+        assert_eq!(ok_report.min_general_appearances(), (GeneralId(13), 100));
+
+        // 50/1000 = 5.0% (NOT strictly < 5%) -> FAIL
+        let high_draw = synthetic_report(1_000, 50, 100);
+        assert!(matches!(
+            high_draw.validate_gates(cfg),
+            Err(SmokeError::DrawRateExceeded {
+                draws: 50,
+                games: 1_000,
+                max_draw_rate_percent: 5
+            })
+        ));
+
+        // GeneralId(13) appearances == 99 (< 100) -> FAIL
+        let low_cov = synthetic_report(1_000, 10, 99);
+        assert!(matches!(
+            low_cov.validate_gates(cfg),
+            Err(SmokeError::GeneralCoverageBelowFloor {
+                general: GeneralId(13),
+                appearances: 99,
+                min_required: 100
+            })
+        ));
+
+        // Replay count mismatch -> FAIL
+        let mut bad_replay = synthetic_report(1_000, 0, 100);
+        bad_replay.replays_verified = 999;
+        assert!(matches!(
+            bad_replay.validate_gates(cfg),
+            Err(SmokeError::ReplayCountMismatch {
+                expected: 1_000,
+                actual: 999
+            })
+        ));
+    }
+
+    #[test]
+    fn small_smoke_suite_is_deterministic_tracks_32_generals_and_verifies_replays() {
+        let cfg = SmokeConfig {
+            games: 4,
+            base_seed: 2026_9900,
+            checkpoint_interval: Some(25),
+            max_actions_per_game: DEFAULT_MAX_ACTIONS_PER_GAME,
+            min_general_appearances: None,
+            max_draw_rate_percent: None,
+        };
+        let r1 = run_smoke_suite(cfg).expect("4-game deterministic smoke suite must pass");
+        let r2 = run_smoke_suite(cfg).expect("repeat 4-game smoke suite must pass");
+        assert_eq!(
+            r1, r2,
+            "parallel smoke suite must be bit-exact deterministic"
+        );
+        assert_eq!(r1.games_run, 4);
+        assert_eq!(r1.replays_verified, 4);
+        let total_slots: u32 = r1.general_appearances.iter().sum();
+        assert_eq!(total_slots, 4 * u32::from(SEAT_COUNT));
+    }
 }

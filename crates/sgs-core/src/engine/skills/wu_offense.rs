@@ -431,8 +431,8 @@ pub(crate) fn apply_conversion_use<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
     skill_id: SkillId,
-    cards: Vec<CardId>,
-    targets: Vec<Seat>,
+    cards: &[CardId],
+    targets: &[Seat],
     _recast: bool,
     sink: &mut S,
 ) -> bool {
@@ -443,8 +443,8 @@ pub(crate) fn apply_conversion_use<S: EventSink>(
                 skill_id: SkillId::Qixi,
                 timing: Timing::CardUsing,
             });
-            let play = CardPlay::from_virtual(CardKind::Dismantlement, &cards, Some(SkillId::Qixi));
-            tricks_single::apply_play_phase_single_trick(state, actor, play, &targets, sink);
+            let play = CardPlay::from_virtual(CardKind::Dismantlement, cards, Some(SkillId::Qixi));
+            tricks_single::apply_play_phase_single_trick(state, actor, play, targets, sink);
             true
         }
         SkillId::Guose => {
@@ -760,8 +760,8 @@ pub(crate) fn apply_active_skill<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
     skill_id: SkillId,
-    cards: Vec<CardId>,
-    targets: Vec<Seat>,
+    cards: &[CardId],
+    targets: &[Seat],
     option: Option<u8>,
     sink: &mut S,
 ) -> bool {

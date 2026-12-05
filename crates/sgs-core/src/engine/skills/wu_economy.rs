@@ -450,8 +450,8 @@ pub(crate) fn apply_active_skill<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
     skill_id: SkillId,
-    cards: Vec<CardId>,
-    targets: Vec<Seat>,
+    cards: &[CardId],
+    targets: &[Seat],
     _option: Option<u8>,
     sink: &mut S,
 ) -> bool {
@@ -507,7 +507,7 @@ pub(crate) fn apply_active_skill<S: EventSink>(
             if !cards.is_empty() {
                 let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), CARD_COUNT> =
                     FixedVec::new();
-                for c in cards {
+                for &c in cards {
                     moves.push((c, Zone::DiscardPile, None));
                 }
                 push_move_cards(state, moves.as_slice(), MoveReason::Discard, Some(actor));

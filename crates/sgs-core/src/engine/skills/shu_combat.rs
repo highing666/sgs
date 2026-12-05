@@ -615,8 +615,8 @@ pub(crate) fn apply_conversion_use<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
     skill_id: SkillId,
-    cards: Vec<CardId>,
-    targets: Vec<Seat>,
+    cards: &[CardId],
+    targets: &[Seat],
     _recast: bool,
     sink: &mut S,
 ) -> bool {
@@ -630,8 +630,8 @@ pub(crate) fn apply_conversion_use<S: EventSink>(
             state.players[actor.index()].slash_used_in_play = state.players[actor.index()]
                 .slash_used_in_play
                 .saturating_add(1);
-            let play = CardPlay::from_virtual(CardKind::Slash, &cards, Some(skill_id));
-            combat::push_slash(state, actor, play, &targets, false, false, 1, sink);
+            let play = CardPlay::from_virtual(CardKind::Slash, cards, Some(skill_id));
+            combat::push_slash(state, actor, play, targets, false, false, 1, sink);
             true
         }
         _ => false,
@@ -988,8 +988,8 @@ pub(crate) fn apply_active_skill<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
     skill_id: SkillId,
-    cards: Vec<CardId>,
-    targets: Vec<Seat>,
+    cards: &[CardId],
+    targets: &[Seat],
     _option: Option<u8>,
     sink: &mut S,
 ) -> bool {
@@ -1049,7 +1049,7 @@ pub(crate) fn apply_active_skill<S: EventSink>(
                 Some(actor),
                 targets.first().copied(),
                 true,
-                &targets,
+                targets,
             );
             true
         }
