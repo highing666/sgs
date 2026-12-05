@@ -2,11 +2,151 @@
 
 export type Seat = number;
 
-export type Role = "Lord" | "Loyalist" | "Rebel" | "Renegade";
+export type CardId = number;
 
-export type Action = { "type": "Pass" };
+export type GeneralId = number;
 
 export type PromptId = number;
+
+export type HiddenHandSlot = number;
+
+export type Role = "Lord" | "Loyalist" | "Rebel" | "Renegade";
+
+export type Kingdom = "Wei" | "Shu" | "Wu" | "Qun";
+
+export type Gender = "Male" | "Female";
+
+export type CardSet = "Standard" | "Ex" | "Junzheng";
+
+export type Suit = "Spade" | "Heart" | "Club" | "Diamond";
+
+export type CardColor = "Red" | "Black" | "Colorless";
+
+export type Rank = number;
+
+export type CardCategory = "Basic" | "Trick" | "DelayedTrick" | "Equipment";
+
+export type EquipSlot = "Weapon" | "Armor" | "OffensiveHorse" | "DefensiveHorse";
+
+export type CardKind = "Slash" | "FireSlash" | "ThunderSlash" | "Jink" | "Peach" | "Alcohol" | "Snatch" | "Dismantlement" | "ExNihilo" | "Duel" | "Collateral" | "SavageAssault" | "ArcheryAttack" | "PeachGarden" | "AmazingGrace" | "Nullification" | "FireAttack" | "IronChain" | "Indulgence" | "SupplyShortage" | "Lightning" | "ZhugeCrossbow" | "DoubleSwords" | "QinggangSword" | "Blade" | "Spear" | "Axe" | "Halberd" | "KylinBow" | "IceSword" | "GudingBlade" | "Fan" | "EightDiagram" | "RenwangShield" | "VineArmor" | "SilverLion" | "Chitu" | "Dayuan" | "Zixing" | "Jueying" | "Dilu" | "Zhuahuangfeidian" | "Hualiu";
+
+export type SpecialPileKind = "Qianxun" | "PublicPile";
+
+export type Zone = "DrawPile" | "DiscardPile" | "ProcessingZone" | { "Hand": Seat } | { "EquipmentZone": [Seat, EquipSlot] } | { "JudgeZone": Seat } | { "SpecialPile": [Seat, SpecialPileKind] };
+
+export type Phase = "Prepare" | "Judge" | "Draw" | "Play" | "Discard" | "End";
+
+export type MatchStatus = "Drafting" | "Playing" | "Finished";
+
+export type MatchResult = "LordLoyalistWin" | "RebelWin" | "RenegadeWin" | "DrawByTurnLimit";
+
+export type DamageElement = "Normal" | "Fire" | "Thunder";
+
+export type MoveReason = "Rule" | "Draw" | "Use" | "Respond" | "Discard" | "Recast" | "Obtain" | "Equip" | "Judge" | "Pindian" | "PutSpecial" | "DeathDiscard" | "Reshuffle" | "Cleanup";
+
+export type MatchConfig = { seat_count: number, turn_limit: number, };
+
+export type Timing = "TurnStart" | "PhasePrepareStart" | "PhaseJudgeStart" | "PhaseDrawStart" | "PhaseDrawCount" | "PhasePlayStart" | "PhaseDiscardStart" | "PhaseEndStart" | "TurnEnd" | "BeforeCardsMove" | "AfterCardsMove" | "CardUsing" | "TargetSpecified" | "TargetConfirmed" | "BeforeDamage" | "DamageModify" | "DamageTaken" | "Damaged" | "Dying" | "BeforeDeath" | "Death" | "JudgeRetrial" | "JudgeResolved";
+
+export type SkillBucket = "General" | "Equipment" | "Rule";
+
+export type SkillId = "None" | "ZhugeCrossbow" | "DoubleSwords" | "QinggangSword" | "Blade" | "Spear" | "Axe" | "Halberd" | "KylinBow" | "IceSword" | "GudingBlade" | "Fan" | "EightDiagram" | "RenwangShield" | "VineArmor" | "SilverLion";
+
+export type CardView = { id: CardId, kind: CardKind, suit: Suit, rank: Rank, color: CardColor, };
+
+export type ProcessingCardView = { card: CardView, virtual_as: CardKind | null, };
+
+export type JudgeCardView = { card: CardView, virtual_as: CardKind, };
+
+export type EquipSlotsView = { weapon: CardView | null, armor: CardView | null, offensive_horse: CardView | null, defensive_horse: CardView | null, };
+
+export type SpecialPileView = { kind: SpecialPileKind, count: number, 
+/**
+ * `None` when hidden from the viewer (e.g., another seat's Qianxun pile).
+ */
+visible_cards: Array<CardView> | null, };
+
+export type ActiveDecisionView = { seat: Seat, prompt_id: PromptId, prompt_label: string, };
+
+export type SeatPublicView = { seat: Seat, general: GeneralId | null, kingdom: Kingdom | null, gender: Gender | null, hp: number, max_hp: number, alive: boolean, 
+/**
+ * Count only — NEVER carries another seat's hidden `CardId`s.
+ */
+hand_count: number, equips: EquipSlotsView, judge_zone: Array<JudgeCardView>, special_piles: Array<SpecialPileView>, chained: boolean, turned_over: boolean, drunk: boolean, skills_sealed: boolean, 
+/**
+ * `Some` ONLY for Lord, self, dead seats, or after `MatchStatus::Finished`.
+ */
+role: Role | null, 
+/**
+ * Precomputed by `sgs-core` pure uncached distance query for the viewer.
+ */
+distance_from_me: number | null, 
+/**
+ * Precomputed by `sgs-core` pure uncached attack-range query for the viewer.
+ */
+in_my_attack_range: boolean, };
+
+export type PlayerView = { match_id: number, frame_seq: number, turn_count: number, round: number, status: MatchStatus, result: MatchResult | null, active_turn_seat: Seat, active_phase: Phase | null, 
+/**
+ * Count only — NEVER exposes draw pile card order.
+ */
+draw_pile_count: number, discard_pile_count: number, discard_pile_top: Array<CardView>, processing_zone: Array<ProcessingCardView>, active_decision: ActiveDecisionView | null, seats: [SeatPublicView, SeatPublicView, SeatPublicView, SeatPublicView, SeatPublicView, SeatPublicView, SeatPublicView, SeatPublicView], viewer_seat: Seat | null, my_role: Role | null, 
+/**
+ * Empty for `PublicObserver` or dead players before `MatchStatus::Finished`.
+ */
+my_hand: Array<CardView>, 
+/**
+ * `Some` only for the unique active decision seat.
+ */
+my_prompt: Prompt | null, };
+
+export type SeatGodView = { seat: Seat, role: Role, general: GeneralId, kingdom: Kingdom, gender: Gender, hp: number, max_hp: number, alive: boolean, hand: Array<CardView>, equips: EquipSlotsView, judge_zone: Array<JudgeCardView>, special_piles: Array<SpecialPileView>, chained: boolean, turned_over: boolean, drunk: boolean, skills_sealed: boolean, };
+
+export type GodView = { match_id: number, frame_seq: number, state_hash: number, turn_count: number, round: number, status: MatchStatus, result: MatchResult | null, active_turn_seat: Seat, active_phase: Phase | null, draw_pile: Array<CardView>, discard_pile: Array<CardView>, processing_zone: Array<ProcessingCardView>, active_decision: ActiveDecisionView | null, seats: [SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView], };
+
+export type SkillSource = "General" | "Equipment";
+
+export type CollateralTargetHint = { weapon_holder: Seat, valid_slash_targets: Array<Seat>, };
+
+export type PlayableCardHint = { card_id: CardId, min_targets: number, max_targets: number, valid_targets: Array<Seat>, 
+/**
+ * For two-step targets like Collateral `(weapon_holder, attack_target)`.
+ */
+secondary_targets: Array<CollateralTargetHint>, can_recast: boolean, };
+
+export type UsableSkillHint = { skill_id: SkillId, source: SkillSource, equip_slot: EquipSlot | null, };
+
+export type RespondKind = "Use" | "Respond" | "Discard";
+
+export type NullifyContext = { trick_kind: CardKind, target_seat: Seat | null, depth: number, currently_effective: boolean, };
+
+export type DyingContext = { dying_seat: Seat, peaches_needed: number, allow_alcohol: boolean, };
+
+export type ChooseZoneReason = "Snatch" | "Dismantlement" | "IceSword" | "KylinBow" | "SkillPick";
+
+export type SelectCardsReason = "DiscardPhase" | "Pindian" | "FireAttackShow" | "FireAttackDiscard" | "AxeForceHit" | "DoubleSwordsDiscard" | "AmazingGrace" | "SkillDiscard";
+
+export type SelectTargetsReason = "SkillTarget" | "ExtraTargets" | "TransferTarget";
+
+export type ChooseOptionReason = "DoubleSwordsChoice" | "BladeFollowUp" | "FanConvertFire" | "IceSwordPrevent" | "FanjianChoice" | "LuanwuChoice" | "GenericChoice";
+
+export type TriggerSkillOption = { skill_id: SkillId, source: SkillSource, equip_slot: EquipSlot | null, };
+
+export type PromptOption = { index: number, key: string, };
+
+export type PromptKind = { "type": "DraftLord", candidates: Array<GeneralId>, } | { "type": "DraftOther", candidates: Array<GeneralId>, lord_general: GeneralId, } | { "type": "PlayPhase", playable_cards: Array<PlayableCardHint>, usable_skills: Array<UsableSkillHint>, } | { "type": "RespondCard", respond_kind: RespondKind, required_cards: Array<CardKind>, min_count: number, max_count: number, allow_pass: boolean, nullify_ctx: NullifyContext | null, dying_ctx: DyingContext | null, source_seat: Seat | null, target_seat: Seat | null, } | { "type": "ChooseZoneCard", target: Seat, hand_slots: Array<HiddenHandSlot>, equips: Array<CardView>, judge_zone: Array<JudgeCardView>, allow_hand: boolean, allow_equip: boolean, allow_judge: boolean, reason: ChooseZoneReason, } | { "type": "GuanxingArrange", cards: Array<CardView>, } | { "type": "DistributeCards", cards: Array<CardView>, eligible_targets: Array<Seat>, max_targets: number, min_assign: number, max_assign: number, } | { "type": "SelectCards", min_count: number, max_count: number, allow_pass: boolean, selectable_cards: Array<CardId>, reason: SelectCardsReason, is_combinatorial: boolean, } | { "type": "SelectTargets", min_count: number, max_count: number, allow_pass: boolean, eligible_targets: Array<Seat>, reason: SelectTargetsReason, } | { "type": "ChooseTriggerSkill", timing: Timing, options: Array<TriggerSkillOption>, } | { "type": "ChooseOption", reason: ChooseOptionReason, options: Array<PromptOption>, };
+
+export type Prompt = { id: PromptId, seat: Seat, kind: PromptKind, };
+
+export type ZoneCardPick = { "zone": "Hand", slot: HiddenHandSlot, } | { "zone": "Equip", slot: EquipSlot, } | { "zone": "Judge", index: number, };
+
+export type CardAssignment = { card_id: CardId, target: Seat, };
+
+export type Action = { "type": "Pass" } | { "type": "PickGeneral", general_id: GeneralId, } | { "type": "UseCard", cards: Array<CardId>, targets: Array<Seat>, as_card: CardKind | null, recast: boolean, skill_id: SkillId | null, } | { "type": "UseActiveSkill", skill_id: SkillId, cards: Array<CardId>, targets: Array<Seat>, option: number | null, } | { "type": "EndPlayPhase" } | { "type": "SubmitResponse", cards: Array<CardId>, as_card: CardKind | null, skill_id: SkillId | null, } | { "type": "PickZoneCard", pick: ZoneCardPick, } | { "type": "SubmitGuanxing", top: Array<CardId>, bottom: Array<CardId>, } | { "type": "SubmitDistribution", assignments: Array<CardAssignment>, } | { "type": "ConfirmCards", cards: Array<CardId>, } | { "type": "ConfirmTargets", targets: Array<Seat>, } | { "type": "TriggerSkill", skill_id: SkillId, } | { "type": "SelectOption", option_index: number, };
+
+export type ActionError = "NoActivePrompt" | "MatchAlreadyFinished" | "WrongActionForPrompt" | "PassNotAllowed" | { "InvalidCardSelection": string } | { "InvalidTargetSelection": string } | { "InvalidSkillChoice": SkillId } | { "InvalidOptionIndex": number } | { "InvalidZonePick": string } | { "DuplicateCard": CardId } | { "CardCountOutOfRange": { min: number, max: number, actual: number, } };
+
+export type GameEvent = { "type": "RoundStarted", round: number, } | { "type": "TurnStarted", seat: Seat, turn_count: number, } | { "type": "TurnSkippedByTurnedOver", seat: Seat, } | { "type": "TurnEnded", seat: Seat, } | { "type": "PhaseStarted", seat: Seat, phase: Phase, } | { "type": "PhaseSkipped", seat: Seat, phase: Phase, } | { "type": "PhaseEnded", seat: Seat, phase: Phase, } | { "type": "CardsMoved", cards: Array<CardId>, from: Zone, to: Zone, reason: MoveReason, } | { "type": "CardMoveSkipped", card_id: CardId, expected_from: Zone, actual_zone: Zone, reason: MoveReason, } | { "type": "DeckReshuffled", card_count: number, } | { "type": "DrawSkippedEmptyDeck", seat: Seat, requested: number, actual: number, } | { "type": "SkillTriggered", seat: Seat, skill_id: SkillId, timing: Timing, } | { "type": "CardUsed", seat: Seat, kind: CardKind, cards: Array<CardId>, targets: Array<Seat>, } | { "type": "CardResponded", seat: Seat, kind: CardKind, cards: Array<CardId>, } | { "type": "CardRecast", seat: Seat, card_id: CardId, } | { "type": "CardShown", seat: Seat, card_id: CardId, suit: Suit, rank: Rank, } | { "type": "PindianResult", initiator: Seat, target: Seat, initiator_card: CardId, initiator_rank: Rank, target_card: CardId, target_rank: Rank, initiator_won: boolean, } | { "type": "NullifyResolved", trick_kind: CardKind, target_seat: Seat | null, depth: number, was_nullified: boolean, } | { "type": "JudgeStarted", seat: Seat, card_id: CardId, suit: Suit, rank: Rank, } | { "type": "JudgeRetried", judge_seat: Seat, retrier: Seat, old_card: CardId, new_card: CardId, new_suit: Suit, new_rank: Rank, } | { "type": "JudgeResolved", seat: Seat, card_id: CardId, suit: Suit, rank: Rank, } | { "type": "DamageDealt", source: Seat | null, target: Seat, amount: number, element: DamageElement, } | { "type": "HpLost", seat: Seat, amount: number, } | { "type": "HpRecovered", seat: Seat, amount: number, } | { "type": "PlayerChainedChanged", seat: Seat, chained: boolean, } | { "type": "PlayerTurnedOverChanged", seat: Seat, turned_over: boolean, } | { "type": "PlayerDied", seat: Seat, killer: Seat | null, } | { "type": "CascadeCleanupExecuted", frame_label: string, } | { "type": "MatchFinished", result: MatchResult, };
 
 export type HealthResponse = { status: string, version: string, protocol_version: number, };
 

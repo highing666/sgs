@@ -1,0 +1,224 @@
+use crate::deck::card_def;
+use crate::state::GameState;
+use crate::types::{
+    CardColor, CardId, CardKind, CardPlay, EquipSlot, FixedVec, Rank, SEAT_COUNT, Seat, Suit,
+};
+
+/// Ordered alive seats starting from `origin` (inclusive if alive) along `Seat Order`.
+pub fn alive_seats_in_order(state: &GameState, origin: Seat) -> FixedVec<Seat, 8> {
+    let mut out = FixedVec::new();
+    for offset in 0..SEAT_COUNT {
+        let seat = Seat((origin.0 + offset) % SEAT_COUNT);
+        if state.players[seat.index()].alive {
+            out.push(seat);
+        }
+    }
+    out
+}
+
+/// Next alive seat strictly after `from` in `Seat Order` (wrapping around).
+pub fn next_alive_seat(state: &GameState, from: Seat) -> Option<Seat> {
+    for offset in 1..=SEAT_COUNT {
+        let seat = Seat((from.0 + offset) % SEAT_COUNT);
+        if state.players[seat.index()].alive {
+            return Some(seat);
+        }
+    }
+    None
+}
+
+/// Pure uncached distance from `from` to `to` (returns `None` if either seat is dead).
+/// Takes into account alive seat circle, OffensiveHorse (-1), DefensiveHorse (+1),
+/// clamped to minimum 1 for distinct seats.
+pub fn distance(state: &GameState, from: Seat, to: Seat) -> Option<u8> {
+    if !state.players[from.index()].alive || !state.players[to.index()].alive {
+        return None;
+    }
+    if from == to {
+        return Some(0);
+    }
+
+    let alive = alive_seats_in_order(state, Seat::LORD);
+    let n = alive.len();
+    let pos_from = alive.iter().position(|&s| s == from)?;
+    let pos_to = alive.iter().position(|&s| s == to)?;
+
+    let forward = (pos_to + n - pos_from) % n;
+    let backward = (pos_from + n - pos_to) % n;
+    let base = forward.min(backward) as i16;
+
+    let mut delta: i16 = 0;
+    if state.zones.equip(from, EquipSlot::OffensiveHorse).is_some() {
+        delta -= 1;
+    }
+    if state.zones.equip(to, EquipSlot::DefensiveHorse).is_some() {
+        delta += 1;
+    }
+
+    Some((base + delta).max(1) as u8)
+}
+
+/// Pure uncached attack range of `seat` (weapon range if equipped, else 1).
+pub fn attack_range(state: &GameState, seat: Seat) -> u8 {
+    if let Some(weapon_id) = state.zones.equip(seat, EquipSlot::Weapon) {
+        card_def(weapon_id).kind.weapon_range().unwrap_or(1)
+    } else {
+        1
+    }
+}
+
+/// Pure uncached check whether `to` is within `from`'s attack range (`from != to`, both alive).
+pub fn in_attack_range(state: &GameState, from: Seat, to: Seat) -> bool {
+    if from == to {
+        return false;
+    }
+    match distance(state, from, to) {
+        Some(dist) => dist <= attack_range(state, from),
+        None => false,
+    }
+}
+
+/// Pure uncached hand limit for `seat` at discard phase.
+pub fn max_hand_size(state: &GameState, seat: Seat) -> usize {
+    let p = &state.players[seat.index()];
+    let raw = i16::from(p.hp) + i16::from(p.hand_limit_turn_delta);
+    raw.max(0) as usize
+}
+
+/// Number of cards in `seat`'s `Hand` that count toward the discard-phase hand limit
+/// (excluding turn-scoped exempt cards such as Jie Zhenji's Luoshen cards).
+pub fn countable_hand_size(state: &GameState, seat: Seat) -> usize {
+    let exempt = state.players[seat.index()].exempt_from_hand_limit;
+    state
+        .zones
+        .hand(seat)
+        .iter()
+        .filter(|&&c| !exempt.contains(c))
+        .count()
+}
+
+/// Pure uncached Play-phase Slash limit (`None` = unlimited, e.g. ZhugeCrossbow).
+pub fn slash_limit(state: &GameState, seat: Seat) -> Option<u8> {
+    if let Some(weapon_id) = state.zones.equip(seat, EquipSlot::Weapon)
+        && card_def(weapon_id).kind == CardKind::ZhugeCrossbow
+    {
+        return None;
+    }
+    Some(1)
+}
+
+/// Pure uncached check whether `seat` has remaining Play-phase Slash quota.
+pub fn can_use_slash_in_play_phase(state: &GameState, seat: Seat) -> bool {
+    match slash_limit(state, seat) {
+        None => true,
+        Some(limit) => state.players[seat.index()].slash_used_in_play < limit,
+    }
+}
+
+/// Pure uncached target legality check for using `card_play` from `user` onto `target`.
+pub fn is_valid_card_target(
+    state: &GameState,
+    user: Seat,
+    card_play: &CardPlay,
+    target: Seat,
+) -> bool {
+    if !state.players[user.index()].alive || !state.players[target.index()].alive {
+        return false;
+    }
+    match card_play.kind {
+        CardKind::Slash | CardKind::FireSlash | CardKind::ThunderSlash => {
+            in_attack_range(state, user, target)
+        }
+        CardKind::Peach => {
+            user == target && state.players[user.index()].hp < state.players[user.index()].max_hp
+        }
+        CardKind::Alcohol => user == target,
+        CardKind::Snatch => {
+            user != target
+                && distance(state, user, target).is_some_and(|d| d <= 1)
+                && seat_has_any_area_card(state, target)
+        }
+        CardKind::Dismantlement => user != target && seat_has_any_area_card(state, target),
+        CardKind::Duel => user != target,
+        CardKind::Collateral => {
+            user != target && state.zones.equip(target, EquipSlot::Weapon).is_some()
+        }
+        CardKind::FireAttack => !state.zones.hand(target).is_empty(),
+        CardKind::IronChain => true,
+        CardKind::ExNihilo | CardKind::Lightning => {
+            user == target && !has_delayed_trick(state, target, card_play.kind)
+        }
+        CardKind::Indulgence => {
+            user != target && !has_delayed_trick(state, target, CardKind::Indulgence)
+        }
+        CardKind::SupplyShortage => {
+            user != target
+                && distance(state, user, target).is_some_and(|d| d <= 1)
+                && !has_delayed_trick(state, target, CardKind::SupplyShortage)
+        }
+        CardKind::SavageAssault | CardKind::ArcheryAttack => user != target,
+        CardKind::PeachGarden | CardKind::AmazingGrace => true,
+        CardKind::Nullification => false,
+        other if other.equip_slot().is_some() => user == target,
+        _ => false,
+    }
+}
+
+pub fn seat_has_any_area_card(state: &GameState, seat: Seat) -> bool {
+    !state.zones.hand(seat).is_empty()
+        || EquipSlot::ALL
+            .iter()
+            .any(|&slot| state.zones.equip(seat, slot).is_some())
+        || !state.zones.judge_zone(seat).is_empty()
+}
+
+pub fn has_delayed_trick(state: &GameState, seat: Seat, kind: CardKind) -> bool {
+    state
+        .zones
+        .judge_zone(seat)
+        .iter()
+        .any(|jc| jc.virtual_as == kind)
+}
+
+/// Pure uncached computation of a `Virtual Card`'s color from its backing physical cards:
+/// - 0 cards -> `Colorless`
+/// - all Red -> `Red`
+/// - all Black -> `Black`
+/// - mixed Red + Black (e.g. Spear 1 red + 1 black) -> `Colorless`
+pub fn virtual_card_color(cards: &[CardId]) -> CardColor {
+    if cards.is_empty() {
+        return CardColor::Colorless;
+    }
+    let mut has_red = false;
+    let mut has_black = false;
+    for &id in cards {
+        match card_def(id).suit.color() {
+            CardColor::Red => has_red = true,
+            CardColor::Black => has_black = true,
+            CardColor::Colorless => {}
+        }
+    }
+    match (has_red, has_black) {
+        (true, false) => CardColor::Red,
+        (false, true) => CardColor::Black,
+        _ => CardColor::Colorless,
+    }
+}
+
+/// Pure uncached computation of a `Virtual Card`'s suit (only defined for a single physical card).
+pub fn virtual_card_suit(cards: &[CardId]) -> Option<Suit> {
+    if cards.len() == 1 {
+        Some(card_def(cards[0]).suit)
+    } else {
+        None
+    }
+}
+
+/// Pure uncached computation of a `Virtual Card`'s rank (only defined for a single physical card).
+pub fn virtual_card_rank(cards: &[CardId]) -> Option<Rank> {
+    if cards.len() == 1 {
+        Some(card_def(cards[0]).rank)
+    } else {
+        None
+    }
+}

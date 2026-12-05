@@ -1,40 +1,57 @@
-use serde::{Deserialize, Serialize};
+pub mod deck;
+pub mod determinize;
+pub mod engine;
+pub mod events;
+pub mod protocol;
+pub mod queries;
+pub mod replay;
+pub mod rng;
+pub mod scenario;
+pub mod skills;
+pub mod state;
+pub mod types;
+pub mod view;
 
-pub const SEAT_COUNT: u8 = 8;
-
-/// Fixed physical seat on the 8-player table (`0..8`, Lord starts at `0`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-pub struct Seat(pub u8);
-
-impl Seat {
-    pub fn new(index: u8) -> Option<Self> {
-        (index < SEAT_COUNT).then_some(Self(index))
-    }
-
-    pub fn index(self) -> usize {
-        usize::from(self.0)
-    }
-}
-
-/// Hidden role (except Lord) defining win condition in an 8-player Identity match.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-pub enum Role {
-    Lord,
-    Loyalist,
-    Rebel,
-    Renegade,
-}
-
-/// Semantic atomic action submitted in response to a `Prompt`.
-/// Expanded in M1 with full 8-player Junzheng actions.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "type")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-pub enum Action {
-    Pass,
-}
+pub use deck::{CardDef, DECK_CARDS, GENERALS, GeneralDef, card_def, general_def};
+pub use determinize::{HandNegEvidence, MIN_NEG_EVIDENCE_WEIGHT, SeatHandEvidence, determinize};
+pub use engine::{
+    ChooseZoneRequest, active_armor, active_weapon, apply_action, apply_judge_retrial,
+    armor_blocks_slash, armor_blocks_trick, can_pindian, interrupt_to_boundary, legal_actions,
+    push_choose_zone_card, push_damage, push_draw_cards, push_eight_diagram, push_judge,
+    push_lose_hp, push_move_cards, push_nullify_window, push_pindian, push_respond_slash,
+    push_slash, reshuffle_discard_into_draw_pile, step_until_decision, validate_action,
+};
+pub use events::{EventSink, GameEvent, NoopSink, RecordingSink};
+pub use protocol::{
+    Action, ActionError, ActiveDecisionView, CardAssignment, CardView, ChooseOptionReason,
+    ChooseZoneReason, CollateralTargetHint, DyingContext, EquipSlotsView, GodView, JudgeCardView,
+    NullifyContext, PlayableCardHint, PlayerView, ProcessingCardView, Prompt, PromptKind,
+    PromptOption, RespondKind, SeatGodView, SeatPublicView, SelectCardsReason, SelectTargetsReason,
+    SkillSource, SpecialPileView, StepOutcome, TriggerSkillOption, UsableSkillHint, ViewerScope,
+    ZoneCardPick,
+};
+pub use replay::{
+    CheckpointHash, ENGINE_VERSION, RULESET_ID, RecordedAction, Replay, ReplayError,
+    ReplayRecorder, ReplayTrace,
+};
+pub use rng::{GameRng, StableHasher};
+pub use scenario::{CardSpec, ScenarioBuilder, ScenarioRunner};
+pub use skills::{SkillBucket, SkillId, SkillMeta, Timing, TimingMask, skill_meta};
+pub use state::{
+    CONTINUATION_STACK_CAP, CardZones, Frame, GameState, InvariantError, JudgeResult,
+    MOVE_BATCH_MAX_CARDS, MOVE_BATCH_POOL_CAP, NullifyOutcome, PendingDecision,
+    PendingDecisionKind, PindianOutcome, PlayerState, StackEntry,
+};
+pub use types::{
+    CARD_COUNT, CardCategory, CardColor, CardId, CardKind, CardMask, CardPlay, CardSet,
+    DamageElement, EquipSlot, FixedVec, GENERAL_COUNT, Gender, GeneralId, HiddenHandSlot,
+    JudgeCard, Kingdom, MatchConfig, MatchResult, MatchStatus, MoveReason, Phase, PromptId, Rank,
+    Role, SEAT_COUNT, Seat, SpecialPileKind, Suit, TURN_LIMIT, Zone,
+};
+pub use view::{
+    LeakError, build_blind_hand_slots, current_prompt, project_god_view, project_view,
+    resolve_blind_hand_slot, verify_zero_leakage,
+};
 
 #[cfg(test)]
 mod tests {

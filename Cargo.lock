@@ -864,7 +864,11 @@ dependencies = [
 name = "sgs-core"
 version = "0.1.0"
 dependencies = [
+ "rand_chacha",
+ "rand_core",
  "serde",
+ "serde_json",
+ "sgs-core",
  "ts-rs",
 ]
 
@@ -896,6 +900,8 @@ name = "sgs-sim"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "rand_chacha",
+ "rand_core",
  "sgs-ai",
  "sgs-core",
 ]

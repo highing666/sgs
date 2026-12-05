@@ -9,6 +9,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let content = sgs_server::protocol::render_protocol_ts();
+    assert!(
+        !content.contains("Hook"),
+        "gen_ts must not emit test-only Hook* variants into web/src/generated/protocol.ts"
+    );
     fs::write(&out_path, content)?;
     println!("wrote {}", out_path.display());
     Ok(())
