@@ -5,6 +5,7 @@ pub(crate) mod equip;
 pub(crate) mod judge;
 pub(crate) mod movement;
 pub(crate) mod request_card;
+pub(crate) mod skills;
 pub(crate) mod tricks_multi;
 pub(crate) mod tricks_single;
 pub(crate) mod triggers;
@@ -76,6 +77,7 @@ pub(crate) enum FrameReturn {
     AxeForcedHit,
     Pindian(crate::state::PindianOutcome),
     CardResponse(Option<CardPlay>),
+    ZonePicked(Option<CardId>),
 }
 
 /// Deliver `ret` strictly to the immediate non-interrupted parent frame on top of `state.stack`.
@@ -87,6 +89,13 @@ pub(crate) fn deliver_return_to_parent<S: EventSink>(
     let Some(parent_idx) = state.stack.iter().rposition(|e| !e.interrupted) else {
         return;
     };
+    if matches!(
+        state.stack.as_slice()[parent_idx].frame,
+        Frame::SkillAction(_)
+    ) {
+        skills::on_skill_action_return(state, parent_idx, ret, sink);
+        return;
+    }
     match ret {
         FrameReturn::Nullify(o) => match &mut state.stack.as_mut_slice()[parent_idx].frame {
             Frame::DelayedTrick(f) => f.nullified = o.was_nullified,
@@ -125,9 +134,15 @@ pub(crate) fn deliver_return_to_parent<S: EventSink>(
                 tricks_single::on_single_trick_card_response(state, parent_idx, response, sink);
             }
             Frame::Blade(_) => equip::on_blade_card_response(state, parent_idx, response, sink),
+            Frame::LordChain(_) => {
+                request_card::on_lord_chain_card_response(state, parent_idx, response, sink);
+            }
+            Frame::RequestCard(_) => {
+                request_card::on_request_card_lord_chain(state, parent_idx, response, sink);
+            }
             _ => {}
         },
-        FrameReturn::Pindian(_) => {}
+        FrameReturn::Pindian(_) | FrameReturn::ZonePicked(_) => {}
     }
 }
 pub(crate) use card_play::{compute_playable_cards, compute_usable_skills};
@@ -270,7 +285,7 @@ pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                 }
             }
             Frame::ChooseZoneCard(_) => {
-                if step_choose_zone_card(state)
+                if step_choose_zone_card(state, sink)
                     && let Some(prompt) = current_prompt(state)
                 {
                     return StepOutcome::NeedDecision(prompt);
@@ -367,15 +382,29 @@ pub fn step_until_decision<S: EventSink>(state: &mut GameState, sink: &mut S) ->
                 }
             }
             Frame::IceSword(_) => equip::step_ice_sword(state),
+            Frame::LordChain(_) => {
+                if request_card::step_lord_chain(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
+            Frame::SkillAction(_) => {
+                if skills::step_skill_action(state, sink)
+                    && let Some(prompt) = current_prompt(state)
+                {
+                    return StepOutcome::NeedDecision(prompt);
+                }
+            }
         }
     }
 }
 
-fn step_choose_zone_card(state: &mut GameState) -> bool {
-    let Some(top) = state.stack.last_mut() else {
+fn step_choose_zone_card<S: EventSink>(state: &mut GameState, sink: &mut S) -> bool {
+    let Some(&top) = state.stack.last() else {
         return false;
     };
-    let Frame::ChooseZoneCard(frame) = &mut top.frame else {
+    let Frame::ChooseZoneCard(mut frame) = top.frame else {
         return false;
     };
 
@@ -383,7 +412,14 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
         ChooseZoneStage::Prompt => {
             let chooser = frame.chooser;
             let target = frame.target;
-            let equip_slot_mask = frame.equip_slot_mask;
+            let mut equip_slot_mask = frame.equip_slot_mask;
+            if frame.move_reason == MoveReason::Discard && chooser != target {
+                for slot in EquipSlot::ALL {
+                    if skills::equip_protected_from_other_discard(state, chooser, target, slot) {
+                        equip_slot_mask &= !(1u8 << slot.index());
+                    }
+                }
+            }
             let allow_hand = frame.allow_hand && !state.zones.hand(target).is_empty();
             let allow_equip = frame.allow_equip
                 && EquipSlot::ALL.iter().any(|&slot| {
@@ -394,13 +430,18 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
 
             if !allow_hand && !allow_equip && !allow_judge {
                 state.stack.pop();
+                deliver_return_to_parent(state, FrameReturn::ZonePicked(None), sink);
                 return false;
             }
 
             // Persist the effective available zones on the frame so prompt & validation stay exact.
+            frame.equip_slot_mask = equip_slot_mask;
             frame.allow_hand = allow_hand;
             frame.allow_equip = allow_equip;
             frame.allow_judge = allow_judge;
+            if let Some(slot) = state.stack.last_mut() {
+                slot.frame = Frame::ChooseZoneCard(frame);
+            }
 
             if allow_hand {
                 populate_blind_hand_map(state, target);
@@ -418,6 +459,7 @@ fn step_choose_zone_card(state: &mut GameState) -> bool {
             let chooser = frame.chooser;
             state.stack.pop();
             state.pending_blind_map.clear();
+            deliver_return_to_parent(state, FrameReturn::ZonePicked(picked), sink);
             if let Some(card_id) = picked {
                 push_move_cards(
                     state,
@@ -495,9 +537,12 @@ pub(crate) fn active_prompt_label(state: &GameState) -> Option<&'static str> {
         Frame::Retrial(_) | Frame::Pindian(_) => Some("SelectCards"),
         Frame::MultiTrick(f) => tricks_multi::multi_trick_prompt_label(f),
         Frame::SingleTrick(f) => tricks_single::single_trick_prompt_label(f),
-        Frame::EightDiagram(_) | Frame::Blade(_) => Some("ChooseTriggerSkill"),
+        Frame::EightDiagram(_) | Frame::Blade(_) | Frame::LordChain(_) => {
+            Some("ChooseTriggerSkill")
+        }
         Frame::DoubleSwords(f) => Some(equip::double_swords_prompt_label(f)),
         Frame::Axe(f) => Some(equip::axe_prompt_label(f)),
+        Frame::SkillAction(f) => skills::skill_action_prompt_label(f),
         _ => None,
     }
 }
@@ -527,6 +572,8 @@ pub(crate) fn build_active_prompt(state: &GameState) -> Option<Prompt> {
         Frame::DoubleSwords(f) => equip::double_swords_prompt(state, f),
         Frame::Blade(_) => equip::blade_prompt(),
         Frame::Axe(f) => equip::axe_prompt(state, f),
+        Frame::LordChain(f) => request_card::lord_chain_prompt(f),
+        Frame::SkillAction(f) => skills::skill_action_prompt(state, f)?,
         _ => return None,
     };
     Some(Prompt {
@@ -582,8 +629,9 @@ fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S
             });
             None
         }
-        Frame::Turn(f) => {
-            turn::reset_turn_scoped_flags(state, f.seat);
+        Frame::Turn(_) => {
+            turn::return_all_qianxun_cards_raw(state, sink);
+            turn::reset_all_turn_scoped_flags(state);
             state.active_phase = None;
             Some("turn")
         }
@@ -656,6 +704,11 @@ fn cleanup_frame<S: EventSink>(state: &mut GameState, frame: Frame, sink: &mut S
         Frame::Blade(_) => Some("blade"),
         Frame::Axe(_) => Some("axe"),
         Frame::IceSword(_) => Some("ice_sword"),
+        Frame::LordChain(_) => Some("lord_chain"),
+        Frame::SkillAction(f) => {
+            skills::cleanup_skill_action(state, f, sink);
+            Some("skill_action")
+        }
     };
     if let Some(frame_label) = label {
         sink.emit_with(|| GameEvent::CascadeCleanupExecuted {
@@ -792,6 +845,11 @@ fn validate_respond_card_with(
                     cards,
                     *as_card,
                 );
+            }
+            if state.players[seat.index()].hand_cards_banned_until_turn_end {
+                return Err(ActionError::InvalidCardSelection(
+                    "hand cards are banned until TurnEnd".into(),
+                ));
             }
             let len = cards.len();
             if len < usize::from(rule.min_count) || len > usize::from(rule.max_count) {
@@ -1041,6 +1099,8 @@ fn validate_active_frame_action(state: &GameState, action: &Action) -> Result<()
                 equip::is_axe_card_eligible(state, f.user, c)
             }),
         },
+        Frame::LordChain(f) => validate_trigger_skill_with(action, |sid| sid == f.skill_id),
+        Frame::SkillAction(f) => skills::validate_skill_action(state, f, action),
         _ => Err(ActionError::NoActivePrompt),
     }
 }
@@ -1342,7 +1402,10 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
             dying_ctx,
             ..
         } => {
-            if *min_count == 1 && *max_count == 1 {
+            if *min_count == 1
+                && *max_count == 1
+                && !state.players[prompt.seat.index()].hand_cards_banned_until_turn_end
+            {
                 for &card_id in state.zones.hand(prompt.seat) {
                     let kind = card_def(card_id).kind;
                     if !required_cards.contains(&kind) {
@@ -1382,44 +1445,134 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
             if *allow_pass {
                 out.push(Action::Pass);
             }
-            if *min_count == 1 && *max_count == 1 {
+            let min = usize::from(*min_count);
+            let max = usize::from(*max_count).min(eligible_targets.len());
+            if min <= 1 && max >= 1 {
                 for &t in eligible_targets {
                     out.push(Action::ConfirmTargets { targets: vec![t] });
                 }
             }
+            if max >= 2 {
+                let mut added = 0usize;
+                'pairs: for i in 0..eligible_targets.len() {
+                    for j in (i + 1)..eligible_targets.len() {
+                        out.push(Action::ConfirmTargets {
+                            targets: vec![eligible_targets[i], eligible_targets[j]],
+                        });
+                        added += 1;
+                        if added >= 16 {
+                            break 'pairs;
+                        }
+                    }
+                }
+                if max >= 3 && eligible_targets.len() >= max {
+                    out.push(Action::ConfirmTargets {
+                        targets: eligible_targets[..max].to_vec(),
+                    });
+                }
+            }
         }
         PromptKind::GuanxingArrange { cards } => {
+            let ids: Vec<CardId> = cards.iter().map(|c| c.id).collect();
             out.push(Action::SubmitGuanxing {
-                top: cards.iter().map(|c| c.id).collect(),
+                top: ids.clone(),
                 bottom: Vec::new(),
             });
+            if !ids.is_empty() {
+                out.push(Action::SubmitGuanxing {
+                    top: Vec::new(),
+                    bottom: ids.clone(),
+                });
+            }
+            if ids.len() >= 2 {
+                let mut rev = ids.clone();
+                rev.reverse();
+                out.push(Action::SubmitGuanxing {
+                    top: rev,
+                    bottom: Vec::new(),
+                });
+                let mid = ids.len() / 2;
+                out.push(Action::SubmitGuanxing {
+                    top: ids[..mid].to_vec(),
+                    bottom: ids[mid..].to_vec(),
+                });
+                out.push(Action::SubmitGuanxing {
+                    top: ids[1..].to_vec(),
+                    bottom: vec![ids[0]],
+                });
+            }
         }
         PromptKind::DistributeCards {
             cards,
             eligible_targets,
+            max_targets,
             min_assign,
-            ..
+            max_assign,
         } => {
-            if *min_assign == 0 {
+            let pool: Vec<CardId> = if cards.is_empty() {
+                state.zones.hand(prompt.seat).to_vec()
+            } else {
+                cards.iter().map(|c| c.id).collect()
+            };
+            let alive_targets: Vec<Seat> = eligible_targets
+                .iter()
+                .copied()
+                .filter(|&t| state.players[t.index()].alive)
+                .collect();
+            let min = usize::from(*min_assign);
+            let max = usize::from(*max_assign).min(pool.len());
+
+            if min == 0 {
                 out.push(Action::SubmitDistribution {
                     assignments: Vec::new(),
                 });
-            } else if let Some(&target) = eligible_targets
-                .iter()
-                .find(|&&t| state.players[t.index()].alive)
-            {
-                let pool: Vec<CardId> = if cards.is_empty() {
-                    state.zones.hand(prompt.seat).to_vec()
-                } else {
-                    cards.iter().map(|c| c.id).collect()
-                };
-                if pool.len() >= usize::from(*min_assign) {
-                    out.push(Action::SubmitDistribution {
-                        assignments: pool[..usize::from(*min_assign)]
-                            .iter()
-                            .map(|&card_id| crate::protocol::CardAssignment { card_id, target })
-                            .collect(),
-                    });
+            }
+            if !alive_targets.is_empty() && pool.len() >= min.max(1) {
+                let cap = 16usize;
+                // 1-card assignments to first targets
+                if min <= 1 && max >= 1 {
+                    for &target in alive_targets.iter().take(4) {
+                        if out.len() >= cap {
+                            break;
+                        }
+                        out.push(Action::SubmitDistribution {
+                            assignments: vec![crate::protocol::CardAssignment {
+                                card_id: pool[0],
+                                target,
+                            }],
+                        });
+                    }
+                }
+                // All-to-one target for min..=max
+                let count = if min > 1 { min } else { max };
+                if count >= 2 && pool.len() >= count {
+                    for &target in alive_targets.iter().take(2) {
+                        if out.len() >= cap {
+                            break;
+                        }
+                        out.push(Action::SubmitDistribution {
+                            assignments: pool[..count]
+                                .iter()
+                                .map(|&card_id| crate::protocol::CardAssignment { card_id, target })
+                                .collect(),
+                        });
+                    }
+                    // Split across 2 targets if allowed
+                    if (*max_targets == 0 || *max_targets >= 2)
+                        && alive_targets.len() >= 2
+                        && out.len() < cap
+                    {
+                        out.push(Action::SubmitDistribution {
+                            assignments: pool[..count]
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &card_id)| crate::protocol::CardAssignment {
+                                    card_id,
+                                    target: alive_targets[i % 2],
+                                })
+                                .collect(),
+                        });
+                    }
                 }
             }
         }
@@ -1501,17 +1654,11 @@ pub fn apply_action<S: EventSink>(
                 skill_id,
                 cards,
                 targets,
-                ..
+                option,
             },
         ) if f.phase == Phase::Play => {
-            card_play::apply_play_phase_use_card(
-                state,
-                actor,
-                cards,
-                targets,
-                false,
-                Some(skill_id),
-                sink,
+            card_play::apply_play_phase_active_skill(
+                state, actor, skill_id, cards, targets, option, sink,
             );
         }
         (Frame::Phase(f), Action::ConfirmCards { cards }) if f.phase == Phase::Discard => {
@@ -1551,16 +1698,26 @@ pub fn apply_action<S: EventSink>(
             }
         }
         (Frame::Dying(_), Action::Pass) => {
-            combat::apply_dying_response(state, actor, None, sink);
+            combat::apply_dying_response(state, actor, None, None, sink);
         }
-        (Frame::Dying(_), Action::SubmitResponse { cards, .. }) => {
-            combat::apply_dying_response(state, actor, Some(cards), sink);
+        (
+            Frame::Dying(_),
+            Action::SubmitResponse {
+                cards, skill_id, ..
+            },
+        ) => {
+            combat::apply_dying_response(state, actor, Some(cards), skill_id, sink);
         }
         (Frame::Nullify(_), Action::Pass) => {
-            judge::apply_nullify_response(state, actor, None, sink);
+            judge::apply_nullify_response(state, actor, None, None, sink);
         }
-        (Frame::Nullify(_), Action::SubmitResponse { cards, .. }) => {
-            judge::apply_nullify_response(state, actor, Some(cards), sink);
+        (
+            Frame::Nullify(_),
+            Action::SubmitResponse {
+                cards, skill_id, ..
+            },
+        ) => {
+            judge::apply_nullify_response(state, actor, Some(cards), skill_id, sink);
         }
         (Frame::Retrial(_), Action::Pass) => {
             judge::apply_retrial_selection(state, actor, None, sink);
@@ -1640,6 +1797,15 @@ pub fn apply_action<S: EventSink>(
         }
         (Frame::Axe(f), Action::ConfirmCards { cards }) if f.stage == AxeStage::SelectDiscard => {
             equip::apply_axe_discard(state, actor, Some(cards), sink);
+        }
+        (Frame::LordChain(_), Action::Pass) => {
+            request_card::apply_lord_chain_choice(state, None, sink);
+        }
+        (Frame::LordChain(_), Action::TriggerSkill { skill_id }) => {
+            request_card::apply_lord_chain_choice(state, Some(skill_id), sink);
+        }
+        (Frame::SkillAction(_), action) => {
+            skills::apply_skill_action(state, actor, action, sink);
         }
         _ => return Err(ActionError::WrongActionForPrompt),
     }

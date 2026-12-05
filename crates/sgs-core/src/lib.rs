@@ -41,7 +41,10 @@ pub use replay::{
 };
 pub use rng::{GameRng, StableHasher};
 pub use scenario::{CardSpec, ScenarioBuilder, ScenarioRunner};
-pub use skills::{SkillBucket, SkillId, SkillMeta, Timing, TimingMask, skill_meta};
+pub use skills::{
+    SkillBucket, SkillId, SkillMeta, Timing, TimingMask, limited_skill_bit, phase_once_skill_bit,
+    skill_meta,
+};
 pub use state::{
     CONTINUATION_STACK_CAP, CardZones, GameState, InvariantError, MOVE_BATCH_MAX_CARDS,
     MOVE_BATCH_POOL_CAP, PlayerState,

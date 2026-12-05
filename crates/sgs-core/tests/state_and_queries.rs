@@ -45,6 +45,31 @@ fn game_state_is_copy_compact_and_hash_is_deterministic_and_sensitive() {
     let mut state_hp_changed = state_a;
     state_hp_changed.players[1].hp -= 1;
     assert_ne!(state_a.state_hash(), state_hp_changed.state_hash());
+
+    // Real matches enable all 8 seats' general skills; mutating mask changes hash
+    assert_eq!(state_a.general_skills_enabled_mask, 0xFF);
+    let mut state_mask_changed = state_a;
+    state_mask_changed.general_skills_enabled_mask = 0x01;
+    assert_ne!(state_a.state_hash(), state_mask_changed.state_hash());
+
+    // ScenarioBuilder defaults to 0x00, seat_general enables that seat's bit,
+    // enable_all_general_skills / disable_general_skills toggle bits cleanly.
+    let runner_default = sgs_core::ScenarioBuilder::new(901).build();
+    assert_eq!(runner_default.state().general_skills_enabled_mask, 0x00);
+
+    let runner_one = sgs_core::ScenarioBuilder::new(902)
+        .seat_general(Seat(2), sgs_core::GeneralId(0))
+        .build();
+    assert_eq!(runner_one.state().general_skills_enabled_mask, 1 << 2);
+
+    let runner_all_minus_one = sgs_core::ScenarioBuilder::new(903)
+        .enable_all_general_skills()
+        .disable_general_skills(Seat(3))
+        .build();
+    assert_eq!(
+        runner_all_minus_one.state().general_skills_enabled_mask,
+        0xFF ^ (1 << 3)
+    );
 }
 
 #[test]

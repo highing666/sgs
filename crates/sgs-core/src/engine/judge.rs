@@ -10,7 +10,7 @@ use crate::engine::{
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{NullifyContext, PromptKind, RespondKind, SelectCardsReason};
 use crate::queries::has_delayed_trick;
-use crate::skills::Timing;
+use crate::skills::{SkillId, Timing};
 use crate::state::{
     DelayedTrickFrame, DelayedTrickStage, Frame, GameState, JudgeFrame, JudgeResult, JudgeStage,
     NullifyFrame, NullifyOutcome, RetrialFrame, RetrialMode, StackEntry,
@@ -42,6 +42,9 @@ pub fn push_nullify_window(
             seat_offset: 0,
             depth: 0,
             currently_effective: true,
+            last_user: None,
+            last_used_card: None,
+            last_from_hand: false,
             in_flight_cards: FixedVec::new(),
         })));
 }
@@ -88,11 +91,12 @@ pub(crate) fn step_nullify<S: EventSink>(state: &mut GameState, sink: &mut S) ->
     false
 }
 
-/// Apply `Action::Pass` or `Action::SubmitResponse` (`CardKind::Nullification`) to `NullifyFrame`.
+/// Apply `Action::Pass` or `Action::SubmitResponse` (`CardKind::Nullification` / `Kanpo`) to `NullifyFrame`.
 pub(crate) fn apply_nullify_response<S: EventSink>(
     state: &mut GameState,
     asking_seat: Seat,
     cards: Option<Vec<CardId>>,
+    skill_id: Option<SkillId>,
     sink: &mut S,
 ) {
     let Some(&top) = state.stack.last() else {
@@ -110,6 +114,19 @@ pub(crate) fn apply_nullify_response<S: EventSink>(
             }
         }
         Some(nullify_cards) => {
+            let from_hand = nullify_cards
+                .iter()
+                .any(|&c| state.zones.zone_of(c) == Zone::Hand(asking_seat));
+            let virtual_as = if let Some(sid) = skill_id {
+                sink.emit(GameEvent::SkillTriggered {
+                    seat: asking_seat,
+                    skill_id: sid,
+                    timing: Timing::CardUsing,
+                });
+                Some(CardKind::Nullification)
+            } else {
+                None
+            };
             sink.emit_with(|| GameEvent::CardUsed {
                 seat: asking_seat,
                 kind: CardKind::Nullification,
@@ -129,6 +146,9 @@ pub(crate) fn apply_nullify_response<S: EventSink>(
 
             frame.depth = frame.depth.saturating_add(1);
             frame.currently_effective = !frame.currently_effective;
+            frame.last_user = Some(asking_seat);
+            frame.last_used_card = nullify_cards.first().copied();
+            frame.last_from_hand = from_hand;
             frame.origin_seat = state.active_turn_seat;
             frame.seat_offset = 0;
 
@@ -138,7 +158,7 @@ pub(crate) fn apply_nullify_response<S: EventSink>(
 
             // Stack LIFO order:
             // 1. MoveCards (top, runs first): move used Nullification into ProcessingZone
-            // 2. TriggerWindow(CardUsing) (runs second): hooks such as Jie Huangyueying's Jizhi
+            // 2. TriggerWindow(CardUsing) (runs second): hooks such as Jie Huangyueying's Jizhi / Yajiao
             // 3. Optional flush of overflowed older Nullification cards
             let nullify_frame_idx = state.stack.len().checked_sub(1).map(|i| i as u8);
             if !flush_old.is_empty() {
@@ -151,11 +171,11 @@ pub(crate) fn apply_nullify_response<S: EventSink>(
                 None,
                 nullify_frame_idx,
             );
-            let moves: Vec<(CardId, Zone, Option<CardKind>)> = nullify_cards
-                .into_iter()
-                .map(|c| (c, Zone::ProcessingZone, None))
-                .collect();
-            push_move_cards(state, &moves, MoveReason::Use, Some(asking_seat));
+            let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), 4> = FixedVec::new();
+            for c in nullify_cards {
+                moves.push((c, Zone::ProcessingZone, virtual_as));
+            }
+            push_move_cards(state, moves.as_slice(), MoveReason::Use, Some(asking_seat));
         }
     }
 }
@@ -210,13 +230,14 @@ pub fn can_seat_retrial(state: &GameState, seat: Seat) -> bool {
         .is_some_and(|j| j.card_id.is_some() && (j.retried_seats & (1u8 << seat.0)) == 0)
 }
 
-/// Push an interactive `RetrialFrame` for `retrier` to choose a replacement card from `Hand`.
-#[cfg(any(test, feature = "test-hooks"))]
-pub fn push_retrial_select(
+/// Push an interactive `RetrialFrame` for `retrier` to choose a replacement card from `Hand`
+/// (and `EquipmentZone` when `allow_equip` is true, e.g. Guicai & Guidao).
+pub(crate) fn push_retrial_select(
     state: &mut GameState,
     retrier: Seat,
     mode: RetrialMode,
     black_only: bool,
+    allow_equip: bool,
 ) {
     state
         .stack
@@ -224,6 +245,7 @@ pub fn push_retrial_select(
             retrier,
             mode,
             black_only,
+            allow_equip,
         })));
 }
 
@@ -389,19 +411,59 @@ pub(crate) fn step_judge<S: EventSink>(state: &mut GameState, sink: &mut S) {
     }
 }
 
-/// Eligible retrial hand cards for `seat` (respecting `black_only`).
+/// Eligible retrial cards for `seat` (respecting `black_only`, `allow_equip`, and Yijue hand ban).
 pub(crate) fn eligible_retrial_cards(
     state: &GameState,
     seat: Seat,
     black_only: bool,
+    allow_equip: bool,
 ) -> Vec<CardId> {
-    state
-        .zones
-        .hand(seat)
-        .iter()
-        .copied()
-        .filter(|&c| !black_only || card_def(c).suit.color() == CardColor::Black)
-        .collect()
+    let mut cards = Vec::new();
+    if !state.players[seat.index()].hand_cards_banned_until_turn_end {
+        for &c in state.zones.hand(seat) {
+            if !black_only || card_def(c).suit.color() == CardColor::Black {
+                cards.push(c);
+            }
+        }
+    }
+    if allow_equip {
+        for slot in crate::types::EquipSlot::ALL {
+            if let Some(c) = state.zones.equip(seat, slot)
+                && (!black_only || card_def(c).suit.color() == CardColor::Black)
+            {
+                cards.push(c);
+            }
+        }
+    }
+    cards
+}
+
+/// Zero-allocation check whether `seat` has at least one eligible retrial card.
+pub(crate) fn has_eligible_retrial_card(
+    state: &GameState,
+    seat: Seat,
+    black_only: bool,
+    allow_equip: bool,
+) -> bool {
+    if !state.players[seat.index()].hand_cards_banned_until_turn_end
+        && state
+            .zones
+            .hand(seat)
+            .iter()
+            .any(|&c| !black_only || card_def(c).suit.color() == CardColor::Black)
+    {
+        return true;
+    }
+    if allow_equip {
+        for slot in crate::types::EquipSlot::ALL {
+            if let Some(c) = state.zones.equip(seat, slot)
+                && (!black_only || card_def(c).suit.color() == CardColor::Black)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Advance the top `RetrialFrame`. Returns `true` when awaiting a `SelectRetrialCard` decision.
@@ -414,7 +476,7 @@ pub(crate) fn step_retrial(state: &mut GameState) -> bool {
     };
 
     if !can_seat_retrial(state, frame.retrier)
-        || eligible_retrial_cards(state, frame.retrier, frame.black_only).is_empty()
+        || !has_eligible_retrial_card(state, frame.retrier, frame.black_only, frame.allow_equip)
     {
         state.stack.pop();
         return false;
@@ -450,8 +512,13 @@ pub(crate) fn retrial_prompt(state: &GameState, frame: &RetrialFrame) -> PromptK
         min_count: 1,
         max_count: 1,
         allow_pass: true,
-        selectable_cards: eligible_retrial_cards(state, frame.retrier, frame.black_only),
-        reason: SelectCardsReason::SkillDiscard,
+        selectable_cards: eligible_retrial_cards(
+            state,
+            frame.retrier,
+            frame.black_only,
+            frame.allow_equip,
+        ),
+        reason: SelectCardsReason::Retrial,
         is_combinatorial: false,
     }
 }
@@ -462,8 +529,15 @@ pub(crate) fn is_retrial_card_eligible(
     frame: &RetrialFrame,
     card_id: CardId,
 ) -> bool {
-    state.zones.zone_of(card_id) == Zone::Hand(frame.retrier)
-        && (!frame.black_only || card_def(card_id).suit.color() == CardColor::Black)
+    let zone_ok = match state.zones.zone_of(card_id) {
+        Zone::Hand(s) => {
+            s == frame.retrier
+                && !state.players[frame.retrier.index()].hand_cards_banned_until_turn_end
+        }
+        Zone::EquipmentZone(s, _) => frame.allow_equip && s == frame.retrier,
+        _ => false,
+    };
+    zone_ok && (!frame.black_only || card_def(card_id).suit.color() == CardColor::Black)
 }
 
 /// Apply `Action::Pass` or `Action::ConfirmCards` to the awaiting `RetrialFrame`.
@@ -576,6 +650,7 @@ pub(crate) fn push_delayed_trick_resolve(state: &mut GameState, seat: Seat, jc: 
             virtual_as: jc.virtual_as,
             stage: DelayedTrickStage::Nullify,
             nullified: false,
+            before_effect_checked: false,
             judge_result: None,
         })));
     push_move_cards(
@@ -622,6 +697,20 @@ pub(crate) fn step_delayed_trick<S: EventSink>(state: &mut GameState, _sink: &mu
                         }
                     }
                 }
+                return;
+            }
+
+            if !frame.before_effect_checked {
+                frame.before_effect_checked = true;
+                if let Some(slot) = state.stack.last_mut() {
+                    slot.frame = Frame::DelayedTrick(frame);
+                }
+                push_trigger_window(
+                    state,
+                    Timing::BeforeTrickEffect,
+                    state.active_turn_seat,
+                    None,
+                );
                 return;
             }
 

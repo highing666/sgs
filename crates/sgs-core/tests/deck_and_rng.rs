@@ -179,6 +179,81 @@ fn generals_table_has_32_generals_with_6_lords_and_kingdom_split() {
 }
 
 #[test]
+fn generals_bind_all_64_static_general_skills_and_metadata() {
+    use std::collections::HashSet;
+
+    use sgs_core::{SkillBucket, SkillId, Timing, skill_meta};
+
+    let mut seen = HashSet::new();
+    let mut lord_skills = 0usize;
+    let mut limited_skills = 0usize;
+
+    for g in &GENERALS {
+        assert!(
+            !g.skills.is_empty(),
+            "general {} must bind at least one static SkillId",
+            g.code
+        );
+        for &sid in g.skills {
+            assert_ne!(sid, SkillId::None);
+            assert!(
+                seen.insert(sid),
+                "duplicate general SkillId {sid:?} on {}",
+                g.code
+            );
+            let m = skill_meta(sid);
+            assert_eq!(m.id, sid);
+            assert_eq!(m.bucket, SkillBucket::General);
+            if m.is_lord {
+                assert!(
+                    g.is_lord_general,
+                    "lord skill {sid:?} must belong to a Lord general, got {}",
+                    g.code
+                );
+                lord_skills += 1;
+            }
+            if m.is_limited {
+                limited_skills += 1;
+            }
+        }
+    }
+
+    assert_eq!(
+        seen.len(),
+        64,
+        "all 32 generals must bind exactly 64 unique SkillIds"
+    );
+    assert_eq!(
+        lord_skills, 6,
+        "6 Lord generals must each have 1 Lord skill"
+    );
+    assert_eq!(
+        limited_skills, 3,
+        "Niepan, Fenwei, Luanwu are the 3 Limited skills"
+    );
+
+    // Spot-check M2-1 tracer-bullet generals (Jie Caocao & Jie Simayi)
+    assert_eq!(GENERALS[0].skills, &[SkillId::Jianxiong, SkillId::Hujia]);
+    assert_eq!(GENERALS[1].skills, &[SkillId::Fankui, SkillId::Guicai]);
+    assert!(
+        skill_meta(SkillId::Jianxiong)
+            .timings
+            .contains(Timing::Damaged)
+    );
+    assert!(skill_meta(SkillId::Hujia).is_lord);
+    assert!(
+        skill_meta(SkillId::Fankui)
+            .timings
+            .contains(Timing::Damaged)
+    );
+    assert!(
+        skill_meta(SkillId::Guicai)
+            .timings
+            .contains(Timing::JudgeRetrial)
+    );
+}
+
+#[test]
 fn game_rng_is_copy_deterministic_and_cursor_sensitive() {
     fn assert_copy<T: Copy>() {}
     assert_copy::<GameRng>();

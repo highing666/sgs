@@ -26,6 +26,7 @@ fn new_post_draft_match(seed: u64) -> GameState {
         apply_action(&mut state, Action::PickGeneral { general_id }, &mut sink)
             .expect("draft pick");
     }
+    state.general_skills_enabled_mask = 0;
     state
 }
 
