@@ -203,6 +203,9 @@ fn safety_valve_ends_match_as_draw_by_turn_limit_at_200_turns() {
                 PromptKind::PlayPhase { .. } => {
                     apply_action(&mut state, Action::EndPlayPhase, &mut noop).unwrap();
                 }
+                PromptKind::ChooseTriggerSkill { .. } => {
+                    apply_action(&mut state, Action::Pass, &mut noop).unwrap();
+                }
                 PromptKind::SelectCards {
                     min_count,
                     selectable_cards,
