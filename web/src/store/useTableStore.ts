@@ -5,13 +5,27 @@ import type {
   DraftingPublicState,
   MatchResult,
   PlayerView,
-  PromptId,
   Seat,
   SkillId,
   ViewEvent,
 } from "../generated/protocol";
 import { formatViewEvent } from "../i18n/events";
 import { getGeneralName } from "../i18n/generals";
+import {
+  applyActionRejected,
+  clearActionError as clearSessionActionError,
+  clearPromptDraft as clearSessionDraft,
+  createPromptSessionState,
+  guanxingMoveCard as moveGuanxingCard,
+  selectSkillOption as selectSessionSkillOption,
+  syncPromptSession,
+  toggleCard as toggleSessionCard,
+  toggleDistributeAssignment as toggleSessionDistribute,
+  toggleSkill as toggleSessionSkill,
+  toggleTarget as toggleSessionTarget,
+  type GuanxingMoveDirection,
+  type PromptSessionState,
+} from "../table/promptSession";
 
 export interface BattleLogEntry {
   id: number;
@@ -32,14 +46,7 @@ interface TableStoreState {
   replayReady: ReplayReadyInfo | null;
   battleLog: BattleLogEntry[];
   nextLogId: number;
-  actionError: string | null;
-
-  // Click-only local selection draft (auto-clears whenever `my_prompt?.id` changes).
-  lastPromptId: PromptId | null;
-  selectedCardIds: CardId[];
-  selectedTargets: Seat[];
-  activeSkillId: SkillId | null;
-  activeSkillOption: number | null;
+  promptSession: PromptSessionState;
 
   applyGameFrame: (
     matchId: string,
@@ -50,13 +57,13 @@ interface TableStoreState {
   setReplayReady: (info: ReplayReadyInfo) => void;
   setActionError: (reason: string) => void;
   clearActionError: () => void;
-  setSelectedCardIds: (ids: CardId[]) => void;
-  toggleSelectedCard: (id: CardId, maxCount: number) => void;
-  setSelectedTargets: (targets: Seat[]) => void;
-  toggleSelectedTarget: (seat: Seat, maxCount: number) => void;
-  toggleActiveSkill: (skillId: SkillId, defaultOption?: number | null) => void;
-  setActiveSkillOption: (option: number | null) => void;
-  clearSelection: () => void;
+  toggleCard: (cardId: CardId) => void;
+  toggleTarget: (seat: Seat) => void;
+  toggleSkill: (skillId: SkillId) => void;
+  selectSkillOption: (option: number) => void;
+  guanxingMoveCard: (cardId: CardId, direction: GuanxingMoveDirection) => void;
+  toggleDistributeAssignment: (cardId: CardId, target: Seat) => void;
+  clearPromptDraft: () => void;
   resetTable: () => void;
 }
 
@@ -81,12 +88,7 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
   replayReady: null,
   battleLog: [],
   nextLogId: 1,
-  actionError: null,
-  lastPromptId: null,
-  selectedCardIds: [],
-  selectedTargets: [],
-  activeSkillId: null,
-  activeSkillOption: null,
+  promptSession: createPromptSessionState(),
 
   applyGameFrame: (matchId, view, events, drafting) => {
     const prev = get();
@@ -108,9 +110,6 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
         ? [...baseLog, ...appended].slice(-MAX_LOG_ENTRIES)
         : baseLog;
 
-    const currentPromptId = view.my_prompt?.id ?? null;
-    const promptChanged = currentPromptId !== prev.lastPromptId || isNewMatch;
-
     set({
       matchId,
       view,
@@ -118,93 +117,85 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
       replayReady: isNewMatch ? null : prev.replayReady,
       battleLog: mergedLog,
       nextLogId: nextId,
-      lastPromptId: currentPromptId,
-      selectedCardIds: promptChanged ? [] : prev.selectedCardIds,
-      selectedTargets: promptChanged ? [] : prev.selectedTargets,
-      activeSkillId: promptChanged ? null : prev.activeSkillId,
-      activeSkillOption: promptChanged ? null : prev.activeSkillOption,
-      actionError: promptChanged ? null : prev.actionError,
+      promptSession: syncPromptSession(
+        prev.promptSession,
+        view.my_prompt,
+        isNewMatch,
+      ),
     });
   },
 
   setReplayReady: (info) => set({ replayReady: info }),
 
-  setActionError: (reason) => set({ actionError: reason }),
-
-  clearActionError: () => set({ actionError: null }),
-
-  setSelectedCardIds: (ids) => set({ selectedCardIds: ids }),
-
-  toggleSelectedCard: (id, maxCount) => {
-    const prev = get().selectedCardIds;
-    if (prev.includes(id)) {
-      set({ selectedCardIds: prev.filter((c) => c !== id) });
-      return;
-    }
-    if (maxCount <= 0) {
-      return;
-    }
-    if (maxCount <= 1) {
-      set({
-        selectedCardIds: [id],
-        selectedTargets: get().activeSkillId ? get().selectedTargets : [],
-      });
-      return;
-    }
-    if (prev.length < maxCount) {
-      set({ selectedCardIds: [...prev, id] });
-    }
-  },
-
-  setSelectedTargets: (targets) => set({ selectedTargets: targets }),
-
-  toggleSelectedTarget: (seat, maxCount) => {
-    const prev = get().selectedTargets;
-    if (prev.includes(seat)) {
-      set({ selectedTargets: prev.filter((s) => s !== seat) });
-      return;
-    }
-    if (maxCount <= 0) {
-      return;
-    }
-    if (maxCount <= 1) {
-      set({ selectedTargets: [seat] });
-      return;
-    }
-    if (prev.length < maxCount) {
-      set({ selectedTargets: [...prev, seat] });
-    }
-  },
-
-  toggleActiveSkill: (skillId, defaultOption = null) => {
-    const prev = get().activeSkillId;
-    if (prev === skillId) {
-      set({
-        activeSkillId: null,
-        activeSkillOption: null,
-        selectedCardIds: [],
-        selectedTargets: [],
-      });
-      return;
-    }
+  setActionError: (reason) => {
+    const { view, promptSession } = get();
     set({
-      activeSkillId: skillId,
-      activeSkillOption: defaultOption,
-      selectedCardIds: [],
-      selectedTargets: [],
+      promptSession: applyActionRejected(
+        promptSession,
+        view?.my_prompt?.id ?? null,
+        reason,
+      ),
     });
   },
 
-  setActiveSkillOption: (option) =>
-    set({ activeSkillOption: option, selectedCardIds: [], selectedTargets: [] }),
+  clearActionError: () =>
+    set((s) => ({
+      promptSession: clearSessionActionError(s.promptSession),
+    })),
 
-  clearSelection: () =>
+  toggleCard: (cardId) => {
+    const { view, promptSession } = get();
+    if (!view) return;
+    set({ promptSession: toggleSessionCard(view, promptSession, cardId) });
+  },
+
+  toggleTarget: (seat) => {
+    const { view, promptSession } = get();
+    if (!view) return;
+    set({ promptSession: toggleSessionTarget(view, promptSession, seat) });
+  },
+
+  toggleSkill: (skillId) => {
+    const { view, promptSession } = get();
+    if (!view) return;
+    set({ promptSession: toggleSessionSkill(view, promptSession, skillId) });
+  },
+
+  selectSkillOption: (option) => {
+    const { view, promptSession } = get();
+    if (!view) return;
     set({
-      selectedCardIds: [],
-      selectedTargets: [],
-      activeSkillId: null,
-      activeSkillOption: null,
-    }),
+      promptSession: selectSessionSkillOption(view, promptSession, option),
+    });
+  },
+
+  guanxingMoveCard: (cardId, direction) => {
+    const { view, promptSession } = get();
+    if (!view) return;
+    set({
+      promptSession: moveGuanxingCard(view, promptSession, cardId, direction),
+    });
+  },
+
+  toggleDistributeAssignment: (cardId, target) => {
+    const { view, promptSession } = get();
+    if (!view) return;
+    set({
+      promptSession: toggleSessionDistribute(
+        view,
+        promptSession,
+        cardId,
+        target,
+      ),
+    });
+  },
+
+  clearPromptDraft: () => {
+    const { view, promptSession } = get();
+    set({
+      promptSession: clearSessionDraft(promptSession, view?.my_prompt ?? null),
+    });
+  },
 
   resetTable: () =>
     set({
@@ -214,11 +205,6 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
       replayReady: null,
       battleLog: [],
       nextLogId: 1,
-      actionError: null,
-      lastPromptId: null,
-      selectedCardIds: [],
-      selectedTargets: [],
-      activeSkillId: null,
-      activeSkillOption: null,
+      promptSession: createPromptSessionState(),
     }),
 }));
