@@ -9,9 +9,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use sgs_core::{
-    Action, CardId, CardKind, CardSpec, GameState, GeneralId, MatchConfig, NoopSink, Phase,
-    PromptKind, RecordingSink, Role, ScenarioBuilder, Seat, SkillId, StepOutcome, Suit,
-    apply_action, card_def, step_until_decision,
+    Action, CardId, CardKind, CardSpec, EquipSlot, GameState, GeneralId, HiddenHandSlot,
+    MatchConfig, NoopSink, Phase, PromptKind, RecordingSink, Role, ScenarioBuilder, Seat, SkillId,
+    StepOutcome, Suit, ZoneCardPick, apply_action, card_def, step_until_decision, validate_action,
 };
 
 struct CountingAlloc;
@@ -691,4 +691,132 @@ fn drive_turn<S: sgs_core::EventSink>(
         step_until_decision(state, sink),
         StepOutcome::NeedDecision(_)
     ));
+}
+
+#[test]
+fn decision_validate_and_choose_zone_pick_are_zero_alloc() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Public-seam zero-allocation guardrail for the unified `Decision` seam:
+    // 1. `ChooseZoneCard` (`Dismantlement`) across Hand / Equip / Judge zones:
+    //    `validate_action` and `apply_action` (consuming `ValidatedPick`) must allocate 0 times.
+    // 2. `Phase::Discard` (`SelectCards` with `CardPool::hand_matching`):
+    //    `validate_action` on a valid `ConfirmCards` must allocate 0 times.
+    let runner = ScenarioBuilder::new(2026_0509)
+        .seat_hp(Seat(0), 2, 4)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Dismantlement),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Peach),
+            ],
+        )
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .seat_equip(Seat(1), CardSpec::kind(CardKind::Chitu))
+        .seat_judge(Seat(1), CardSpec::kind(CardKind::Indulgence), None)
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let mut state = *runner.state();
+    let dismantlement = find_hand_card(&state, Seat(0), CardKind::Dismantlement);
+
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut state,
+        Action::UseCard {
+            cards: vec![dismantlement],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+
+    // Advance past Nullify passes to ChooseZoneCard prompt for Seat(0).
+    let zone_prompt = loop {
+        let StepOutcome::NeedDecision(prompt) = step_until_decision(&mut state, &mut NoopSink)
+        else {
+            panic!("expected prompt");
+        };
+        if matches!(prompt.kind, PromptKind::ChooseZoneCard { .. }) {
+            break prompt;
+        }
+        apply_action(&mut state, Action::Pass, &mut NoopSink).unwrap();
+    };
+
+    // Test zero-alloc validate_action and apply_action for all three zone pick variants
+    // on clones of the exact `ChooseZoneCard` state.
+    for pick in [
+        ZoneCardPick::Hand {
+            slot: HiddenHandSlot(0),
+        },
+        ZoneCardPick::Equip {
+            slot: EquipSlot::OffensiveHorse,
+        },
+        ZoneCardPick::Judge { index: 0 },
+    ] {
+        let mut branch = state;
+        let action = Action::PickZoneCard { pick };
+        let (val_res, val_allocs) =
+            measure_allocs(|| validate_action(&branch, &zone_prompt, &action));
+        val_res.unwrap_or_else(|e| panic!("expected valid pick {pick:?}: {e:?}"));
+        assert_eq!(
+            val_allocs, 0,
+            "validate_action(ChooseZoneCard {pick:?}) must allocate 0 times, observed {val_allocs}"
+        );
+
+        let (apply_res, apply_allocs) =
+            measure_allocs(|| apply_action(&mut branch, action, &mut NoopSink));
+        apply_res.unwrap_or_else(|e| panic!("expected apply_action ok for {pick:?}: {e:?}"));
+        assert_eq!(
+            apply_allocs, 0,
+            "apply_action(ChooseZoneCard {pick:?}) under NoopSink must allocate 0 times, observed {apply_allocs}"
+        );
+    }
+
+    // Apply the equip pick on the main state and advance to Seat(0)'s Discard phase (hp=2, hand=3).
+    apply_action(
+        &mut state,
+        Action::PickZoneCard {
+            pick: ZoneCardPick::Equip {
+                slot: EquipSlot::OffensiveHorse,
+            },
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(&mut state, Action::EndPlayPhase, &mut NoopSink).unwrap();
+    let StepOutcome::NeedDecision(discard_prompt) = step_until_decision(&mut state, &mut NoopSink)
+    else {
+        panic!("expected discard prompt");
+    };
+    assert!(matches!(
+        discard_prompt.kind,
+        PromptKind::SelectCards {
+            min_count: 1,
+            max_count: 1,
+            ..
+        }
+    ));
+    let discard_card = state.zones.hand(Seat(0))[0];
+    let discard_action = Action::ConfirmCards {
+        cards: vec![discard_card],
+    };
+    let (val_res, val_allocs) =
+        measure_allocs(|| validate_action(&state, &discard_prompt, &discard_action));
+    val_res.expect("valid discard action");
+    assert_eq!(
+        val_allocs, 0,
+        "validate_action(Phase::Discard) must allocate 0 times, observed {val_allocs}"
+    );
 }

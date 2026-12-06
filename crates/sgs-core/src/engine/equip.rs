@@ -10,9 +10,7 @@ use crate::engine::subject::{
 };
 use crate::engine::{FrameReturn, deliver_return_to_parent};
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{
-    ChooseOptionReason, ChooseZoneReason, PromptKind, PromptOption, RespondKind, SelectCardsReason,
-};
+use crate::protocol::{ChooseZoneReason, RespondKind};
 use crate::queries::{ZoneFilter, seat_has_pickable_card};
 use crate::skills::{SkillId, Timing};
 use crate::state::{
@@ -394,39 +392,6 @@ pub(crate) fn step_double_swords<S: EventSink>(state: &mut GameState, sink: &mut
     }
 }
 
-pub(crate) fn double_swords_prompt(state: &GameState, frame: &DoubleSwordsFrame) -> PromptKind {
-    match frame.stage {
-        DoubleSwordsStage::ChooseOption => PromptKind::ChooseOption {
-            reason: ChooseOptionReason::DoubleSwordsChoice,
-            options: vec![
-                PromptOption {
-                    index: 0,
-                    key: "discard_hand_card".to_owned(),
-                },
-                PromptOption {
-                    index: 1,
-                    key: "attacker_draw_card".to_owned(),
-                },
-            ],
-        },
-        DoubleSwordsStage::SelectDiscard => PromptKind::SelectCards {
-            min_count: 1,
-            max_count: 1,
-            allow_pass: false,
-            selectable_cards: state.zones.hand(frame.target).to_vec(),
-            reason: SelectCardsReason::DoubleSwordsDiscard,
-            is_combinatorial: false,
-        },
-    }
-}
-
-pub(crate) fn double_swords_prompt_label(frame: &DoubleSwordsFrame) -> &'static str {
-    match frame.stage {
-        DoubleSwordsStage::ChooseOption => "ChooseOption",
-        DoubleSwordsStage::SelectDiscard => "SelectCards",
-    }
-}
-
 pub(crate) fn apply_double_swords_choice<S: EventSink>(
     state: &mut GameState,
     option_index: u8,
@@ -474,19 +439,20 @@ pub(crate) fn seat_has_slash_in_hand(state: &GameState, seat: Seat) -> bool {
         .any(|&c| card_def(c).kind.is_slash())
 }
 
-/// Cards `seat` may discard for `Axe` (all Hand cards + all EquipmentZone cards EXCEPT the Weapon itself).
-pub(crate) fn axe_eligible_cards(state: &GameState, seat: Seat) -> Vec<CardId> {
-    let mut cards: Vec<CardId> = state.zones.hand(seat).to_vec();
+/// Zero-allocation count of cards `seat` may discard for `Axe`
+/// (all `Hand` cards + all `EquipmentZone` cards except the Weapon itself).
+pub(crate) fn axe_eligible_card_count(state: &GameState, seat: Seat) -> usize {
+    let mut count = state.zones.hand(seat).len();
     for slot in [
         EquipSlot::Armor,
         EquipSlot::OffensiveHorse,
         EquipSlot::DefensiveHorse,
     ] {
-        if let Some(c) = state.zones.equip(seat, slot) {
-            cards.push(c);
+        if state.zones.equip(seat, slot).is_some() {
+            count += 1;
         }
     }
-    cards
+    count
 }
 
 pub(crate) fn push_blade(state: &mut GameState, user: Seat, target: Seat) {
@@ -533,15 +499,6 @@ pub(crate) fn step_blade(state: &mut GameState) -> bool {
             );
             false
         }
-    }
-}
-
-pub(crate) fn blade_prompt() -> PromptKind {
-    PromptKind::ChooseTriggerSkill {
-        timing: Timing::CardUsing,
-        options: vec![crate::engine::triggers::trigger_skill_option(
-            SkillId::Blade,
-        )],
     }
 }
 
@@ -625,7 +582,7 @@ pub(crate) fn step_axe(state: &mut GameState) -> bool {
     };
     if !state.players[frame.user.index()].alive
         || !state.players[frame.target.index()].alive
-        || axe_eligible_cards(state, frame.user).len() < 2
+        || axe_eligible_card_count(state, frame.user) < 2
     {
         state.stack.pop();
         return false;
@@ -636,52 +593,6 @@ pub(crate) fn step_axe(state: &mut GameState) -> bool {
             state.open_decision(frame.user);
             true
         }
-    }
-}
-
-pub(crate) fn axe_prompt(state: &GameState, frame: &AxeFrame) -> PromptKind {
-    match frame.stage {
-        AxeStage::AskTrigger => PromptKind::ChooseTriggerSkill {
-            timing: Timing::CardUsing,
-            options: vec![crate::engine::triggers::trigger_skill_option(SkillId::Axe)],
-        },
-        AxeStage::SelectDiscard => {
-            let selectable_cards = axe_eligible_cards(state, frame.user);
-            let is_combinatorial = selectable_cards.len() >= 6;
-            PromptKind::SelectCards {
-                min_count: 2,
-                max_count: 2,
-                allow_pass: true,
-                selectable_cards,
-                reason: SelectCardsReason::AxeForceHit,
-                is_combinatorial,
-            }
-        }
-    }
-}
-
-pub(crate) fn axe_prompt_label(frame: &AxeFrame) -> &'static str {
-    match frame.stage {
-        AxeStage::AskTrigger => "ChooseTriggerSkill",
-        AxeStage::SelectDiscard => "SelectCards",
-    }
-}
-
-#[inline]
-pub(crate) fn is_axe_card_eligible(state: &GameState, seat: Seat, card_id: CardId) -> bool {
-    match state.zones.zone_of(card_id) {
-        Zone::Hand(s) => s == seat,
-        Zone::EquipmentZone(s, slot) => s == seat && slot != EquipSlot::Weapon,
-        _ => false,
-    }
-}
-
-pub(crate) fn eight_diagram_prompt() -> PromptKind {
-    PromptKind::ChooseTriggerSkill {
-        timing: Timing::CardUsing,
-        options: vec![crate::engine::triggers::trigger_skill_option(
-            SkillId::EightDiagram,
-        )],
     }
 }
 

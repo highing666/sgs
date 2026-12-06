@@ -11,7 +11,7 @@ use crate::engine::{
     push_trigger_window,
 };
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{ChooseZoneReason, PromptKind, RespondKind, SelectCardsReason};
+use crate::protocol::{ChooseZoneReason, RespondKind};
 use crate::queries::{ZoneFilter, seat_has_pickable_card};
 use crate::skills::Timing;
 use crate::state::{
@@ -689,62 +689,6 @@ pub(crate) fn step_pindian<S: EventSink>(state: &mut GameState, sink: &mut S) ->
             }
             false
         }
-    }
-}
-
-/// Build the `PromptKind` owned by the awaiting `SingleTrickFrame` (`FireAttack`).
-pub(crate) fn single_trick_prompt(
-    state: &GameState,
-    frame: &SingleTrickFrame,
-) -> Option<PromptKind> {
-    match frame.stage {
-        SingleTrickStage::FireAttackAwaitShow => Some(PromptKind::SelectCards {
-            min_count: 1,
-            max_count: 1,
-            allow_pass: false,
-            selectable_cards: state.zones.hand(frame.target).to_vec(),
-            reason: SelectCardsReason::FireAttackShow,
-            is_combinatorial: false,
-        }),
-        SingleTrickStage::FireAttackAwaitDiscard { shown_suit } => {
-            let selectable_cards: Vec<CardId> = state
-                .zones
-                .hand(frame.user)
-                .iter()
-                .copied()
-                .filter(|&c| card_def(c).suit == shown_suit)
-                .collect();
-            Some(PromptKind::SelectCards {
-                min_count: 1,
-                max_count: 1,
-                allow_pass: true,
-                selectable_cards,
-                reason: SelectCardsReason::FireAttackDiscard,
-                is_combinatorial: false,
-            })
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn single_trick_prompt_label(frame: &SingleTrickFrame) -> Option<&'static str> {
-    match frame.stage {
-        SingleTrickStage::FireAttackAwaitShow | SingleTrickStage::FireAttackAwaitDiscard { .. } => {
-            Some("SelectCards")
-        }
-        _ => None,
-    }
-}
-
-/// Build the `PromptKind::SelectCards` owned by the awaiting `PindianFrame`.
-pub(crate) fn pindian_prompt(state: &GameState, seat: Seat) -> PromptKind {
-    PromptKind::SelectCards {
-        min_count: 1,
-        max_count: 1,
-        allow_pass: false,
-        selectable_cards: state.zones.hand(seat).to_vec(),
-        reason: SelectCardsReason::Pindian,
-        is_combinatorial: false,
     }
 }
 

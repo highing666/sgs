@@ -11,7 +11,7 @@ use crate::engine::{
     FrameReturn, SLASH_CARD_KINDS, deliver_return_to_parent, push_trigger_window_for,
 };
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{PromptKind, RespondKind};
+use crate::protocol::RespondKind;
 use crate::skills::{SkillId, Timing};
 use crate::state::{
     BasicEffectFrame, BasicEffectKind, Frame, GameState, LordChainFrame, LordChainStage,
@@ -100,21 +100,6 @@ pub(crate) fn required_cards_slice(kind: RequestCardKind) -> &'static [CardKind]
     match kind {
         RequestCardKind::Slash => &SLASH_CARD_KINDS,
         RequestCardKind::Jink => &[CardKind::Jink],
-    }
-}
-
-/// Build the `PromptKind::RespondCard` owned by the awaiting `RequestCardFrame`.
-pub(crate) fn request_card_prompt(frame: &RequestCardFrame) -> PromptKind {
-    PromptKind::RespondCard {
-        respond_kind: frame.respond_kind,
-        required_cards: required_cards_slice(frame.card_kind).to_vec(),
-        min_count: 1,
-        max_count: 1,
-        allow_pass: true,
-        nullify_ctx: None,
-        dying_ctx: None,
-        source_seat: frame.source_seat,
-        target_seat: frame.target_seat,
     }
 }
 
@@ -273,15 +258,6 @@ pub(crate) fn step_lord_chain<S: EventSink>(state: &mut GameState, sink: &mut S)
             deliver_return_to_parent(state, FrameReturn::CardResponse(None), sink);
             false
         }
-    }
-}
-
-pub(crate) fn lord_chain_prompt(frame: &LordChainFrame) -> PromptKind {
-    PromptKind::ChooseTriggerSkill {
-        timing: Timing::CardUsing,
-        options: vec![crate::engine::triggers::trigger_skill_option(
-            frame.skill_id,
-        )],
     }
 }
 
