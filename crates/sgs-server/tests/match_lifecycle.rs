@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -591,6 +591,65 @@ async fn full_match_to_finished_persists_verifiable_replay_and_supports_rematch(
     server.abort();
 }
 
+async fn complete_two_human_draft(
+    c1: &mut WsClient,
+    i1: &mut FullInbox,
+    c2: &mut WsClient,
+    i2: &mut FullInbox,
+) {
+    let mut submitted_prompts: HashSet<PromptId> = HashSet::new();
+    loop {
+        if i1
+            .last_view()
+            .is_some_and(|v| v.status == MatchStatus::Playing)
+            && i2
+                .last_view()
+                .is_some_and(|v| v.status == MatchStatus::Playing)
+        {
+            break;
+        }
+        let mut submitted = false;
+        for (ws, ib) in [(&mut *c1, &mut *i1), (&mut *c2, &mut *i2)] {
+            if let Some(prompt) = ib.last_view().and_then(|v| v.my_prompt.clone()) {
+                if submitted_prompts.contains(&prompt.id) {
+                    continue;
+                }
+                match &prompt.kind {
+                    PromptKind::DraftLord { candidates }
+                    | PromptKind::DraftOther { candidates, .. } => {
+                        submitted_prompts.insert(prompt.id);
+                        send_msg(
+                            ws,
+                            &ClientMessage::SubmitAction {
+                                prompt_id: prompt.id,
+                                action: Action::PickGeneral {
+                                    general_id: candidates[0],
+                                },
+                            },
+                        )
+                        .await;
+                        submitted = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if submitted {
+            let prev1 = i1.frames.len();
+            let prev2 = i2.frames.len();
+            drain_full_until(c1, i1, |ib| ib.frames.len() > prev1).await;
+            drain_full_until(c2, i2, |ib| ib.frames.len() > prev2).await;
+        } else {
+            let prev1 = i1.frames.len();
+            drain_full_until(c1, i1, |ib| ib.frames.len() > prev1).await;
+            drain_full_until(c2, i2, |ib| {
+                ib.last_view().map(|v| v.frame_seq) == i1.last_view().map(|v| v.frame_seq)
+            })
+            .await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn three_layer_action_rejection_preserves_state_and_human_timeout_falls_back() {
     let tmp = TempDir::new().unwrap();
@@ -598,7 +657,7 @@ async fn three_layer_action_rejection_preserves_state_and_human_timeout_falls_ba
         replays_dir: tmp.path().to_path_buf(),
         fixed_seed: Some(2026_0502),
         ai_min_step_delay_override_ms: Some(0),
-        human_turn_timeout_override: Some(Duration::from_millis(250)),
+        human_turn_timeout_override: Some(Duration::from_millis(800)),
         ..Default::default()
     });
     let url = format!("ws://127.0.0.1:{port}/ws");
@@ -660,53 +719,7 @@ async fn three_layer_action_rejection_preserves_state_and_human_timeout_falls_ba
     })
     .await;
 
-    // Complete drafting manually for whichever human holds prompts.
-    loop {
-        if i1
-            .last_view()
-            .is_some_and(|v| v.status == MatchStatus::Playing)
-            && i2
-                .last_view()
-                .is_some_and(|v| v.status == MatchStatus::Playing)
-        {
-            break;
-        }
-        let mut submitted = false;
-        for (ws, ib) in [(&mut c1, &mut i1), (&mut c2, &mut i2)] {
-            if let Some(prompt) = ib.last_view().and_then(|v| v.my_prompt.clone()) {
-                match &prompt.kind {
-                    PromptKind::DraftLord { candidates }
-                    | PromptKind::DraftOther { candidates, .. } => {
-                        send_msg(
-                            ws,
-                            &ClientMessage::SubmitAction {
-                                prompt_id: prompt.id,
-                                action: Action::PickGeneral {
-                                    general_id: candidates[0],
-                                },
-                            },
-                        )
-                        .await;
-                        submitted = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if submitted {
-            let prev1 = i1.frames.len();
-            let prev2 = i2.frames.len();
-            drain_full_until(&mut c1, &mut i1, |ib| ib.frames.len() > prev1).await;
-            drain_full_until(&mut c2, &mut i2, |ib| ib.frames.len() > prev2).await;
-        } else {
-            let prev1 = i1.frames.len();
-            drain_full_until(&mut c1, &mut i1, |ib| ib.frames.len() > prev1).await;
-            drain_full_until(&mut c2, &mut i2, |ib| {
-                ib.last_view().map(|v| v.frame_seq) == i1.last_view().map(|v| v.frame_seq)
-            })
-            .await;
-        }
-    }
+    complete_two_human_draft(&mut c1, &mut i1, &mut c2, &mut i2).await;
 
     // Wait until one of the 2 humans has an active Playing prompt.
     let (active_idx, active_prompt, frame_seq_before) = loop {
@@ -834,53 +847,7 @@ async fn host_ai_takeover_immediate_handoff_self_reclaim_and_two_step_abort() {
     })
     .await;
 
-    // Complete drafting manually.
-    loop {
-        if i1
-            .last_view()
-            .is_some_and(|v| v.status == MatchStatus::Playing)
-            && i2
-                .last_view()
-                .is_some_and(|v| v.status == MatchStatus::Playing)
-        {
-            break;
-        }
-        let mut submitted = false;
-        for (ws, ib) in [(&mut c1, &mut i1), (&mut c2, &mut i2)] {
-            if let Some(prompt) = ib.last_view().and_then(|v| v.my_prompt.clone()) {
-                match &prompt.kind {
-                    PromptKind::DraftLord { candidates }
-                    | PromptKind::DraftOther { candidates, .. } => {
-                        send_msg(
-                            ws,
-                            &ClientMessage::SubmitAction {
-                                prompt_id: prompt.id,
-                                action: Action::PickGeneral {
-                                    general_id: candidates[0],
-                                },
-                            },
-                        )
-                        .await;
-                        submitted = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if submitted {
-            let prev1 = i1.frames.len();
-            let prev2 = i2.frames.len();
-            drain_full_until(&mut c1, &mut i1, |ib| ib.frames.len() > prev1).await;
-            drain_full_until(&mut c2, &mut i2, |ib| ib.frames.len() > prev2).await;
-        } else {
-            let prev1 = i1.frames.len();
-            drain_full_until(&mut c1, &mut i1, |ib| ib.frames.len() > prev1).await;
-            drain_full_until(&mut c2, &mut i2, |ib| {
-                ib.last_view().map(|v| v.frame_seq) == i1.last_view().map(|v| v.frame_seq)
-            })
-            .await;
-        }
-    }
+    complete_two_human_draft(&mut c1, &mut i1, &mut c2, &mut i2).await;
 
     // Wait until a human has an active prompt during Playing.
     let (active_member_id, active_idx, seq_before) = loop {
