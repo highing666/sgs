@@ -10,24 +10,50 @@ use axum::{Json, Router};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::protocol::{HealthResponse, PROTOCOL_VERSION};
+use crate::room::RoomHub;
 
 pub mod protocol;
+mod room;
 mod static_assets;
 mod ws;
 
-#[derive(Clone, Debug, Default)]
+pub use crate::room::generate_admin_passcode;
+
+#[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub web_dir: Option<PathBuf>,
+    pub replays_dir: PathBuf,
+    /// Optional fixed one-time admin host takeover passcode (for deterministic tests or CLI startup).
+    /// When `None`, a cryptographically random passcode is generated automatically.
+    pub admin_passcode: Option<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            web_dir: None,
+            replays_dir: PathBuf::from("replays"),
+            admin_passcode: None,
+        }
+    }
 }
 
 #[derive(Clone)]
-struct AppState {
+pub(crate) struct AppState {
     web_dir: Option<PathBuf>,
+    #[allow(dead_code)]
+    replays_dir: PathBuf,
+    hub: RoomHub,
 }
 
 pub fn build_router(config: ServerConfig) -> Router {
+    let passcode = config
+        .admin_passcode
+        .unwrap_or_else(generate_admin_passcode);
     let state = AppState {
         web_dir: config.web_dir,
+        replays_dir: config.replays_dir,
+        hub: RoomHub::new(passcode),
     };
 
     Router::new()
