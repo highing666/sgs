@@ -26,14 +26,18 @@ const GEN_JIE_GUOJIA: GeneralId = GeneralId(2);
 const GEN_CAOPI: GeneralId = GeneralId(6);
 const GEN_JIE_LIUBEI: GeneralId = GeneralId(8);
 const GEN_JIE_GUANYU: GeneralId = GeneralId(9);
+const GEN_JIE_ZHAOYUN: GeneralId = GeneralId(11);
 const GEN_ZHUGELIANG: GeneralId = GeneralId(13);
+const GEN_WOLONG_ZHUGE: GeneralId = GeneralId(15);
 const GEN_PANGTONG: GeneralId = GeneralId(16);
+const GEN_JIE_GANNING: GeneralId = GeneralId(18);
 const GEN_JIE_HUANGGAI: GeneralId = GeneralId(19);
 const GEN_JIE_DAQIAO: GeneralId = GeneralId(21);
 const GEN_JIE_LUXUN: GeneralId = GeneralId(22);
 const GEN_HUATUO: GeneralId = GeneralId(26);
 const GEN_JIE_LVBU: GeneralId = GeneralId(27);
 const GEN_JIE_DIAOCHAN: GeneralId = GeneralId(28);
+const GEN_YUANSHAO: GeneralId = GeneralId(29);
 const GEN_ZHANGJIAO: GeneralId = GeneralId(30);
 const GEN_JIAXU: GeneralId = GeneralId(31);
 
@@ -1642,5 +1646,766 @@ fn t2_compound_08_all_32_generals_instantiate_with_active_skills_and_bounded_leg
                 def.code
             );
         }
+    }
+}
+
+// =============================================================================
+// 9. Unified VIRTUAL_CONVERSIONS Public-Seam Regression Suite (#44)
+// =============================================================================
+
+#[test]
+fn t2_compound_09_virtual_conversions_use_active_skill_parity_and_rules() {
+    use sgs_core::{NoopSink, apply_action, current_prompt, step_until_decision};
+
+    // Helper: verify Action::UseCard and Action::UseActiveSkill produce identical state_hash()
+    // from the same PlayPhase snapshot!
+    let assert_play_conversion_parity =
+        |base_state: GameState,
+         skill_id: SkillId,
+         cards: Vec<CardId>,
+         targets: Vec<Seat>,
+         as_card: CardKind| {
+            let prompt = current_prompt(&base_state).expect("expected PlayPhase prompt");
+            assert_eq!(prompt.seat, Seat(0));
+            let use_card = Action::UseCard {
+                cards: cards.clone(),
+                targets: targets.clone(),
+                as_card: Some(as_card),
+                recast: false,
+                skill_id: Some(skill_id),
+            };
+            let use_active = Action::UseActiveSkill {
+                skill_id,
+                cards: cards.clone(),
+                targets: targets.clone(),
+                option: None,
+            };
+            validate_action(&base_state, &prompt, &use_card)
+                .unwrap_or_else(|e| panic!("{skill_id:?} UseCard should be valid: {e:?}"));
+            validate_action(&base_state, &prompt, &use_active)
+                .unwrap_or_else(|e| panic!("{skill_id:?} UseActiveSkill should be valid: {e:?}"));
+
+            // Option must be None for pure conversion UseActiveSkill
+            let bad_opt = Action::UseActiveSkill {
+                skill_id,
+                cards,
+                targets,
+                option: Some(0),
+            };
+            assert!(
+                matches!(
+                    validate_action(&base_state, &prompt, &bad_opt),
+                    Err(ActionError::InvalidSkillChoice(_))
+                ),
+                "{skill_id:?} UseActiveSkill must reject non-None option"
+            );
+
+            let mut s1 = base_state;
+            apply_action(&mut s1, use_card, &mut NoopSink).expect("apply UseCard");
+            let _ = step_until_decision(&mut s1, &mut NoopSink);
+
+            let mut s2 = base_state;
+            apply_action(&mut s2, use_active, &mut NoopSink).expect("apply UseActiveSkill");
+            let _ = step_until_decision(&mut s2, &mut NoopSink);
+
+            assert_eq!(
+                s1.state_hash(),
+                s2.state_hash(),
+                "{skill_id:?} UseCard and UseActiveSkill must produce identical state transitions"
+            );
+        };
+
+    // 1. Spear (2 Hand -> Slash)
+    {
+        let mut r = ScenarioBuilder::new(28201)
+            .seat_equip(Seat(0), CardSpec::kind(CardKind::Spear))
+            .seat_hand(
+                Seat(0),
+                &[
+                    CardSpec::with_suit(CardKind::Peach, Suit::Heart),
+                    CardSpec::with_suit(CardKind::Jink, Suit::Diamond),
+                ],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let _ = r.expect_prompt(Seat(0));
+        let hand = r.state().zones.hand(Seat(0)).to_vec();
+        assert_play_conversion_parity(
+            *r.state(),
+            SkillId::Spear,
+            hand,
+            vec![Seat(1)],
+            CardKind::Slash,
+        );
+    }
+
+    // 2. Wusheng (Red Hand or EquipmentZone -> Slash)
+    {
+        let mut r = ScenarioBuilder::new(28202)
+            .seat_general(Seat(0), GEN_JIE_GUANYU)
+            .seat_equip(Seat(0), CardSpec::kind(CardKind::Chitu)) // Heart Horse
+            .seat_hand(
+                Seat(0),
+                &[CardSpec::with_suit(CardKind::Jink, Suit::Diamond)],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let _ = r.expect_prompt(Seat(0));
+        let hand_card = r.state().zones.hand(Seat(0))[0];
+        let equip_card = r
+            .state()
+            .zones
+            .equip(Seat(0), EquipSlot::OffensiveHorse)
+            .unwrap();
+        assert_play_conversion_parity(
+            *r.state(),
+            SkillId::Wusheng,
+            vec![hand_card],
+            vec![Seat(1)],
+            CardKind::Slash,
+        );
+        assert_play_conversion_parity(
+            *r.state(),
+            SkillId::Wusheng,
+            vec![equip_card],
+            vec![Seat(1)],
+            CardKind::Slash,
+        );
+    }
+
+    // 3. Longdan (unambiguous Jink -> Slash in PlayPhase; Slash -> Jink rejected in PlayPhase)
+    {
+        let mut r = ScenarioBuilder::new(28203)
+            .seat_general(Seat(0), GEN_JIE_ZHAOYUN)
+            .seat_hand(
+                Seat(0),
+                &[
+                    CardSpec::with_suit(CardKind::Jink, Suit::Diamond),
+                    CardSpec::with_suit(CardKind::Slash, Suit::Spade),
+                ],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let _ = r.expect_prompt(Seat(0));
+        let jink = find_hand_card(r.state(), Seat(0), CardKind::Jink);
+        let slash = find_hand_card(r.state(), Seat(0), CardKind::Slash);
+        assert_play_conversion_parity(
+            *r.state(),
+            SkillId::Longdan,
+            vec![jink],
+            vec![Seat(1)],
+            CardKind::Slash,
+        );
+        let prompt = current_prompt(r.state()).unwrap();
+        assert!(
+            validate_action(
+                r.state(),
+                &prompt,
+                &Action::UseActiveSkill {
+                    skill_id: SkillId::Longdan,
+                    cards: vec![slash],
+                    targets: vec![Seat(1)],
+                    option: None,
+                }
+            )
+            .is_err(),
+            "Longdan in PlayPhase must reject Slash as input (only Jink->Slash is PlayPhase)"
+        );
+    }
+
+    // 4. Huoji (Red Hand -> FireAttack)
+    {
+        let mut r = ScenarioBuilder::new(28204)
+            .seat_general(Seat(0), GEN_WOLONG_ZHUGE)
+            .seat_hand(
+                Seat(0),
+                &[CardSpec::with_suit(CardKind::Peach, Suit::Heart)],
+            )
+            .seat_hand(
+                Seat(1),
+                &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let _ = r.expect_prompt(Seat(0));
+        let red_card = r.state().zones.hand(Seat(0))[0];
+        assert_play_conversion_parity(
+            *r.state(),
+            SkillId::Huoji,
+            vec![red_card],
+            vec![Seat(1)],
+            CardKind::FireAttack,
+        );
+    }
+
+    // 5. Lianhuan (Club Hand -> IronChain 1 & 2 targets via UseActiveSkill + Recast via UseCard)
+    {
+        let mut r = ScenarioBuilder::new(28205)
+            .seat_general(Seat(0), GEN_PANGTONG)
+            .seat_hand(Seat(0), &[CardSpec::with_suit(CardKind::Slash, Suit::Club)])
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let _ = r.expect_prompt(Seat(0));
+        let club = r.state().zones.hand(Seat(0))[0];
+        assert_play_conversion_parity(
+            *r.state(),
+            SkillId::Lianhuan,
+            vec![club],
+            vec![Seat(1), Seat(2)],
+            CardKind::IronChain,
+        );
+
+        // Verify legal_actions includes both Recast and 2-target IronChain
+        let prompt = r.expect_prompt(Seat(0));
+        let mut actions = Vec::new();
+        legal_actions(r.state(), &prompt, &mut actions);
+        assert!(actions.contains(&Action::UseCard {
+            cards: vec![club],
+            targets: vec![],
+            as_card: Some(CardKind::IronChain),
+            recast: true,
+            skill_id: Some(SkillId::Lianhuan),
+        }));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::UseCard {
+                skill_id: Some(SkillId::Lianhuan),
+                recast: false,
+                targets,
+                ..
+            } if targets.len() == 2
+        )));
+
+        // Apply Lianhuan Recast: discards Club card and draws 1 without chaining anyone!
+        r.act(
+            Seat(0),
+            Action::UseCard {
+                cards: vec![club],
+                targets: vec![],
+                as_card: Some(CardKind::IronChain),
+                recast: true,
+                skill_id: Some(SkillId::Lianhuan),
+            },
+        );
+        let _ = r.expect_prompt(Seat(0));
+        assert_eq!(r.state().zones.zone_of(club), Zone::DiscardPile);
+        assert_eq!(r.state().zones.hand(Seat(0)).len(), 1);
+        assert!(!r.state().players[1].chained);
+    }
+
+    // 6. Qixi (Black Hand or EquipmentZone -> Dismantlement)
+    {
+        let mut r = ScenarioBuilder::new(28206)
+            .seat_general(Seat(0), GEN_JIE_GANNING)
+            .seat_equip(Seat(0), CardSpec::kind(CardKind::QinggangSword)) // Spade Weapon
+            .seat_hand(Seat(0), &[CardSpec::with_suit(CardKind::Slash, Suit::Club)])
+            .seat_hand(
+                Seat(1),
+                &[CardSpec::with_suit(CardKind::Peach, Suit::Heart)],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let _ = r.expect_prompt(Seat(0));
+        let black_hand = r.state().zones.hand(Seat(0))[0];
+        let black_equip = r.state().zones.equip(Seat(0), EquipSlot::Weapon).unwrap();
+        assert_play_conversion_parity(
+            *r.state(),
+            SkillId::Qixi,
+            vec![black_hand],
+            vec![Seat(1)],
+            CardKind::Dismantlement,
+        );
+        assert_play_conversion_parity(
+            *r.state(),
+            SkillId::Qixi,
+            vec![black_equip],
+            vec![Seat(1)],
+            CardKind::Dismantlement,
+        );
+    }
+
+    // 7. Luanji (2 same-suit Hand -> ArcheryAttack; mixed-suit pair rejected on both UseCard & UseActiveSkill)
+    {
+        let mut r = ScenarioBuilder::new(28207)
+            .seat_general(Seat(0), GEN_YUANSHAO)
+            .seat_hand(
+                Seat(0),
+                &[
+                    CardSpec::with_suit(CardKind::Slash, Suit::Heart),
+                    CardSpec::with_suit(CardKind::Peach, Suit::Heart),
+                    CardSpec::with_suit(CardKind::Jink, Suit::Diamond),
+                ],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let _ = r.expect_prompt(Seat(0));
+        let h1 = find_hand_card_suit(r.state(), Seat(0), CardKind::Slash, Suit::Heart);
+        let h2 = find_hand_card_suit(r.state(), Seat(0), CardKind::Peach, Suit::Heart);
+        let d1 = find_hand_card_suit(r.state(), Seat(0), CardKind::Jink, Suit::Diamond);
+        assert_play_conversion_parity(
+            *r.state(),
+            SkillId::Luanji,
+            vec![h1, h2],
+            vec![],
+            CardKind::ArcheryAttack,
+        );
+        let prompt = current_prompt(r.state()).unwrap();
+        for bad in [
+            Action::UseCard {
+                cards: vec![h1, d1],
+                targets: vec![],
+                as_card: Some(CardKind::ArcheryAttack),
+                recast: false,
+                skill_id: Some(SkillId::Luanji),
+            },
+            Action::UseActiveSkill {
+                skill_id: SkillId::Luanji,
+                cards: vec![h1, d1],
+                targets: vec![],
+                option: None,
+            },
+        ] {
+            assert!(
+                matches!(
+                    validate_action(r.state(), &prompt, &bad),
+                    Err(ActionError::InvalidCardSelection(_))
+                ),
+                "Luanji must reject mixed-suit pair: {bad:?}"
+            );
+        }
+    }
+
+    // 8. Jijiu outside-own-Turn restriction:
+    //    (a) Own turn: Hua Tuo takes self-FireAttack damage to 0 HP -> Dying -> Jijiu MUST be rejected!
+    //    (b) Other's turn: Seat(0) Slashes 1-HP Hua Tuo -> Dying -> Jijiu with Red Equip succeeds!
+    {
+        let mut r_own = ScenarioBuilder::new(28208)
+            .seat_general(Seat(0), GEN_HUATUO)
+            .seat_hp(Seat(0), 1, 3)
+            .seat_equip(Seat(0), CardSpec::kind(CardKind::Chitu)) // Red equip
+            .seat_hand(
+                Seat(0),
+                &[
+                    CardSpec::kind(CardKind::FireAttack),
+                    CardSpec::with_suit(CardKind::Jink, Suit::Diamond),
+                ],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let fa = find_hand_card(r_own.state(), Seat(0), CardKind::FireAttack);
+        let jink = find_hand_card(r_own.state(), Seat(0), CardKind::Jink);
+        let chitu = r_own
+            .state()
+            .zones
+            .equip(Seat(0), EquipSlot::OffensiveHorse)
+            .unwrap();
+        r_own.act(
+            Seat(0),
+            Action::UseCard {
+                cards: vec![fa],
+                targets: vec![Seat(0)],
+                as_card: None,
+                recast: false,
+                skill_id: None,
+            },
+        );
+        let p_show = r_own.pass_until(|p| {
+            p.seat == Seat(0)
+                && matches!(
+                    p.kind,
+                    PromptKind::SelectCards {
+                        reason: SelectCardsReason::FireAttackShow,
+                        ..
+                    }
+                )
+        });
+        assert_eq!(p_show.seat, Seat(0));
+        r_own.act(Seat(0), Action::ConfirmCards { cards: vec![jink] });
+        r_own.act(Seat(0), Action::ConfirmCards { cards: vec![jink] }); // self-damage -> Dying!
+        let p_dying = r_own.expect_prompt(Seat(0));
+        assert!(matches!(p_dying.kind, PromptKind::RespondCard { .. }));
+        assert!(
+            matches!(
+                validate_action(
+                    r_own.state(),
+                    &p_dying,
+                    &Action::SubmitResponse {
+                        cards: vec![chitu],
+                        as_card: Some(CardKind::Peach),
+                        skill_id: Some(SkillId::Jijiu),
+                    }
+                ),
+                Err(ActionError::InvalidSkillChoice(SkillId::Jijiu))
+            ),
+            "Jijiu must be rejected during Hua Tuo's own Turn"
+        );
+        let mut actions = Vec::new();
+        legal_actions(r_own.state(), &p_dying, &mut actions);
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                Action::SubmitResponse {
+                    skill_id: Some(SkillId::Jijiu),
+                    ..
+                }
+            )),
+            "Jijiu must not be enumerated during Hua Tuo's own Turn"
+        );
+
+        // Outside own turn: Seat(0) Slashes 1-HP Hua Tuo (Seat 1) -> Hua Tuo rescues with Red Equip!
+        let mut r_other = ScenarioBuilder::new(28209)
+            .seat_general(Seat(1), GEN_HUATUO)
+            .seat_hp(Seat(1), 1, 3)
+            .seat_equip(Seat(1), CardSpec::kind(CardKind::Chitu)) // Red equip
+            .seat_hand(
+                Seat(0),
+                &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let slash = find_hand_card(r_other.state(), Seat(0), CardKind::Slash);
+        let chitu = r_other
+            .state()
+            .zones
+            .equip(Seat(1), EquipSlot::OffensiveHorse)
+            .unwrap();
+        r_other.act(
+            Seat(0),
+            Action::UseCard {
+                cards: vec![slash],
+                targets: vec![Seat(1)],
+                as_card: None,
+                recast: false,
+                skill_id: None,
+            },
+        );
+        let p_dying = r_other.pass_until(|p| {
+            p.seat == Seat(1)
+                && matches!(
+                    p.kind,
+                    PromptKind::RespondCard {
+                        dying_ctx: Some(_),
+                        ..
+                    }
+                )
+        });
+        assert!(matches!(p_dying.kind, PromptKind::RespondCard { .. }));
+        r_other.act(
+            Seat(1),
+            Action::SubmitResponse {
+                cards: vec![chitu],
+                as_card: Some(CardKind::Peach),
+                skill_id: Some(SkillId::Jijiu),
+            },
+        );
+        let _ = r_other.expect_prompt(Seat(0));
+        assert_eq!(r_other.state().players[1].hp, 1);
+        assert_eq!(r_other.state().zones.zone_of(chitu), Zone::DiscardPile);
+    }
+
+    // 9. Guose dual-mode + thin UseCard Indulgence bridge preserved intact
+    {
+        let mut r_use = ScenarioBuilder::new(28210)
+            .seat_general(Seat(0), GEN_JIE_DAQIAO)
+            .seat_hand(
+                Seat(0),
+                &[CardSpec::with_suit(CardKind::Jink, Suit::Diamond)],
+            )
+            .seat_judge(Seat(2), CardSpec::kind(CardKind::Indulgence), None)
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let diamond = r_use.state().zones.hand(Seat(0))[0];
+        let mut r_mode1 = ScenarioBuilder::new(28210)
+            .seat_general(Seat(0), GEN_JIE_DAQIAO)
+            .seat_hand(
+                Seat(0),
+                &[CardSpec::with_suit(CardKind::Jink, Suit::Diamond)],
+            )
+            .seat_judge(Seat(2), CardSpec::kind(CardKind::Indulgence), None)
+            .start_at(Seat(0), Phase::Play)
+            .build();
+
+        // Thin UseCard bridge -> Mode 0 Indulgence + Draw 1
+        r_use.act(
+            Seat(0),
+            Action::UseCard {
+                cards: vec![diamond],
+                targets: vec![Seat(1)],
+                as_card: Some(CardKind::Indulgence),
+                recast: false,
+                skill_id: Some(SkillId::Guose),
+            },
+        );
+        let _ = r_use.expect_prompt(Seat(0));
+        assert_eq!(r_use.state().zones.judge_zone(Seat(1)).len(), 1);
+        assert_eq!(r_use.state().zones.hand(Seat(0)).len(), 1); // drew 1
+
+        // Active-skill Mode 1 -> discards Seat(2)'s Indulgence + Draw 1
+        r_mode1.act(
+            Seat(0),
+            Action::UseActiveSkill {
+                skill_id: SkillId::Guose,
+                cards: vec![diamond],
+                targets: vec![Seat(2)],
+                option: Some(1),
+            },
+        );
+        let _ = r_mode1.expect_prompt(Seat(0));
+        assert!(r_mode1.state().zones.judge_zone(Seat(2)).is_empty());
+        assert_eq!(r_mode1.state().zones.hand(Seat(0)).len(), 1); // drew 1
+    }
+}
+
+#[test]
+fn t2_compound_10_virtual_conversions_yijue_hand_ban_blocks_hand_allows_equip() {
+    use sgs_core::{NoopSink, apply_action, current_prompt, step_until_decision};
+
+    // Part A: Live Yijue (Black) from 界关羽 (Seat 0) onto Seat(1) equipped with Spear + 2 Hand cards.
+    // Equipment skill Spear is NOT sealed by Yijue's Skill Seal, yet Yijue's Hand-ban MUST block
+    // Spear's 2-Hand-card conversion during a Duel!
+    let mut r_yijue = ScenarioBuilder::new(28220)
+        .seat_general(Seat(0), GEN_JIE_GUANYU)
+        .seat_equip(Seat(1), CardSpec::kind(CardKind::Spear))
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::with_suit(CardKind::Peach, Suit::Heart), // Yijue discard cost
+                CardSpec::with_suit(CardKind::Duel, Suit::Spade),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::with_suit(CardKind::Dismantlement, Suit::Spade), // Black card shown to Yijue
+                CardSpec::with_suit(CardKind::Peach, Suit::Heart),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let yijue_cost = find_hand_card(r_yijue.state(), Seat(0), CardKind::Peach);
+    let duel = find_hand_card(r_yijue.state(), Seat(0), CardKind::Duel);
+    let s1_cards = r_yijue.state().zones.hand(Seat(1)).to_vec();
+    let s1_black = find_hand_card(r_yijue.state(), Seat(1), CardKind::Dismantlement);
+
+    r_yijue.act(
+        Seat(0),
+        Action::UseActiveSkill {
+            skill_id: SkillId::Yijue,
+            cards: vec![yijue_cost],
+            targets: vec![Seat(1)],
+            option: None,
+        },
+    );
+    r_yijue.act(
+        Seat(1),
+        Action::ConfirmCards {
+            cards: vec![s1_black],
+        },
+    );
+    assert!(r_yijue.state().players[1].hand_cards_banned_until_turn_end);
+
+    r_yijue.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![duel],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let p_duel = r_yijue.pass_until(|p| {
+        p.seat == Seat(1)
+            && matches!(
+                p.kind,
+                PromptKind::RespondCard {
+                    nullify_ctx: None,
+                    ..
+                }
+            )
+    });
+    assert!(
+        matches!(
+            validate_action(
+                r_yijue.state(),
+                &p_duel,
+                &Action::SubmitResponse {
+                    cards: s1_cards,
+                    as_card: Some(CardKind::Slash),
+                    skill_id: Some(SkillId::Spear),
+                }
+            ),
+            Err(ActionError::InvalidCardSelection(_))
+        ),
+        "Yijue Hand-ban must block Spear Hand conversion even though Equipment skills are unsealed"
+    );
+
+    // Part B: Hand-ban (without Skill Seal) blocks Hand conversions while ALLOWING EquipmentZone
+    // conversions for HandOrEquip skills (Wusheng, Qixi, Jijiu)!
+    // B1: Wusheng (Red Hand blocked, Red EquipmentZone allowed)
+    {
+        let mut r = ScenarioBuilder::new(28221)
+            .seat_general(Seat(0), GEN_JIE_GUANYU)
+            .seat_equip(Seat(0), CardSpec::kind(CardKind::Chitu)) // Heart equip
+            .seat_hand(
+                Seat(0),
+                &[CardSpec::with_suit(CardKind::Jink, Suit::Diamond)],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let _ = r.expect_prompt(Seat(0));
+        let mut st = *r.state();
+        st.players[0].hand_cards_banned_until_turn_end = true;
+        let hand_red = st.zones.hand(Seat(0))[0];
+        let equip_red = st.zones.equip(Seat(0), EquipSlot::OffensiveHorse).unwrap();
+        let prompt = current_prompt(&st).unwrap();
+
+        assert!(
+            matches!(
+                validate_action(
+                    &st,
+                    &prompt,
+                    &Action::UseCard {
+                        cards: vec![hand_red],
+                        targets: vec![Seat(1)],
+                        as_card: Some(CardKind::Slash),
+                        recast: false,
+                        skill_id: Some(SkillId::Wusheng),
+                    }
+                ),
+                Err(ActionError::InvalidCardSelection(_))
+            ),
+            "Wusheng must reject Hand card under Hand-ban"
+        );
+        let equip_action = Action::UseActiveSkill {
+            skill_id: SkillId::Wusheng,
+            cards: vec![equip_red],
+            targets: vec![Seat(1)],
+            option: None,
+        };
+        validate_action(&st, &prompt, &equip_action)
+            .expect("Wusheng must allow Red EquipmentZone card under Hand-ban");
+        apply_action(&mut st, equip_action, &mut NoopSink).expect("apply Wusheng equip");
+        let _ = step_until_decision(&mut st, &mut NoopSink);
+        assert_eq!(st.zones.zone_of(equip_red), Zone::ProcessingZone);
+    }
+
+    // B2: Qixi (Black Hand blocked, Black EquipmentZone allowed)
+    {
+        let mut r = ScenarioBuilder::new(28222)
+            .seat_general(Seat(0), GEN_JIE_GANNING)
+            .seat_equip(Seat(0), CardSpec::kind(CardKind::QinggangSword)) // Spade equip
+            .seat_hand(Seat(0), &[CardSpec::with_suit(CardKind::Slash, Suit::Club)])
+            .seat_hand(
+                Seat(1),
+                &[CardSpec::with_suit(CardKind::Peach, Suit::Heart)],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let _ = r.expect_prompt(Seat(0));
+        let mut st = *r.state();
+        st.players[0].hand_cards_banned_until_turn_end = true;
+        let hand_blk = st.zones.hand(Seat(0))[0];
+        let equip_blk = st.zones.equip(Seat(0), EquipSlot::Weapon).unwrap();
+        let prompt = current_prompt(&st).unwrap();
+
+        assert!(
+            matches!(
+                validate_action(
+                    &st,
+                    &prompt,
+                    &Action::UseCard {
+                        cards: vec![hand_blk],
+                        targets: vec![Seat(1)],
+                        as_card: Some(CardKind::Dismantlement),
+                        recast: false,
+                        skill_id: Some(SkillId::Qixi),
+                    }
+                ),
+                Err(ActionError::InvalidCardSelection(_))
+            ),
+            "Qixi must reject Hand card under Hand-ban"
+        );
+        validate_action(
+            &st,
+            &prompt,
+            &Action::UseActiveSkill {
+                skill_id: SkillId::Qixi,
+                cards: vec![equip_blk],
+                targets: vec![Seat(1)],
+                option: None,
+            },
+        )
+        .expect("Qixi must allow Black EquipmentZone card under Hand-ban");
+    }
+
+    // B3: Jijiu outside own turn (Red Hand blocked, Red EquipmentZone allowed under Hand-ban)
+    {
+        let mut r = ScenarioBuilder::new(28223)
+            .seat_general(Seat(1), GEN_HUATUO)
+            .seat_hp(Seat(1), 1, 3)
+            .seat_equip(Seat(1), CardSpec::kind(CardKind::Chitu)) // Red equip
+            .seat_hand(
+                Seat(1),
+                &[CardSpec::with_suit(CardKind::Slash, Suit::Heart)],
+            )
+            .seat_hand(
+                Seat(0),
+                &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+            )
+            .start_at(Seat(0), Phase::Play)
+            .build();
+        let slash = find_hand_card(r.state(), Seat(0), CardKind::Slash);
+        r.act(
+            Seat(0),
+            Action::UseCard {
+                cards: vec![slash],
+                targets: vec![Seat(1)],
+                as_card: None,
+                recast: false,
+                skill_id: None,
+            },
+        );
+        let _ = r.pass_until(|p| {
+            p.seat == Seat(1)
+                && matches!(
+                    p.kind,
+                    PromptKind::RespondCard {
+                        dying_ctx: Some(_),
+                        ..
+                    }
+                )
+        });
+        let mut st = *r.state();
+        st.players[1].hand_cards_banned_until_turn_end = true;
+        let hand_red = st.zones.hand(Seat(1))[0];
+        let equip_red = st.zones.equip(Seat(1), EquipSlot::OffensiveHorse).unwrap();
+        let prompt = current_prompt(&st).unwrap();
+
+        assert!(
+            matches!(
+                validate_action(
+                    &st,
+                    &prompt,
+                    &Action::SubmitResponse {
+                        cards: vec![hand_red],
+                        as_card: Some(CardKind::Peach),
+                        skill_id: Some(SkillId::Jijiu),
+                    }
+                ),
+                Err(ActionError::InvalidCardSelection(_))
+            ),
+            "Jijiu must reject Red Hand card under Hand-ban"
+        );
+        let equip_rescue = Action::SubmitResponse {
+            cards: vec![equip_red],
+            as_card: Some(CardKind::Peach),
+            skill_id: Some(SkillId::Jijiu),
+        };
+        validate_action(&st, &prompt, &equip_rescue)
+            .expect("Jijiu must allow Red EquipmentZone card under Hand-ban");
+        apply_action(&mut st, equip_rescue, &mut NoopSink).expect("apply Jijiu equip rescue");
+        let _ = step_until_decision(&mut st, &mut NoopSink);
+        assert_eq!(st.players[1].hp, 1);
     }
 }

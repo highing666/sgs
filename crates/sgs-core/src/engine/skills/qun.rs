@@ -14,7 +14,6 @@ use crate::engine::skills::{
     mark_phase_once_used, push_skill_action, seat_has_active_skill, slash_limit_modifier,
     subject_basic_effect_frame, subject_damage_frame, subject_judge_frame, subject_phase_frame,
 };
-use crate::engine::tricks_multi;
 use crate::engine::{ChooseZoneRequest, FrameReturn, push_choose_zone_card};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
@@ -91,30 +90,8 @@ fn liyu_duel_eligible_targets(state: &GameState, owner: Seat, injured: Seat) -> 
 }
 
 // =============================================================================
-// 1. 标华佗: 【急救】(Jijiu) & 【青囊】(Qingnang)
+// 1. 标华佗: 【青囊】(Qingnang) (【急救】 registered in VIRTUAL_CONVERSIONS)
 // =============================================================================
-
-#[inline]
-fn is_jijiu_card_eligible(state: &GameState, seat: Seat, card_id: CardId) -> bool {
-    let zone_ok = match state.zones.zone_of(card_id) {
-        Zone::Hand(s) => s == seat && !state.players[seat.index()].hand_cards_banned_until_turn_end,
-        Zone::EquipmentZone(s, _) => s == seat,
-        _ => false,
-    };
-    zone_ok && card_def(card_id).suit.color() == CardColor::Red
-}
-
-fn can_use_jijiu_now(
-    state: &GameState,
-    seat: Seat,
-    respond_kind: RespondKind,
-    required_cards: &[CardKind],
-) -> bool {
-    respond_kind == RespondKind::Use
-        && required_cards.contains(&CardKind::Peach)
-        && state.active_turn_seat != seat
-        && seat_has_active_skill(state, seat, SkillId::Jijiu)
-}
 
 fn can_use_qingnang(state: &GameState, seat: Seat) -> bool {
     seat_has_active_skill(state, seat, SkillId::Qingnang)
@@ -346,294 +323,6 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     }
 }
 
-fn luanji_play_has_target(state: &GameState, actor: Seat, play: &CardPlay) -> bool {
-    alive_seats_in_order(state, actor.next())
-        .iter()
-        .copied()
-        .any(|t| is_valid_card_target(state, actor, play, t))
-}
-
-fn can_use_luanji(state: &GameState, seat: Seat) -> bool {
-    if !seat_has_active_skill(state, seat, SkillId::Luanji)
-        || state.players[seat.index()].hand_cards_banned_until_turn_end
-    {
-        return false;
-    }
-    let mut suit_first: [Option<CardId>; 4] = [None; 4];
-    for &c in state.zones.hand(seat) {
-        let idx = card_def(c).suit as usize;
-        if let Some(first) = suit_first[idx] {
-            let play =
-                CardPlay::from_virtual(CardKind::ArcheryAttack, &[first, c], Some(SkillId::Luanji));
-            if luanji_play_has_target(state, seat, &play) {
-                return true;
-            }
-        } else {
-            suit_first[idx] = Some(c);
-        }
-    }
-    false
-}
-
-pub(crate) fn collect_conversion_hints(
-    state: &GameState,
-    seat: Seat,
-    hints: &mut Vec<UsableSkillHint>,
-) {
-    if can_use_luanji(state, seat) {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Luanji,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_conversion_use(
-    state: &GameState,
-    actor: Seat,
-    skill_id: SkillId,
-    cards: &[CardId],
-    targets: &[Seat],
-    as_card: Option<CardKind>,
-    recast: bool,
-) -> Option<Result<(), ActionError>> {
-    if skill_id != SkillId::Luanji {
-        return None;
-    }
-    if !seat_has_active_skill(state, actor, SkillId::Luanji) {
-        return Some(Err(ActionError::InvalidSkillChoice(SkillId::Luanji)));
-    }
-    if state.players[actor.index()].hand_cards_banned_until_turn_end {
-        return Some(Err(ActionError::InvalidCardSelection(
-            "hand cards are banned until TurnEnd".into(),
-        )));
-    }
-    if recast {
-        return Some(Err(ActionError::InvalidCardSelection(
-            "Luanji cannot be combined with recast".into(),
-        )));
-    }
-    if let Some(k) = as_card
-        && k != CardKind::ArcheryAttack
-    {
-        return Some(Err(ActionError::InvalidCardSelection(format!(
-            "Luanji only converts into ArcheryAttack, got {k:?}"
-        ))));
-    }
-    if !targets.is_empty() {
-        return Some(Err(ActionError::InvalidTargetSelection(
-            "Luanji ArcheryAttack automatically determines targets".into(),
-        )));
-    }
-    if cards.len() != 2 {
-        return Some(Err(ActionError::CardCountOutOfRange {
-            min: 2,
-            max: 2,
-            actual: cards.len() as u8,
-        }));
-    }
-    if cards[0] == cards[1] {
-        return Some(Err(ActionError::DuplicateCard(cards[0])));
-    }
-    for &c in cards {
-        if state.zones.zone_of(c) != Zone::Hand(actor) {
-            return Some(Err(ActionError::InvalidCardSelection(format!(
-                "Luanji requires Hand cards, got {c:?}"
-            ))));
-        }
-    }
-    if card_def(cards[0]).suit != card_def(cards[1]).suit {
-        return Some(Err(ActionError::InvalidCardSelection(
-            "Luanji requires 2 Hand cards of the same suit".into(),
-        )));
-    }
-    let play = CardPlay::from_virtual(CardKind::ArcheryAttack, cards, Some(SkillId::Luanji));
-    if !luanji_play_has_target(state, actor, &play) {
-        return Some(Err(ActionError::InvalidTargetSelection(
-            "no valid targets for Luanji ArcheryAttack".into(),
-        )));
-    }
-    Some(Ok(()))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_conversion_use<S: EventSink>(
-    state: &mut GameState,
-    actor: Seat,
-    skill_id: SkillId,
-    cards: &[CardId],
-    targets: &[Seat],
-    _recast: bool,
-    sink: &mut S,
-) -> bool {
-    if skill_id != SkillId::Luanji {
-        return false;
-    }
-    sink.emit(GameEvent::SkillTriggered {
-        seat: actor,
-        skill_id: SkillId::Luanji,
-        timing: Timing::CardUsing,
-    });
-    let play = CardPlay::from_virtual(CardKind::ArcheryAttack, cards, Some(SkillId::Luanji));
-    tricks_multi::apply_play_phase_multi_trick(state, actor, play, targets, sink);
-    true
-}
-
-pub(crate) fn enumerate_conversion_play(state: &GameState, seat: Seat, out: &mut Vec<Action>) {
-    if !seat_has_active_skill(state, seat, SkillId::Luanji)
-        || state.players[seat.index()].hand_cards_banned_until_turn_end
-    {
-        return;
-    }
-    let hand = state.zones.hand(seat);
-    let mut by_suit: [Vec<CardId>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for &c in hand {
-        let idx = match card_def(c).suit {
-            Suit::Spade => 0,
-            Suit::Heart => 1,
-            Suit::Club => 2,
-            Suit::Diamond => 3,
-        };
-        by_suit[idx].push(c);
-    }
-
-    let mut added = 0usize;
-    let cap = 16usize;
-
-    // Pass 1: emit 1 canonical representative pair from each eligible suit so both Black & Red
-    // Luanji colors are always represented within the bounded budget.
-    let mut suit_legal = [false; 4];
-    for s_idx in 0..4 {
-        if by_suit[s_idx].len() < 2 {
-            continue;
-        }
-        let c0 = by_suit[s_idx][0];
-        let c1 = by_suit[s_idx][1];
-        let play =
-            CardPlay::from_virtual(CardKind::ArcheryAttack, &[c0, c1], Some(SkillId::Luanji));
-        if luanji_play_has_target(state, seat, &play) {
-            suit_legal[s_idx] = true;
-            out.push(Action::UseCard {
-                cards: vec![c0, c1],
-                targets: Vec::new(),
-                as_card: Some(CardKind::ArcheryAttack),
-                recast: false,
-                skill_id: Some(SkillId::Luanji),
-            });
-            added += 1;
-        }
-    }
-
-    // Pass 2: fill additional deterministic pairs up to `cap`.
-    'fill: for s_idx in 0..4 {
-        if !suit_legal[s_idx] {
-            continue;
-        }
-        let cards = &by_suit[s_idx];
-        for i in 0..cards.len() {
-            for j in (i + 1)..cards.len() {
-                if i == 0 && j == 1 {
-                    continue;
-                }
-                if added >= cap {
-                    break 'fill;
-                }
-                out.push(Action::UseCard {
-                    cards: vec![cards[i], cards[j]],
-                    targets: Vec::new(),
-                    as_card: Some(CardKind::ArcheryAttack),
-                    recast: false,
-                    skill_id: Some(SkillId::Luanji),
-                });
-                added += 1;
-            }
-        }
-    }
-}
-
-pub(crate) fn validate_conversion_response(
-    state: &GameState,
-    seat: Seat,
-    skill_id: SkillId,
-    respond_kind: RespondKind,
-    required_cards: &[CardKind],
-    cards: &[CardId],
-    as_card: Option<CardKind>,
-) -> Option<Result<(), ActionError>> {
-    if skill_id != SkillId::Jijiu {
-        return None;
-    }
-    if !can_use_jijiu_now(state, seat, respond_kind, required_cards) {
-        return Some(Err(ActionError::InvalidSkillChoice(SkillId::Jijiu)));
-    }
-    if let Some(k) = as_card
-        && k != CardKind::Peach
-    {
-        return Some(Err(ActionError::InvalidCardSelection(format!(
-            "Jijiu only converts into Peach, got {k:?}"
-        ))));
-    }
-    if cards.len() != 1 {
-        return Some(Err(ActionError::CardCountOutOfRange {
-            min: 1,
-            max: 1,
-            actual: cards.len() as u8,
-        }));
-    }
-    if !is_jijiu_card_eligible(state, seat, cards[0]) {
-        return Some(Err(ActionError::InvalidCardSelection(format!(
-            "Jijiu requires a Red Hand or EquipmentZone card, got {:?}",
-            cards[0]
-        ))));
-    }
-    Some(Ok(()))
-}
-
-pub(crate) fn enumerate_conversion_response(
-    state: &GameState,
-    seat: Seat,
-    respond_kind: RespondKind,
-    required_cards: &[CardKind],
-    out: &mut Vec<Action>,
-) {
-    if !can_use_jijiu_now(state, seat, respond_kind, required_cards) {
-        return;
-    }
-    let mut added = 0usize;
-    if !state.players[seat.index()].hand_cards_banned_until_turn_end {
-        for &c in state.zones.hand(seat) {
-            if card_def(c).suit.color() == CardColor::Red {
-                out.push(Action::SubmitResponse {
-                    cards: vec![c],
-                    as_card: Some(CardKind::Peach),
-                    skill_id: Some(SkillId::Jijiu),
-                });
-                added += 1;
-                if added >= 16 {
-                    return;
-                }
-            }
-        }
-    }
-    for slot in EquipSlot::ALL {
-        if let Some(c) = state.zones.equip(seat, slot)
-            && card_def(c).suit.color() == CardColor::Red
-        {
-            out.push(Action::SubmitResponse {
-                cards: vec![c],
-                as_card: Some(CardKind::Peach),
-                skill_id: Some(SkillId::Jijiu),
-            });
-            added += 1;
-            if added >= 16 {
-                return;
-            }
-        }
-    }
-}
-
 pub(crate) fn collect_active_skill_hints(
     state: &GameState,
     seat: Seat,
@@ -748,20 +437,6 @@ pub(crate) fn validate_active_skill(
                 ))));
             }
             Some(Ok(()))
-        }
-        SkillId::Luanji => {
-            if option.is_some() {
-                return Some(Err(ActionError::InvalidSkillChoice(SkillId::Luanji)));
-            }
-            validate_conversion_use(
-                state,
-                actor,
-                SkillId::Luanji,
-                cards,
-                targets,
-                Some(CardKind::ArcheryAttack),
-                false,
-            )
         }
         SkillId::Huangtian => {
             if option.is_some() {
@@ -880,9 +555,6 @@ pub(crate) fn apply_active_skill<S: EventSink>(
                 Some(actor),
             );
             true
-        }
-        SkillId::Luanji => {
-            apply_conversion_use(state, actor, SkillId::Luanji, cards, targets, false, sink)
         }
         SkillId::Huangtian => {
             let Some(lord) = huangtian_lord_target(state, actor) else {
