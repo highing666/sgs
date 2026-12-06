@@ -18,6 +18,7 @@ mod match_session;
 pub mod protocol;
 mod replay_api;
 mod room;
+mod room_core;
 mod static_assets;
 mod ws;
 
