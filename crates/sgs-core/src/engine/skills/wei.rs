@@ -23,8 +23,7 @@ use crate::engine::tricks_single::{can_pindian, push_pindian};
 use crate::engine::{ChooseZoneRequest, FrameReturn, push_choose_zone_card};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, ChooseZoneReason, SelectCardsReason, SelectTargetsReason, SkillSource,
-    UsableSkillHint,
+    Action, ActionError, ChooseZoneReason, SelectCardsReason, SelectTargetsReason, UsableSkillHint,
 };
 use crate::queries::{
     ZoneFilter, alive_seats_in_order, has_delayed_trick, in_attack_range, seat_has_pickable_card,
@@ -844,13 +843,19 @@ fn quhu_damage_victims(state: &GameState, pindian_target: Seat) -> FixedVec<Seat
 fn quhu_collect_hint(state: &GameState, seat: Seat, hints: &mut Vec<UsableSkillHint>) {
     if seat_has_active_skill(state, seat, SkillId::Quhu)
         && !is_phase_once_used(state, seat, SkillId::Quhu)
-        && !quhu_eligible_targets(state, seat).is_empty()
     {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Quhu,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+        let targets = quhu_eligible_targets(state, seat);
+        if !targets.is_empty() {
+            hints.push(UsableSkillHint::active_general(
+                SkillId::Quhu,
+                Vec::new(),
+                0,
+                0,
+                targets.as_slice().to_vec(),
+                1,
+                1,
+            ));
+        }
     }
 }
 

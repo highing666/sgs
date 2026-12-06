@@ -7,6 +7,7 @@ import type {
   Prompt,
   Seat,
   SkillId,
+  UsableSkillHint,
 } from "../generated/protocol";
 import {
   CARD_KIND_NAMES,
@@ -22,20 +23,23 @@ import {
   RESPOND_REASON_NAMES,
   SELECT_CARDS_REASON_NAMES,
   SELECT_TARGETS_REASON_NAMES,
+  formatPlaySkillInstruction,
+  formatPlaySkillOptionLabel,
   formatRespondSkillInstruction,
 } from "../i18n/prompts";
 import { SKILL_DICT } from "../i18n/skills";
 import { useRoomStore } from "../store/useRoomStore";
 import { useTableStore } from "../store/useTableStore";
 import {
-  buildPlaySkillAction,
-  canConfirmPlaySkill,
-  getDimengRequiredCardCount,
-  getEligibleTargetsForPlaySkill,
-  getPlaySkillSpec,
+  buildActionForSkillHint,
+  canConfirmSkillHint,
+  canRecastSkillHint,
+  getCardSelectionMaxForSkillHint,
+  getEffectiveMaxTargets,
+  getEligibleTargetsForSkillHint,
   getViewerEquipCards,
-  isCardEligibleForPlaySkill,
-} from "../table/skillSpecs";
+  isCardSelectableForSkillHint,
+} from "../table/playSkillHint";
 import { GovernanceDrawer } from "./GovernanceDrawer";
 import { PromptPanel } from "./PromptPanel";
 import { SeatCard, type EquipSlotSkillBinding } from "./SeatCard";
@@ -145,9 +149,9 @@ export function TabletopView() {
     (s) => s.source === "General",
   );
 
-  const activePlaySkillSpec =
+  const activePlaySkillHint: UsableSkillHint | null =
     myPrompt?.kind.type === "PlayPhase" && activeSkillId !== null
-      ? getPlaySkillSpec(activeSkillId)
+      ? (playUsableSkills.find((s) => s.skill_id === activeSkillId) ?? null)
       : null;
 
   const selectedPlayHint: PlayableCardHint | null =
@@ -198,25 +202,18 @@ export function TabletopView() {
             }))
         : [];
 
-  const dimengZeroCardsRequired =
-    myPrompt?.kind.type === "PlayPhase" &&
-    activeSkillId === "Dimeng" &&
-    getDimengRequiredCardCount(view, selectedTargets) === 0;
-
   const selectableEquipCardIds = new Set<CardId>();
-  if (myPrompt?.kind.type === "PlayPhase" && activeSkillId !== null) {
+  if (myPrompt?.kind.type === "PlayPhase" && activePlaySkillHint !== null) {
     for (const eqCard of getViewerEquipCards(view, viewerSeat)) {
-      if (dimengZeroCardsRequired && !selectedCardIds.includes(eqCard.id)) {
-        continue;
-      }
       if (
-        isCardEligibleForPlaySkill(
-          activeSkillId,
+        isCardSelectableForSkillHint(
+          activePlaySkillHint,
           eqCard,
-          false,
           view,
           viewerSeat,
           selectedCardIds,
+          selectedTargets,
+          activeSkillOption,
         )
       ) {
         selectableEquipCardIds.add(eqCard.id);
@@ -244,14 +241,18 @@ export function TabletopView() {
   let isCollateralTwoStep = false;
   let showOrderedTargetBadges = false;
 
-  if (myPrompt?.kind.type === "PlayPhase" && activeSkillId !== null && activePlaySkillSpec) {
-    maxTargetCount = activePlaySkillSpec.maxTargets;
-    showOrderedTargetBadges = Boolean(activePlaySkillSpec.orderedTargets);
-    targetableSeats = getEligibleTargetsForPlaySkill(
-      activeSkillId,
+  if (myPrompt?.kind.type === "PlayPhase" && activePlaySkillHint !== null) {
+    maxTargetCount = getEffectiveMaxTargets(
+      activePlaySkillHint,
+      selectedCardIds,
+    );
+    showOrderedTargetBadges = activePlaySkillHint.ordered_targets;
+    targetableSeats = getEligibleTargetsForSkillHint(
+      activePlaySkillHint,
       view,
       viewerSeat,
       selectedCardIds,
+      selectedTargets,
       activeSkillOption,
     );
   } else if (selectedPlayHint) {
@@ -310,8 +311,9 @@ export function TabletopView() {
   };
 
   const handleTogglePlaySkill = (skillId: SkillId) => {
-    const spec = getPlaySkillSpec(skillId);
-    const defaultOpt = spec?.options ? spec.options[0].value : null;
+    const hint = playUsableSkills.find((s) => s.skill_id === skillId) ?? null;
+    const defaultOpt =
+      hint && hint.options.length > 0 ? hint.options[0].option : null;
     toggleActiveSkill(skillId, defaultOpt);
   };
 
@@ -319,17 +321,15 @@ export function TabletopView() {
   const isCardSelectable = (card: CardView): boolean => {
     if (!myPrompt) return false;
     if (myPrompt.kind.type === "PlayPhase") {
-      if (activeSkillId !== null) {
-        if (dimengZeroCardsRequired && !selectedCardIds.includes(card.id)) {
-          return false;
-        }
-        return isCardEligibleForPlaySkill(
-          activeSkillId,
+      if (activePlaySkillHint !== null) {
+        return isCardSelectableForSkillHint(
+          activePlaySkillHint,
           card,
-          true,
           view,
           viewerSeat,
           selectedCardIds,
+          selectedTargets,
+          activeSkillOption,
         );
       }
       return playHints.some((h) => h.card_id === card.id);
@@ -349,11 +349,12 @@ export function TabletopView() {
   const cardSelectionMax = (): number => {
     if (!myPrompt) return 0;
     if (myPrompt.kind.type === "PlayPhase") {
-      if (activeSkillId !== null && activePlaySkillSpec) {
-        if (activeSkillId === "Dimeng") {
-          return getDimengRequiredCardCount(view, selectedTargets) ?? 99;
-        }
-        return activePlaySkillSpec.maxCards;
+      if (activePlaySkillHint !== null) {
+        return getCardSelectionMaxForSkillHint(
+          activePlaySkillHint,
+          view,
+          selectedTargets,
+        );
       }
       return 1;
     }
@@ -406,12 +407,14 @@ export function TabletopView() {
   };
 
   const canConfirmPlayUse =
-    activeSkillId !== null && activePlaySkillSpec !== null
-      ? canConfirmPlaySkill(
-          activeSkillId,
+    activePlaySkillHint !== null
+      ? canConfirmSkillHint(
+          activePlaySkillHint,
           view,
+          viewerSeat,
           selectedCardIds,
           selectedTargets,
+          activeSkillOption,
         )
       : selectedPlayHint !== null &&
         (isCollateralTwoStep
@@ -421,15 +424,20 @@ export function TabletopView() {
 
   const canRecastPlay =
     Boolean(selectedPlayHint?.can_recast) ||
-    (activeSkillId === "Lianhuan" && selectedCardIds.length === 1);
+    (activePlaySkillHint !== null &&
+      canRecastSkillHint(
+        activePlaySkillHint,
+        selectedCardIds,
+        activeSkillOption,
+      ));
 
   const handleConfirmPlayUse = () => {
     if (!myPrompt) return;
-    if (activeSkillId !== null && activePlaySkillSpec !== null) {
+    if (activePlaySkillHint !== null) {
       submitAction(
         myPrompt.id,
-        buildPlaySkillAction(
-          activeSkillId,
+        buildActionForSkillHint(
+          activePlaySkillHint,
           selectedCardIds,
           selectedTargets,
           activeSkillOption,
@@ -451,11 +459,18 @@ export function TabletopView() {
 
   const handleRecast = () => {
     if (!myPrompt) return;
-    if (activeSkillId === "Lianhuan" && selectedCardIds.length === 1) {
+    if (
+      activePlaySkillHint !== null &&
+      canRecastSkillHint(
+        activePlaySkillHint,
+        selectedCardIds,
+        activeSkillOption,
+      )
+    ) {
       submitAction(
         myPrompt.id,
-        buildPlaySkillAction(
-          "Lianhuan",
+        buildActionForSkillHint(
+          activePlaySkillHint,
           selectedCardIds,
           [],
           activeSkillOption,
@@ -609,11 +624,13 @@ export function TabletopView() {
                       </span>
                     )}
                     <span className="font-medium text-amber-300">
-                      {activePlaySkillSpec
-                        ? activeSkillId === "Dimeng" &&
-                          selectedTargets.length === 2
-                          ? `缔盟：已选 ${selectedTargets[0] + 1}号位 与 ${selectedTargets[1] + 1}号位，需弃置 ${getDimengRequiredCardCount(view, selectedTargets) ?? 0} 张牌（已选 ${selectedCardIds.length} 张）`
-                          : activePlaySkillSpec.instruction
+                      {activePlaySkillHint
+                        ? formatPlaySkillInstruction(
+                            activePlaySkillHint,
+                            view,
+                            selectedTargets,
+                            selectedCardIds,
+                          )
                         : activeRespondConversion
                           ? formatRespondSkillInstruction(activeRespondConversion)
                           : isCollateralTwoStep
@@ -779,25 +796,31 @@ export function TabletopView() {
                       )}
 
                       {/* Skill mode options (e.g. Guose mode 0 / mode 1) */}
-                      {activePlaySkillSpec?.options && (
-                        <div className="flex items-center gap-1">
-                          {activePlaySkillSpec.options.map((opt) => (
-                            <button
-                              key={opt.value}
-                              data-testid={`skill-option-${opt.value}`}
-                              type="button"
-                              onClick={() => setActiveSkillOption(opt.value)}
-                              className={`rounded-lg border px-2 py-1 text-[11px] font-medium ${
-                                (activeSkillOption ?? 0) === opt.value
-                                  ? "border-sky-300 bg-sky-400 text-stone-950"
-                                  : "border-stone-700 bg-stone-800 text-stone-300 hover:border-sky-400/50"
-                              }`}
-                            >
-                              {opt.label}
-                            </button>
-                          ))}
-                        </div>
-                      )}
+                      {activePlaySkillHint &&
+                        activePlaySkillHint.options.length > 0 && (
+                          <div className="flex items-center gap-1">
+                            {activePlaySkillHint.options.map((opt) => (
+                              <button
+                                key={opt.option}
+                                data-testid={`skill-option-${opt.option}`}
+                                type="button"
+                                onClick={() => setActiveSkillOption(opt.option)}
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                                  (activeSkillOption ??
+                                    activePlaySkillHint.options[0].option) ===
+                                  opt.option
+                                    ? "border-sky-300 bg-sky-400 text-stone-950"
+                                    : "border-stone-700 bg-stone-800 text-stone-300 hover:border-sky-400/50"
+                                }`}
+                              >
+                                {formatPlaySkillOptionLabel(
+                                  activePlaySkillHint.skill_id,
+                                  opt.option,
+                                )}
+                              </button>
+                            ))}
+                          </div>
+                        )}
 
                       <button
                         data-testid="confirm-action-btn"

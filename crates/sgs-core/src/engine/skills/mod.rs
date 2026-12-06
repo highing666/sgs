@@ -126,6 +126,17 @@ pub(crate) fn is_hand_or_equip(state: &GameState, seat: Seat, card_id: CardId) -
     )
 }
 
+/// Collect all cards currently in `seat`'s `Hand` followed by `Equipment Zone` in canonical slot order.
+pub(crate) fn hand_and_equip_cards(state: &GameState, seat: Seat) -> Vec<CardId> {
+    let mut cards = state.zones.hand(seat).to_vec();
+    for slot in crate::types::EquipSlot::ALL {
+        if let Some(c) = state.zones.equip(seat, slot) {
+            cards.push(c);
+        }
+    }
+    cards
+}
+
 // =============================================================================
 // Exhaustive Single-Hop Static `SkillId` Dispatch
 // =============================================================================

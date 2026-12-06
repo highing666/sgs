@@ -5,8 +5,9 @@ use crate::deck::card_def;
 use crate::engine::{combat, equip, judge, tricks_multi, tricks_single};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, CollateralTargetHint, PlayableCardHint, RespondKind, RespondSkillHint,
-    SkillSource, UsableSkillHint,
+    Action, ActionError, CardTargetCapOverride, CollateralTargetHint, PlayableCardHint,
+    RangeBypassRule, RespondKind, RespondSkillHint, SkillCardCountRule, SkillSource, SkillWireKind,
+    UsableSkillHint,
 };
 use crate::queries::{
     alive_seats_in_order, can_use_slash_in_play_phase, in_attack_range, is_valid_card_target,
@@ -657,34 +658,306 @@ pub(crate) fn compute_usable_skills(state: &GameState, seat: Seat) -> Vec<Usable
             continue;
         }
         let allow_halberd = spec.source == SkillSource::General;
-        let has_legal = match need {
-            1 => pool.iter().any(|&c| {
-                let play = CardPlay::from_virtual(spec.output_kind, &[c], Some(spec.skill_id));
-                play_spec_has_legal_play(state, seat, &play, allow_halberd)
-            }),
-            2 if spec.same_suit_pair => representative_same_suit_pairs(&pool).iter().any(|pair| {
-                let play = CardPlay::from_virtual(spec.output_kind, pair, Some(spec.skill_id));
-                play_spec_has_legal_play(state, seat, &play, allow_halberd)
-            }),
-            2 => representative_two_card_pairs(&pool).iter().any(|pair| {
-                let play = CardPlay::from_virtual(spec.output_kind, pair, Some(spec.skill_id));
-                play_spec_has_legal_play(state, seat, &play, allow_halberd)
-            }),
-            _ => {
-                let dummy = CardPlay::from_virtual(spec.output_kind, &[], Some(spec.skill_id));
-                play_spec_has_legal_play(state, seat, &dummy, allow_halberd)
-            }
-        };
-        if has_legal {
-            hints.push(UsableSkillHint {
-                skill_id: spec.skill_id,
-                source: spec.source,
-                equip_slot: spec.equip_slot,
-            });
+        if let Some(hint) = build_conversion_skill_hint(state, seat, spec, pool, allow_halberd) {
+            hints.push(hint);
         }
     }
     crate::engine::skills::collect_active_skill_hints(state, seat, &mut hints);
     hints
+}
+
+fn build_conversion_skill_hint(
+    state: &GameState,
+    seat: Seat,
+    spec: &VirtualConversionSpec,
+    pool: Vec<CardId>,
+    allow_halberd: bool,
+) -> Option<UsableSkillHint> {
+    let need = usize::from(spec.card_count);
+    if spec.output_kind.is_slash() {
+        if !can_use_slash_in_play_phase(state, seat) {
+            return None;
+        }
+        let dummy_slash = CardPlay::from_virtual(spec.output_kind, &[], Some(spec.skill_id));
+        let mut in_range_targets = Vec::new();
+        let mut out_of_range_targets = Vec::new();
+        for &t in alive_seats_in_order(state, seat).iter() {
+            if t == seat
+                || crate::engine::skills::is_card_target_immune(state, seat, &dummy_slash, t)
+            {
+                continue;
+            }
+            if in_attack_range(state, seat, t) {
+                in_range_targets.push(t);
+            } else {
+                out_of_range_targets.push(t);
+            }
+        }
+
+        let p = &state.players[seat.index()];
+        let tianyi_won = p.tianyi_state == crate::state::TianyiState::Won;
+        let zhaxiang_active = p.zhaxiang_slash_bonus > 0;
+
+        let (eligible_cards, range_bypass, valid_targets, range_bypass_targets) =
+            if tianyi_won || (spec.skill_id == SkillId::Wusheng && zhaxiang_active) {
+                (
+                    pool,
+                    RangeBypassRule::Always,
+                    in_range_targets,
+                    out_of_range_targets,
+                )
+            } else if spec.skill_id == SkillId::Wusheng {
+                let has_diamond = pool.iter().any(|&c| card_def(c).suit == Suit::Diamond);
+                if has_diamond && !out_of_range_targets.is_empty() {
+                    if in_range_targets.is_empty() {
+                        let diamonds: Vec<CardId> = pool
+                            .into_iter()
+                            .filter(|&c| card_def(c).suit == Suit::Diamond)
+                            .collect();
+                        (
+                            diamonds,
+                            RangeBypassRule::AnyCardDiamond,
+                            Vec::new(),
+                            out_of_range_targets,
+                        )
+                    } else {
+                        (
+                            pool,
+                            RangeBypassRule::AnyCardDiamond,
+                            in_range_targets,
+                            out_of_range_targets,
+                        )
+                    }
+                } else {
+                    (pool, RangeBypassRule::Never, in_range_targets, Vec::new())
+                }
+            } else if zhaxiang_active {
+                let red_count = pool
+                    .iter()
+                    .filter(|&&c| card_def(c).suit.color() == CardColor::Red)
+                    .count();
+                if red_count >= need && !out_of_range_targets.is_empty() {
+                    if in_range_targets.is_empty() {
+                        let reds: Vec<CardId> = pool
+                            .into_iter()
+                            .filter(|&c| card_def(c).suit.color() == CardColor::Red)
+                            .collect();
+                        (
+                            reds,
+                            RangeBypassRule::AllCardsRed,
+                            Vec::new(),
+                            out_of_range_targets,
+                        )
+                    } else {
+                        (
+                            pool,
+                            RangeBypassRule::AllCardsRed,
+                            in_range_targets,
+                            out_of_range_targets,
+                        )
+                    }
+                } else {
+                    (pool, RangeBypassRule::Never, in_range_targets, Vec::new())
+                }
+            } else {
+                (pool, RangeBypassRule::Never, in_range_targets, Vec::new())
+            };
+
+        if eligible_cards.len() < need {
+            return None;
+        }
+        let total_reachable = valid_targets.len()
+            + if range_bypass != RangeBypassRule::Never {
+                range_bypass_targets.len()
+            } else {
+                0
+            };
+        if total_reachable == 0 {
+            return None;
+        }
+
+        let base_max = 1u8
+            .saturating_add(u8::from(tianyi_won))
+            .min(total_reachable as u8);
+        let (max_targets, card_target_cap_override) = if allow_halberd
+            && need == 1
+            && equip::active_weapon(state, seat) == Some(CardKind::Halberd)
+            && state.zones.hand(seat).len() == 1
+        {
+            let sole_hand = state.zones.hand(seat)[0];
+            if eligible_cards.contains(&sole_hand) {
+                let play =
+                    CardPlay::from_virtual(spec.output_kind, &[sole_hand], Some(spec.skill_id));
+                let sole_reachable = alive_seats_in_order(state, seat)
+                    .iter()
+                    .copied()
+                    .filter(|&t| is_valid_card_target(state, seat, &play, t))
+                    .count();
+                let halberd_max = 3u8
+                    .saturating_add(u8::from(tianyi_won))
+                    .min(sole_reachable as u8);
+                if eligible_cards.len() == 1 {
+                    (halberd_max, None)
+                } else {
+                    let ov = (halberd_max > base_max).then_some(CardTargetCapOverride {
+                        card_id: sole_hand,
+                        max_targets: halberd_max,
+                    });
+                    (base_max, ov)
+                }
+            } else {
+                (base_max, None)
+            }
+        } else {
+            (base_max, None)
+        };
+
+        return Some(UsableSkillHint {
+            skill_id: spec.skill_id,
+            source: spec.source,
+            equip_slot: spec.equip_slot,
+            wire_kind: SkillWireKind::UseCard,
+            output_kind: Some(spec.output_kind),
+            eligible_cards,
+            min_cards: spec.card_count,
+            max_cards: spec.card_count,
+            card_count_rule: SkillCardCountRule::Fixed,
+            same_suit: false,
+            valid_targets,
+            secondary_valid_targets: Vec::new(),
+            min_targets: 1,
+            max_targets,
+            card_target_cap_override,
+            ordered_targets: false,
+            can_recast: false,
+            range_bypass,
+            range_bypass_targets,
+            options: Vec::new(),
+        });
+    }
+
+    if spec.same_suit_pair && need == 2 {
+        let mut legal_suits = [false; 4];
+        for pair in representative_same_suit_pairs(&pool).iter() {
+            let play = CardPlay::from_virtual(spec.output_kind, pair, Some(spec.skill_id));
+            if play_spec_has_legal_play(state, seat, &play, allow_halberd) {
+                let idx = suit_index(card_def(pair[0]).suit);
+                legal_suits[idx] = true;
+            }
+        }
+        let eligible_cards: Vec<CardId> = pool
+            .into_iter()
+            .filter(|&c| legal_suits[suit_index(card_def(c).suit)])
+            .collect();
+        if eligible_cards.len() < 2 {
+            return None;
+        }
+        return Some(UsableSkillHint {
+            skill_id: spec.skill_id,
+            source: spec.source,
+            equip_slot: spec.equip_slot,
+            wire_kind: SkillWireKind::UseCard,
+            output_kind: Some(spec.output_kind),
+            eligible_cards,
+            min_cards: spec.card_count,
+            max_cards: spec.card_count,
+            card_count_rule: SkillCardCountRule::Fixed,
+            same_suit: true,
+            valid_targets: Vec::new(),
+            secondary_valid_targets: Vec::new(),
+            min_targets: 0,
+            max_targets: 0,
+            card_target_cap_override: None,
+            ordered_targets: false,
+            can_recast: false,
+            range_bypass: RangeBypassRule::Never,
+            range_bypass_targets: Vec::new(),
+            options: Vec::new(),
+        });
+    }
+
+    // 1-card trick conversions (`Huoji`, `Lianhuan`, `Qixi`): all eligible cards share identical
+    // target/color legality.
+    let rep = CardPlay::from_virtual(spec.output_kind, &[pool[0]], Some(spec.skill_id));
+    let rule = play_spec_for_card(state, seat, &rep, allow_halberd)?;
+    match rule {
+        TargetRule::SelfOnly | TargetRule::AutoAll => {
+            if !play_spec_has_legal_play(state, seat, &rep, allow_halberd) {
+                return None;
+            }
+            Some(UsableSkillHint {
+                skill_id: spec.skill_id,
+                source: spec.source,
+                equip_slot: spec.equip_slot,
+                wire_kind: SkillWireKind::UseCard,
+                output_kind: Some(spec.output_kind),
+                eligible_cards: pool,
+                min_cards: spec.card_count,
+                max_cards: spec.card_count,
+                card_count_rule: SkillCardCountRule::Fixed,
+                same_suit: false,
+                valid_targets: Vec::new(),
+                secondary_valid_targets: Vec::new(),
+                min_targets: 0,
+                max_targets: 0,
+                card_target_cap_override: None,
+                ordered_targets: false,
+                can_recast: spec.allow_recast,
+                range_bypass: RangeBypassRule::Never,
+                range_bypass_targets: Vec::new(),
+                options: Vec::new(),
+            })
+        }
+        TargetRule::Explicit {
+            min,
+            max,
+            can_recast,
+        } => {
+            let valid_targets: Vec<Seat> = alive_seats_in_order(state, seat)
+                .iter()
+                .copied()
+                .filter(|&t| is_valid_card_target(state, seat, &rep, t))
+                .collect();
+            let clamped_max = max.min(valid_targets.len() as u8);
+            let effective_recast = can_recast && spec.allow_recast;
+            if clamped_max == 0 && !effective_recast {
+                return None;
+            }
+            Some(UsableSkillHint {
+                skill_id: spec.skill_id,
+                source: spec.source,
+                equip_slot: spec.equip_slot,
+                wire_kind: SkillWireKind::UseCard,
+                output_kind: Some(spec.output_kind),
+                eligible_cards: pool,
+                min_cards: spec.card_count,
+                max_cards: spec.card_count,
+                card_count_rule: SkillCardCountRule::Fixed,
+                same_suit: false,
+                valid_targets,
+                secondary_valid_targets: Vec::new(),
+                min_targets: if clamped_max > 0 { min } else { 0 },
+                max_targets: clamped_max,
+                card_target_cap_override: None,
+                ordered_targets: false,
+                can_recast: effective_recast,
+                range_bypass: RangeBypassRule::Never,
+                range_bypass_targets: Vec::new(),
+                options: Vec::new(),
+            })
+        }
+        TargetRule::CollateralPair => None,
+    }
+}
+
+#[inline]
+fn suit_index(suit: Suit) -> usize {
+    match suit {
+        Suit::Spade => 0,
+        Suit::Heart => 1,
+        Suit::Club => 2,
+        Suit::Diamond => 3,
+    }
 }
 
 /// Enumerate all bounded legal actions for `PromptKind::PlayPhase` (physical cards,

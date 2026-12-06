@@ -8,12 +8,15 @@ use crate::engine::FrameReturn;
 use crate::engine::decision::{CardPool, Decision};
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
-    is_phase_once_used, mark_phase_once_used, push_skill_action, replace_top_skill_action,
-    seat_has_active_skill, subject_frame, subject_phase_frame, subject_phase_frame_mut,
+    hand_and_equip_cards, is_phase_once_used, mark_phase_once_used, push_skill_action,
+    replace_top_skill_action, seat_has_active_skill, subject_frame, subject_phase_frame,
+    subject_phase_frame_mut,
 };
 use crate::engine::tricks_single::{can_pindian, push_pindian};
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{Action, ActionError, SelectTargetsReason, SkillSource, UsableSkillHint};
+use crate::protocol::{
+    Action, ActionError, SelectTargetsReason, SkillCardCountRule, UsableSkillHint,
+};
 use crate::queries::alive_seats_in_order;
 use crate::skills::{SkillId, Timing};
 use crate::state::{
@@ -102,26 +105,78 @@ pub(crate) fn collect_active_skill_hints(
     seat: Seat,
     hints: &mut Vec<UsableSkillHint>,
 ) {
-    if can_use_jieyin(state, seat) {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Jieyin,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+    if seat_has_active_skill(state, seat, SkillId::Jieyin)
+        && !is_phase_once_used(state, seat, SkillId::Jieyin)
+        && state.zones.hand(seat).len() >= 2
+    {
+        let valid_targets: Vec<Seat> = alive_seats_in_order(state, seat)
+            .iter()
+            .copied()
+            .filter(|&t| is_valid_jieyin_target(state, seat, t))
+            .collect();
+        if !valid_targets.is_empty() {
+            hints.push(UsableSkillHint::active_general(
+                SkillId::Jieyin,
+                state.zones.hand(seat).to_vec(),
+                2,
+                2,
+                valid_targets,
+                1,
+                1,
+            ));
+        }
     }
-    if can_use_dimeng(state, seat) {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Dimeng,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+    if seat_has_active_skill(state, seat, SkillId::Dimeng)
+        && !is_phase_once_used(state, seat, SkillId::Dimeng)
+    {
+        let eligible_cards = hand_and_equip_cards(state, seat);
+        let budget = eligible_cards.len();
+        let others = alive_seats_in_order(state, seat.next());
+        let valid_targets: Vec<Seat> = others
+            .iter()
+            .copied()
+            .filter(|&t1| {
+                t1 != seat
+                    && others.iter().any(|&t2| {
+                        valid_dimeng_pair_diff(state, seat, t1, t2)
+                            .is_some_and(|diff| diff <= budget)
+                    })
+            })
+            .collect();
+        if valid_targets.len() >= 2 {
+            let max_cards = eligible_cards.len().min(u8::MAX as usize) as u8;
+            let mut hint = UsableSkillHint::active_general(
+                SkillId::Dimeng,
+                eligible_cards,
+                0,
+                max_cards,
+                valid_targets,
+                2,
+                2,
+            );
+            hint.card_count_rule = SkillCardCountRule::TargetHandDiff;
+            hints.push(hint);
+        }
     }
-    if can_use_tianyi(state, seat) {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Tianyi,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+    if seat_has_active_skill(state, seat, SkillId::Tianyi)
+        && !is_phase_once_used(state, seat, SkillId::Tianyi)
+    {
+        let valid_targets: Vec<Seat> = alive_seats_in_order(state, seat)
+            .iter()
+            .copied()
+            .filter(|&t| can_pindian(state, seat, t))
+            .collect();
+        if !valid_targets.is_empty() {
+            hints.push(UsableSkillHint::active_general(
+                SkillId::Tianyi,
+                Vec::new(),
+                0,
+                0,
+                valid_targets,
+                1,
+                1,
+            ));
+        }
     }
 }
 

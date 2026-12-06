@@ -28,13 +28,13 @@ pub use engine::{
 };
 pub use events::{EventSink, GameEvent, NoopSink, RecordingSink, ViewEvent};
 pub use protocol::{
-    Action, ActionError, ActiveDecisionView, CardAssignment, CardView, ChooseOptionReason,
-    ChooseZoneReason, CollateralTargetHint, DyingContext, EquipSlotsView, EquipZoneCardView,
-    GodView, JudgeCardView, NullifyContext, PlayableCardHint, PlayerView, ProcessingCardView,
-    Prompt, PromptKind, PromptOption, PromptOptionKey, RespondKind, RespondReason,
-    RespondSkillHint, SeatGodView, SeatPublicView, SelectCardsReason, SelectTargetsReason,
-    SkillSource, SpecialPileView, StepOutcome, TriggerSkillOption, UsableSkillHint, ViewerScope,
-    ZoneCardPick,
+    Action, ActionError, ActiveDecisionView, CardAssignment, CardTargetCapOverride, CardView,
+    ChooseOptionReason, ChooseZoneReason, CollateralTargetHint, DyingContext, EquipSlotsView,
+    EquipZoneCardView, GodView, JudgeCardView, NullifyContext, PlayableCardHint, PlayerView,
+    ProcessingCardView, Prompt, PromptKind, PromptOption, PromptOptionKey, RangeBypassRule,
+    RespondKind, RespondReason, RespondSkillHint, SeatGodView, SeatPublicView, SelectCardsReason,
+    SelectTargetsReason, SkillCardCountRule, SkillOptionHint, SkillSource, SkillWireKind,
+    SpecialPileView, StepOutcome, TriggerSkillOption, UsableSkillHint, ViewerScope, ZoneCardPick,
 };
 pub use queries::draft_other_pool;
 pub use replay::{

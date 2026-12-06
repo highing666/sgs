@@ -231,13 +231,126 @@ pub struct CollateralTargetHint {
     pub valid_slash_targets: Vec<Seat>,
 }
 
-/// Active skill available during `PlayPhase` (equipment active skills carry `equip_slot`).
+/// Wire `Action` variant emitted when confirming a `PlayPhase` skill.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum SkillWireKind {
+    UseCard,
+    UseActiveSkill,
+}
+
+/// Dynamic card-count constraint for a `PlayPhase` skill.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum SkillCardCountRule {
+    /// Fixed inclusive card count range `[min_cards, max_cards]`.
+    Fixed,
+    /// Required card count equals `|hand_count(t1) - hand_count(t2)|` (e.g. `Dimeng`).
+    TargetHandDiff,
+}
+
+/// Dynamic card-dependent attack-range bypass rule for `Virtual Card` `Slash` skills.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum RangeBypassRule {
+    /// No range bypass; only `valid_targets` are eligible.
+    Never,
+    /// Unconditional range bypass (e.g. `Tianyi` Won or `Wusheng` under `Zhaxiang`).
+    Always,
+    /// Range bypass applies iff every selected card is Red (e.g. `Spear`/`Longdan` under `Zhaxiang`).
+    AllCardsRed,
+    /// Range bypass applies iff any selected card is Diamond (e.g. `Wusheng` Diamond vs Heart).
+    AnyCardDiamond,
+}
+
+/// Per-card `max_targets` override when selecting a specific card unlocks extra targets
+/// (e.g. `Halberd` + `Wusheng` selecting the sole remaining `Hand` card vs a Red `Equipment Zone` card).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct CardTargetCapOverride {
+    pub card_id: CardId,
+    pub max_targets: u8,
+}
+
+/// Per-mode option hint for multi-mode `PlayPhase` skills (e.g. `Guose`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct SkillOptionHint {
+    pub option: u8,
+    pub eligible_cards: Vec<CardId>,
+    pub valid_targets: Vec<Seat>,
+}
+
+/// Active or `Virtual Card` conversion skill available during `PlayPhase`
+/// (equipment active skills carry `equip_slot`), carrying complete server-computed
+/// legality in a single `PlayerView` snapshot (ADR-0005).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 pub struct UsableSkillHint {
     pub skill_id: SkillId,
     pub source: SkillSource,
     pub equip_slot: Option<EquipSlot>,
+    pub wire_kind: SkillWireKind,
+    /// Output `CardKind` for `UseCard` `Virtual Card` conversions (`None` for `UseActiveSkill`).
+    pub output_kind: Option<CardKind>,
+    pub eligible_cards: Vec<CardId>,
+    pub min_cards: u8,
+    pub max_cards: u8,
+    pub card_count_rule: SkillCardCountRule,
+    /// True when all selected cards must share the same suit (e.g. `Luanji`).
+    pub same_suit: bool,
+    pub valid_targets: Vec<Seat>,
+    /// Slot-2 target pool when `ordered_targets` is true and slot 2 has asymmetric legality
+    /// (e.g. `Lijian` `[t1_defender, t2_duel_user]`). Empty when slot 2 shares `valid_targets`.
+    pub secondary_valid_targets: Vec<Seat>,
+    pub min_targets: u8,
+    pub max_targets: u8,
+    /// Optional per-card `max_targets` override (e.g. `Halberd` + `Wusheng` sole `Hand` card).
+    pub card_target_cap_override: Option<CardTargetCapOverride>,
+    pub ordered_targets: bool,
+    pub can_recast: bool,
+    pub range_bypass: RangeBypassRule,
+    /// Additional targets unlocked when `range_bypass` is satisfied.
+    pub range_bypass_targets: Vec<Seat>,
+    /// Per-mode options for multi-mode skills (e.g. `Guose`); empty for single-mode skills.
+    pub options: Vec<SkillOptionHint>,
+}
+
+impl UsableSkillHint {
+    /// Convenience constructor for standard single-mode `General` `UseActiveSkill` hints.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn active_general(
+        skill_id: SkillId,
+        eligible_cards: Vec<CardId>,
+        min_cards: u8,
+        max_cards: u8,
+        valid_targets: Vec<Seat>,
+        min_targets: u8,
+        max_targets: u8,
+    ) -> Self {
+        Self {
+            skill_id,
+            source: SkillSource::General,
+            equip_slot: None,
+            wire_kind: SkillWireKind::UseActiveSkill,
+            output_kind: None,
+            eligible_cards,
+            min_cards,
+            max_cards,
+            card_count_rule: SkillCardCountRule::Fixed,
+            same_suit: false,
+            valid_targets,
+            secondary_valid_targets: Vec::new(),
+            min_targets,
+            max_targets,
+            card_target_cap_override: None,
+            ordered_targets: false,
+            can_recast: false,
+            range_bypass: RangeBypassRule::Never,
+            range_bypass_targets: Vec::new(),
+            options: Vec::new(),
+        }
+    }
 }
 
 /// Semantic distinction between `Use`, `Respond`, and `Discard` in `RespondCard`.
@@ -648,6 +761,11 @@ pub fn ts_declarations() -> Vec<String> {
         SeatGodView::decl(),
         GodView::decl(),
         SkillSource::decl(),
+        SkillWireKind::decl(),
+        SkillCardCountRule::decl(),
+        RangeBypassRule::decl(),
+        CardTargetCapOverride::decl(),
+        SkillOptionHint::decl(),
         CollateralTargetHint::decl(),
         PlayableCardHint::decl(),
         UsableSkillHint::decl(),

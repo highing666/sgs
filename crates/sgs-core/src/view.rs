@@ -891,13 +891,44 @@ pub fn verify_zero_leakage(state: &GameState) -> Result<(), LeakError> {
                         }
                     }
                 }
-                PromptKind::PlayPhase { playable_cards, .. } => {
+                PromptKind::PlayPhase {
+                    playable_cards,
+                    usable_skills,
+                } => {
                     for hint in playable_cards {
                         if !visibility::can_see_card(state, scope, hint.card_id) {
                             return Err(LeakError::HiddenHandCardLeaked {
                                 viewer: scope,
                                 card_id: hint.card_id,
                             });
+                        }
+                    }
+                    for skill in usable_skills {
+                        for &card_id in &skill.eligible_cards {
+                            if !visibility::can_see_card(state, scope, card_id) {
+                                return Err(LeakError::HiddenHandCardLeaked {
+                                    viewer: scope,
+                                    card_id,
+                                });
+                            }
+                        }
+                        if let Some(ov) = skill.card_target_cap_override
+                            && !visibility::can_see_card(state, scope, ov.card_id)
+                        {
+                            return Err(LeakError::HiddenHandCardLeaked {
+                                viewer: scope,
+                                card_id: ov.card_id,
+                            });
+                        }
+                        for opt in &skill.options {
+                            for &card_id in &opt.eligible_cards {
+                                if !visibility::can_see_card(state, scope, card_id) {
+                                    return Err(LeakError::HiddenHandCardLeaked {
+                                        viewer: scope,
+                                        card_id,
+                                    });
+                                }
+                            }
                         }
                     }
                 }

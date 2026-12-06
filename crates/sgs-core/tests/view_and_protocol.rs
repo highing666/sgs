@@ -2644,3 +2644,820 @@ fn respond_card_covers_all_reasons_and_remaining_conversions() {
         }
     ));
 }
+
+#[test]
+fn play_phase_usable_skill_hints_encode_authoritative_dynamic_constraints_and_immunities() {
+    use sgs_core::{
+        Action, CardId, CardKind, CardSpec, CardTargetCapOverride, EquipSlot, GeneralId, Phase,
+        PromptKind, RangeBypassRule, ScenarioBuilder, Seat, SkillCardCountRule, SkillId,
+        SkillOptionHint, SkillSource, SkillWireKind, Suit, TianyiState, UsableSkillHint,
+        ViewerScope, project_view, validate_action, verify_zero_leakage,
+    };
+
+    fn find_skill(prompt: &sgs_core::Prompt, sid: SkillId) -> &UsableSkillHint {
+        match &prompt.kind {
+            PromptKind::PlayPhase { usable_skills, .. } => usable_skills
+                .iter()
+                .find(|h| h.skill_id == sid)
+                .unwrap_or_else(|| panic!("expected {sid:?} in usable_skills: {usable_skills:?}")),
+            other => panic!("expected PlayPhase, got {other:?}"),
+        }
+    }
+
+    // 1. Wusheng: Diamond vs Heart range_bypass (AnyCardDiamond), Kongcheng immunity,
+    //    Halberd + sole Hand card vs Red Equip card_target_cap_override, and Hand Ban.
+    let mut ws = ScenarioBuilder::new(6201)
+        .seat_general(Seat(0), GeneralId(9)) // Jie Guanyu (Wusheng)
+        .seat_general(Seat(1), GeneralId(13)) // Zhuge Liang (Kongcheng)
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(0),
+            &[CardSpec::with_suit(CardKind::Jink, Suit::Diamond)],
+        )
+        .seat_equip(
+            Seat(0),
+            CardSpec::with_suit(CardKind::Halberd, Suit::Diamond),
+        )
+        .seat_equip(Seat(0), CardSpec::with_suit(CardKind::Chitu, Suit::Heart))
+        .seat_hand(Seat(1), &[]) // Kongcheng active -> immune to Slash!
+        .seat_hand(Seat(2), &[CardSpec::kind(CardKind::Jink)])
+        .seat_hand(Seat(3), &[CardSpec::kind(CardKind::Jink)])
+        .seat_hand(Seat(4), &[CardSpec::kind(CardKind::Jink)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = ws.expect_prompt(Seat(0));
+    // equipping DefensiveHorse (+1) on Seat(4) + removing Chitu? Let's test two subcases:
+    // Subcase 1a: Halberd + sole Hand card (Diamond Jink) + Red Equip (Chitu Heart + Halberd Diamond)
+    //             -> Seat(1) excluded by Kongcheng; selecting sole Hand card gets max_targets = 3,
+    //                selecting Equip card gets max_targets = 1!
+    let ws_hand0 = ws.state().zones.hand(Seat(0))[0];
+    let ws_chitu = ws
+        .state()
+        .zones
+        .equip(Seat(0), EquipSlot::OffensiveHorse)
+        .unwrap();
+    let ws_halberd = ws.state().zones.equip(Seat(0), EquipSlot::Weapon).unwrap();
+    let view = project_view(ws.state(), ViewerScope::Seat(Seat(0)));
+    assert!(verify_zero_leakage(ws.state()).is_ok());
+    let prompt = view.my_prompt.as_ref().unwrap();
+    let hint = find_skill(prompt, SkillId::Wusheng);
+    assert_eq!(hint.wire_kind, SkillWireKind::UseCard);
+    assert_eq!(hint.output_kind, Some(CardKind::Slash));
+    assert_eq!(hint.min_cards, 1);
+    assert_eq!(hint.max_cards, 1);
+    assert_eq!(hint.card_count_rule, SkillCardCountRule::Fixed);
+    assert_eq!(hint.eligible_cards, vec![ws_hand0, ws_halberd, ws_chitu]);
+    assert!(
+        !hint.valid_targets.contains(&Seat(1)),
+        "Kongcheng Zhuge Liang must be excluded from Wusheng targets"
+    );
+    assert_eq!(hint.min_targets, 1);
+    assert_eq!(hint.max_targets, 1);
+    assert_eq!(
+        hint.card_target_cap_override,
+        Some(CardTargetCapOverride {
+            card_id: ws_hand0,
+            max_targets: 3,
+        })
+    );
+    // Validate 3 targets with sole hand card succeeds, 2 targets with Chitu fails!
+    assert!(
+        validate_action(
+            ws.state(),
+            prompt,
+            &Action::UseCard {
+                cards: vec![ws_hand0],
+                targets: vec![Seat(2), Seat(3), Seat(4)],
+                as_card: Some(CardKind::Slash),
+                recast: false,
+                skill_id: Some(SkillId::Wusheng),
+            }
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_action(
+            ws.state(),
+            prompt,
+            &Action::UseCard {
+                cards: vec![ws_chitu],
+                targets: vec![Seat(2), Seat(3)],
+                as_card: Some(CardKind::Slash),
+                recast: false,
+                skill_id: Some(SkillId::Wusheng),
+            }
+        )
+        .is_err()
+    );
+
+    // Subcase 1b: Hand Ban on Wusheng -> hand card excluded, Red Equip cards preserved, no Halberd override.
+    ws.state_mut().players[0].hand_cards_banned_until_turn_end = true;
+    let view_hb = project_view(ws.state(), ViewerScope::Seat(Seat(0)));
+    assert!(verify_zero_leakage(ws.state()).is_ok());
+    let prompt_hb = view_hb.my_prompt.as_ref().unwrap();
+    let hint_hb = find_skill(prompt_hb, SkillId::Wusheng);
+    assert_eq!(hint_hb.eligible_cards, vec![ws_halberd, ws_chitu]);
+    assert_eq!(hint_hb.card_target_cap_override, None);
+    assert_eq!(hint_hb.max_targets, 1);
+
+    // Subcase 1c: Unarmed Wusheng with Heart + Diamond cards -> AnyCardDiamond unlocks out-of-range seats.
+    let mut ws_range = ScenarioBuilder::new(6202)
+        .seat_general(Seat(0), GeneralId(9)) // Jie Guanyu (Wusheng)
+        .seat_general(Seat(1), GeneralId(13)) // Zhuge Liang (Kongcheng)
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::with_suit(CardKind::Jink, Suit::Heart),
+                CardSpec::with_suit(CardKind::Peach, Suit::Diamond),
+            ],
+        )
+        .seat_hand(Seat(1), &[]) // Kongcheng
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = ws_range.expect_prompt(Seat(0));
+    let v_wsr = project_view(ws_range.state(), ViewerScope::Seat(Seat(0)));
+    let p_wsr = v_wsr.my_prompt.as_ref().unwrap();
+    let h_wsr = find_skill(p_wsr, SkillId::Wusheng);
+    assert_eq!(h_wsr.range_bypass, RangeBypassRule::AnyCardDiamond);
+    assert_eq!(h_wsr.valid_targets, vec![Seat(7)]); // Seat(1) is Kongcheng, only Seat(7) in unarmed range 1
+    assert!(h_wsr.range_bypass_targets.contains(&Seat(4)));
+    assert!(!h_wsr.range_bypass_targets.contains(&Seat(1)));
+    let diamond_card = ws_range.state().zones.hand(Seat(0))[1];
+    assert!(
+        validate_action(
+            ws_range.state(),
+            p_wsr,
+            &Action::UseCard {
+                cards: vec![diamond_card],
+                targets: vec![Seat(4)],
+                as_card: Some(CardKind::Slash),
+                recast: false,
+                skill_id: Some(SkillId::Wusheng),
+            }
+        )
+        .is_ok()
+    );
+
+    // 2. Spear under Tianyi (NOT won vs Won) and Zhaxiang (bonus == 0 vs bonus > 0)
+    let mut sp_ty = ScenarioBuilder::new(6203)
+        .seat_general(Seat(0), GeneralId(25)) // Taishici (Tianyi)
+        .enable_all_general_skills()
+        .seat_equip(Seat(0), CardSpec::with_suit(CardKind::Spear, Suit::Spade))
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::with_suit(CardKind::Jink, Suit::Heart),
+                CardSpec::with_suit(CardKind::Alcohol, Suit::Spade),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = sp_ty.expect_prompt(Seat(0));
+    // Tianyi NOT won -> range_bypass MUST be Never and max_targets == 1!
+    let v_sp0 = project_view(sp_ty.state(), ViewerScope::Seat(Seat(0)));
+    let h_sp0 = find_skill(v_sp0.my_prompt.as_ref().unwrap(), SkillId::Spear);
+    assert_eq!(h_sp0.source, SkillSource::Equipment);
+    assert_eq!(h_sp0.equip_slot, Some(EquipSlot::Weapon));
+    assert_eq!(h_sp0.range_bypass, RangeBypassRule::Never);
+    assert!(h_sp0.range_bypass_targets.is_empty());
+    assert_eq!(h_sp0.max_targets, 1);
+    assert!(!h_sp0.valid_targets.contains(&Seat(4))); // Spear range is 3, dist(0,4)=4
+
+    // Tianyi Won -> range_bypass == Always, Seat(4) in range_bypass_targets, max_targets == 2!
+    sp_ty.state_mut().players[0].tianyi_state = TianyiState::Won;
+    let v_sp1 = project_view(sp_ty.state(), ViewerScope::Seat(Seat(0)));
+    let p_sp1 = v_sp1.my_prompt.as_ref().unwrap();
+    let h_sp1 = find_skill(p_sp1, SkillId::Spear);
+    assert_eq!(h_sp1.range_bypass, RangeBypassRule::Always);
+    assert_eq!(h_sp1.range_bypass_targets, vec![Seat(4)]);
+    assert_eq!(h_sp1.max_targets, 2);
+    let sp_cards = sp_ty.state().zones.hand(Seat(0)).to_vec();
+    assert!(
+        validate_action(
+            sp_ty.state(),
+            p_sp1,
+            &Action::UseCard {
+                cards: sp_cards,
+                targets: vec![Seat(1), Seat(4)],
+                as_card: Some(CardKind::Slash),
+                recast: false,
+                skill_id: Some(SkillId::Spear),
+            }
+        )
+        .is_ok()
+    );
+
+    // Zhaxiang without bonus vs with bonus on Spear (2 Red + 1 Black)
+    let mut sp_zx = ScenarioBuilder::new(6204)
+        .seat_general(Seat(0), GeneralId(19)) // Jie Huanggai (Zhaxiang)
+        .enable_all_general_skills()
+        .seat_equip(Seat(0), CardSpec::with_suit(CardKind::Spear, Suit::Spade))
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::with_suit(CardKind::Jink, Suit::Heart),
+                CardSpec::with_suit(CardKind::Peach, Suit::Diamond),
+                CardSpec::with_suit(CardKind::Slash, Suit::Spade),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = sp_zx.expect_prompt(Seat(0));
+    let v_zx0 = project_view(sp_zx.state(), ViewerScope::Seat(Seat(0)));
+    let h_zx0 = find_skill(v_zx0.my_prompt.as_ref().unwrap(), SkillId::Spear);
+    assert_eq!(h_zx0.range_bypass, RangeBypassRule::Never);
+    assert!(h_zx0.range_bypass_targets.is_empty());
+
+    sp_zx.state_mut().players[0].zhaxiang_slash_bonus = 1;
+    let v_zx1 = project_view(sp_zx.state(), ViewerScope::Seat(Seat(0)));
+    let h_zx1 = find_skill(v_zx1.my_prompt.as_ref().unwrap(), SkillId::Spear);
+    assert_eq!(h_zx1.range_bypass, RangeBypassRule::AllCardsRed);
+    assert_eq!(h_zx1.range_bypass_targets, vec![Seat(4)]);
+
+    // 3. Qixi (Black Hand + Black Equip, Weimu + Qicai immunities, Hand Ban preserves Black Equip)
+    let mut qx = ScenarioBuilder::new(6205)
+        .seat_general(Seat(0), GeneralId(18)) // Jie Ganning (Qixi)
+        .seat_general(Seat(1), GeneralId(31)) // Jia Xu (Weimu)
+        .seat_general(Seat(2), GeneralId(14)) // Jie Huang Yueying (Qicai)
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(0),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .seat_equip(Seat(0), CardSpec::with_suit(CardKind::Spear, Suit::Spade))
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Peach)])
+        .seat_hand(Seat(2), &[])
+        .seat_equip(
+            Seat(2),
+            CardSpec::with_suit(CardKind::EightDiagram, Suit::Spade),
+        ) // Qicai protects Armor!
+        .seat_hand(Seat(3), &[CardSpec::kind(CardKind::Peach)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = qx.expect_prompt(Seat(0));
+    let qx_hand = qx.state().zones.hand(Seat(0))[0];
+    let qx_spear = qx.state().zones.equip(Seat(0), EquipSlot::Weapon).unwrap();
+    let v_qx = project_view(qx.state(), ViewerScope::Seat(Seat(0)));
+    let h_qx = find_skill(v_qx.my_prompt.as_ref().unwrap(), SkillId::Qixi);
+    assert_eq!(h_qx.eligible_cards, vec![qx_hand, qx_spear]);
+    assert!(!h_qx.valid_targets.contains(&Seat(1)), "Weimu blocks Qixi");
+    assert!(
+        !h_qx.valid_targets.contains(&Seat(2)),
+        "Qicai protects armor-only Huang Yueying from Qixi"
+    );
+    assert!(h_qx.valid_targets.contains(&Seat(3)));
+
+    qx.state_mut().players[0].hand_cards_banned_until_turn_end = true;
+    let v_qx_hb = project_view(qx.state(), ViewerScope::Seat(Seat(0)));
+    let h_qx_hb = find_skill(v_qx_hb.my_prompt.as_ref().unwrap(), SkillId::Qixi);
+    assert_eq!(h_qx_hb.eligible_cards, vec![qx_spear]);
+
+    // 4. Lianhuan: can_recast = true, Weimu Jia Xu excluded from valid_targets
+    let mut lh = ScenarioBuilder::new(6206)
+        .seat_general(Seat(0), GeneralId(16)) // Pang Tong (Lianhuan)
+        .seat_general(Seat(1), GeneralId(31)) // Jia Xu (Weimu)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::with_suit(CardKind::Slash, Suit::Club)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = lh.expect_prompt(Seat(0));
+    let v_lh = project_view(lh.state(), ViewerScope::Seat(Seat(0)));
+    let h_lh = find_skill(v_lh.my_prompt.as_ref().unwrap(), SkillId::Lianhuan);
+    assert!(h_lh.can_recast);
+    assert_eq!(h_lh.output_kind, Some(CardKind::IronChain));
+    assert!(
+        !h_lh.valid_targets.contains(&Seat(1)),
+        "Weimu blocks Black Lianhuan"
+    );
+    assert_eq!(h_lh.min_targets, 1);
+    assert_eq!(h_lh.max_targets, 2);
+
+    // 5. Luanji: same_suit = true, singleton suit excluded, and Weimu-only table excludes Black pairs
+    let mut lj = ScenarioBuilder::new(6207)
+        .seat_general(Seat(0), GeneralId(29)) // Yuan Shao (Luanji)
+        .seat_general(Seat(1), GeneralId(31)) // Jia Xu (Weimu) - ONLY other alive seat!
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::with_suit(CardKind::Slash, Suit::Spade),
+                CardSpec::with_suit(CardKind::Alcohol, Suit::Spade),
+                CardSpec::with_suit(CardKind::Peach, Suit::Heart),
+                CardSpec::with_suit(CardKind::Jink, Suit::Heart),
+                CardSpec::with_suit(CardKind::Slash, Suit::Diamond), // singleton!
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = lj.expect_prompt(Seat(0));
+    let lj_hand: Vec<CardId> = lj.state().zones.hand(Seat(0)).to_vec();
+    let v_lj = project_view(lj.state(), ViewerScope::Seat(Seat(0)));
+    let p_lj = v_lj.my_prompt.as_ref().unwrap();
+    let h_lj = find_skill(p_lj, SkillId::Luanji);
+    assert!(h_lj.same_suit);
+    assert_eq!(h_lj.min_cards, 2);
+    assert_eq!(h_lj.max_cards, 2);
+    // Only the 2 Heart cards are eligible: Spade pair is blocked by Weimu (only Jia Xu alive), Diamond is singleton!
+    assert_eq!(h_lj.eligible_cards, vec![lj_hand[2], lj_hand[3]]);
+    assert!(
+        validate_action(
+            lj.state(),
+            p_lj,
+            &Action::UseCard {
+                cards: vec![lj_hand[2], lj_hand[3]],
+                targets: vec![],
+                as_card: Some(CardKind::ArcheryAttack),
+                recast: false,
+                skill_id: Some(SkillId::Luanji),
+            }
+        )
+        .is_ok()
+    );
+
+    // 6. Guose: per-mode options (option 0 vs option 1) & Hand Ban disables mode 0 for Hand-only Diamond
+    let mut gs = ScenarioBuilder::new(6208)
+        .seat_general(Seat(0), GeneralId(21)) // Jie Daqiao (Guose)
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(0),
+            &[CardSpec::with_suit(CardKind::Jink, Suit::Diamond)],
+        )
+        .seat_judge(
+            Seat(1),
+            CardSpec::with_suit(CardKind::Indulgence, Suit::Heart),
+            Some(CardKind::Indulgence),
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = gs.expect_prompt(Seat(0));
+    let gs_d = gs.state().zones.hand(Seat(0))[0];
+    let v_gs = project_view(gs.state(), ViewerScope::Seat(Seat(0)));
+    let h_gs = find_skill(v_gs.my_prompt.as_ref().unwrap(), SkillId::Guose);
+    assert_eq!(h_gs.wire_kind, SkillWireKind::UseActiveSkill);
+    assert_eq!(h_gs.options.len(), 2);
+    assert_eq!(h_gs.options[0].option, 0);
+    assert_eq!(h_gs.options[0].eligible_cards, vec![gs_d]);
+    assert!(!h_gs.options[0].valid_targets.contains(&Seat(0)));
+    assert!(!h_gs.options[0].valid_targets.contains(&Seat(1))); // already has Indulgence
+    assert!(h_gs.options[0].valid_targets.contains(&Seat(2)));
+    assert_eq!(
+        h_gs.options[1],
+        SkillOptionHint {
+            option: 1,
+            eligible_cards: vec![gs_d],
+            valid_targets: vec![Seat(1)],
+        }
+    );
+
+    // Under Hand Ban with only a Diamond Hand card -> mode 0 gone, ONLY mode 1 offered!
+    gs.state_mut().players[0].hand_cards_banned_until_turn_end = true;
+    let v_gs_hb = project_view(gs.state(), ViewerScope::Seat(Seat(0)));
+    let p_gs_hb = v_gs_hb.my_prompt.as_ref().unwrap();
+    let h_gs_hb = find_skill(p_gs_hb, SkillId::Guose);
+    assert_eq!(
+        h_gs_hb.options,
+        vec![SkillOptionHint {
+            option: 1,
+            eligible_cards: vec![gs_d],
+            valid_targets: vec![Seat(1)],
+        }]
+    );
+    assert!(
+        validate_action(
+            gs.state(),
+            p_gs_hb,
+            &Action::UseActiveSkill {
+                skill_id: SkillId::Guose,
+                cards: vec![gs_d],
+                targets: vec![Seat(1)],
+                option: Some(1),
+            }
+        )
+        .is_ok()
+    );
+
+    // 7. Lijian: ordered_targets = true, asymmetric slot 1 (excludes Kongcheng) vs slot 2 (includes Kongcheng)!
+    let mut ljn = ScenarioBuilder::new(6209)
+        .seat_general(Seat(0), GeneralId(28)) // Jie Diaochan (Lijian)
+        .seat_general(Seat(1), GeneralId(13)) // Zhuge Liang (Male, Kongcheng!)
+        .seat_general(Seat(2), GeneralId(8)) // Liu Bei (Male)
+        .seat_general(Seat(3), GeneralId(21)) // Jie Daqiao (Female -> excluded from both!)
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(1), &[]) // Kongcheng active
+        .seat_hand(Seat(2), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = ljn.expect_prompt(Seat(0));
+    let ljn_card = ljn.state().zones.hand(Seat(0))[0];
+    let v_ljn = project_view(ljn.state(), ViewerScope::Seat(Seat(0)));
+    let p_ljn = v_ljn.my_prompt.as_ref().unwrap();
+    let h_ljn = find_skill(p_ljn, SkillId::Lijian);
+    assert!(h_ljn.ordered_targets);
+    assert_eq!(h_ljn.min_targets, 2);
+    assert_eq!(h_ljn.max_targets, 2);
+    assert_eq!(h_ljn.valid_targets, vec![Seat(2)]); // ONLY Liu Bei can be t1 (defender)
+    assert_eq!(h_ljn.secondary_valid_targets, vec![Seat(1)]); // ONLY Kongcheng Zhuge Liang can be t2 (duel user) when t1=Seat(2)!
+    assert!(
+        validate_action(
+            ljn.state(),
+            p_ljn,
+            &Action::UseActiveSkill {
+                skill_id: SkillId::Lijian,
+                cards: vec![ljn_card],
+                targets: vec![Seat(2), Seat(1)],
+                option: None,
+            }
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_action(
+            ljn.state(),
+            p_ljn,
+            &Action::UseActiveSkill {
+                skill_id: SkillId::Lijian,
+                cards: vec![ljn_card],
+                targets: vec![Seat(1), Seat(2)],
+                option: None,
+            }
+        )
+        .is_err()
+    );
+
+    // 8. Dimeng: TargetHandDiff, Hand+Equip cards, unreachable seat excluded from valid_targets
+    let mut dm = ScenarioBuilder::new(6210)
+        .seat_general(Seat(0), GeneralId(24)) // Lu Su (Dimeng)
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)]) // budget = 1
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)]) // 1 card
+        .seat_hand(
+            Seat(2),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Peach),
+            ],
+        ) // 2 cards (diff with s1 = 1 <= 1)
+        .seat_hand(
+            Seat(3),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        ) // 5 cards -> diff with s1=4, diff with s2=3 -> both > budget(1), so Seat(3) cannot be targeted!
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = dm.expect_prompt(Seat(0));
+    let v_dm = project_view(dm.state(), ViewerScope::Seat(Seat(0)));
+    assert!(verify_zero_leakage(dm.state()).is_ok());
+    let p_dm = v_dm.my_prompt.as_ref().unwrap();
+    let h_dm = find_skill(p_dm, SkillId::Dimeng);
+    assert_eq!(h_dm.card_count_rule, SkillCardCountRule::TargetHandDiff);
+    assert_eq!(h_dm.min_targets, 2);
+    assert_eq!(h_dm.max_targets, 2);
+    assert_eq!(h_dm.valid_targets, vec![Seat(1), Seat(2)]);
+    assert!(!h_dm.valid_targets.contains(&Seat(3)));
+}
+
+#[test]
+fn play_phase_usable_skill_hints_cover_all_remaining_active_and_conversion_skills() {
+    use sgs_core::{
+        Action, CardKind, CardSpec, GeneralId, Phase, PromptKind, RangeBypassRule, ScenarioBuilder,
+        Seat, SkillId, SkillWireKind, Suit, TianyiState, UsableSkillHint, ViewerScope,
+        project_view, validate_action, verify_zero_leakage,
+    };
+
+    fn assert_hint_action_valid(
+        state: &sgs_core::GameState,
+        seat: Seat,
+        skill_id: SkillId,
+        check: impl FnOnce(&UsableSkillHint) -> Action,
+    ) {
+        assert!(verify_zero_leakage(state).is_ok());
+        let view = project_view(state, ViewerScope::Seat(seat));
+        let prompt = view.my_prompt.as_ref().expect("expected PlayPhase prompt");
+        let hint = match &prompt.kind {
+            PromptKind::PlayPhase { usable_skills, .. } => usable_skills
+                .iter()
+                .find(|h| h.skill_id == skill_id)
+                .unwrap_or_else(|| panic!("expected {skill_id:?} in {usable_skills:?}")),
+            other => panic!("expected PlayPhase, got {other:?}"),
+        };
+        let action = check(hint);
+        validate_action(state, prompt, &action).unwrap_or_else(|e| {
+            panic!("hint-permitted action {action:?} for {skill_id:?} failed validation: {e:?}")
+        });
+    }
+
+    // Longdan + Halberd (sole hand card Jink -> max_targets = 3)
+    let mut ld = ScenarioBuilder::new(6220)
+        .seat_general(Seat(0), GeneralId(11)) // Jie Zhaoyun
+        .seat_general(Seat(1), GeneralId(13)) // Zhuge Liang (Kongcheng)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::with_suit(CardKind::Jink, Suit::Heart)])
+        .seat_equip(
+            Seat(0),
+            CardSpec::with_suit(CardKind::Halberd, Suit::Diamond),
+        )
+        .seat_hand(Seat(1), &[])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = ld.expect_prompt(Seat(0));
+    assert_hint_action_valid(ld.state(), Seat(0), SkillId::Longdan, |h| {
+        assert_eq!(h.wire_kind, SkillWireKind::UseCard);
+        assert_eq!(h.output_kind, Some(CardKind::Slash));
+        assert_eq!(h.max_targets, 3);
+        assert!(!h.valid_targets.contains(&Seat(1)));
+        Action::UseCard {
+            cards: vec![h.eligible_cards[0]],
+            targets: h.valid_targets[..3].to_vec(),
+            as_card: h.output_kind,
+            recast: false,
+            skill_id: Some(h.skill_id),
+        }
+    });
+
+    // Huoji
+    let mut hj = ScenarioBuilder::new(6221)
+        .seat_general(Seat(0), GeneralId(15)) // Wolong Zhuge (Huoji)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::with_suit(CardKind::Jink, Suit::Heart)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = hj.expect_prompt(Seat(0));
+    assert_hint_action_valid(hj.state(), Seat(0), SkillId::Huoji, |h| {
+        assert_eq!(h.wire_kind, SkillWireKind::UseCard);
+        assert_eq!(h.output_kind, Some(CardKind::FireAttack));
+        assert!(h.valid_targets.contains(&Seat(1)));
+        Action::UseCard {
+            cards: vec![h.eligible_cards[0]],
+            targets: vec![Seat(1)],
+            as_card: h.output_kind,
+            recast: false,
+            skill_id: Some(h.skill_id),
+        }
+    });
+
+    // Jijiang + Tianyi::Won + Kongcheng + Rende
+    let mut lb = ScenarioBuilder::new(6222)
+        .seat_general(Seat(0), GeneralId(8)) // Lord Liu Bei (Rende, Jijiang)
+        .seat_general(Seat(1), GeneralId(13)) // Shu Zhuge Liang (Kongcheng)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Jink)])
+        .seat_hand(Seat(1), &[])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = lb.expect_prompt(Seat(0));
+    lb.state_mut().players[0].tianyi_state = TianyiState::Won;
+    assert_hint_action_valid(lb.state(), Seat(0), SkillId::Jijiang, |h| {
+        assert_eq!(h.wire_kind, SkillWireKind::UseActiveSkill);
+        assert_eq!(h.range_bypass, RangeBypassRule::Always);
+        assert!(!h.valid_targets.contains(&Seat(1)));
+        assert!(!h.range_bypass_targets.contains(&Seat(1)));
+        assert!(h.range_bypass_targets.contains(&Seat(4)));
+        assert_eq!(h.max_targets, 2);
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: vec![],
+            targets: vec![h.valid_targets[0], Seat(4)],
+            option: None,
+        }
+    });
+    assert_hint_action_valid(lb.state(), Seat(0), SkillId::Rende, |h| {
+        assert_eq!(h.min_cards, 1);
+        assert_eq!(h.max_cards, 1);
+        assert_eq!(h.min_targets, 1);
+        assert_eq!(h.max_targets, 1);
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: vec![h.eligible_cards[0]],
+            targets: vec![h.valid_targets[0]],
+            option: None,
+        }
+    });
+
+    // Quhu (Xun Yu)
+    let mut qh = ScenarioBuilder::new(6223)
+        .seat_general(Seat(0), GeneralId(5)) // Xun Yu
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 2, 3)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = qh.expect_prompt(Seat(0));
+    assert_hint_action_valid(qh.state(), Seat(0), SkillId::Quhu, |h| {
+        assert_eq!(h.max_cards, 0);
+        assert!(h.valid_targets.contains(&Seat(1)));
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: vec![],
+            targets: vec![Seat(1)],
+            option: None,
+        }
+    });
+
+    // Yijue, Zhiheng, Kurou, Fanjian, Jieyin, Tianyi, Qingnang, Huangtian, Luanwu
+    let mut yj = ScenarioBuilder::new(6224)
+        .seat_general(Seat(0), GeneralId(9)) // Jie Guanyu (Yijue)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = yj.expect_prompt(Seat(0));
+    assert_hint_action_valid(yj.state(), Seat(0), SkillId::Yijue, |h| {
+        assert_eq!(h.min_cards, 1);
+        assert_eq!(h.max_cards, 1);
+        assert!(h.valid_targets.contains(&Seat(1)));
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: vec![h.eligible_cards[0]],
+            targets: vec![Seat(1)],
+            option: None,
+        }
+    });
+
+    let mut zh = ScenarioBuilder::new(6225)
+        .seat_general(Seat(0), GeneralId(17)) // Jie Sun Quan (Zhiheng)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .seat_equip(Seat(0), CardSpec::with_suit(CardKind::Spear, Suit::Spade))
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = zh.expect_prompt(Seat(0));
+    assert_hint_action_valid(zh.state(), Seat(0), SkillId::Zhiheng, |h| {
+        assert_eq!(h.eligible_cards.len(), 2);
+        assert_eq!(h.min_cards, 1);
+        assert_eq!(h.max_cards, 2);
+        assert_eq!(h.max_targets, 0);
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: h.eligible_cards.clone(),
+            targets: vec![],
+            option: None,
+        }
+    });
+
+    let mut kr = ScenarioBuilder::new(6226)
+        .seat_general(Seat(0), GeneralId(19)) // Jie Huanggai (Kurou)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = kr.expect_prompt(Seat(0));
+    assert_hint_action_valid(kr.state(), Seat(0), SkillId::Kurou, |h| {
+        assert_eq!(h.min_cards, 1);
+        assert_eq!(h.max_cards, 1);
+        assert_eq!(h.max_targets, 0);
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: vec![h.eligible_cards[0]],
+            targets: vec![],
+            option: None,
+        }
+    });
+
+    let mut fj = ScenarioBuilder::new(6227)
+        .seat_general(Seat(0), GeneralId(20)) // Jie Zhouyu (Fanjian)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = fj.expect_prompt(Seat(0));
+    assert_hint_action_valid(fj.state(), Seat(0), SkillId::Fanjian, |h| {
+        assert_eq!(h.min_cards, 1);
+        assert_eq!(h.max_cards, 1);
+        assert!(!h.valid_targets.contains(&Seat(0)));
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: vec![h.eligible_cards[0]],
+            targets: vec![h.valid_targets[0]],
+            option: None,
+        }
+    });
+
+    let mut jy = ScenarioBuilder::new(6228)
+        .seat_general(Seat(0), GeneralId(23)) // Sun Shangxiang (Jieyin)
+        .seat_general(Seat(1), GeneralId(8)) // Liu Bei (Male)
+        .seat_general(Seat(2), GeneralId(21)) // Daqiao (Female)
+        .enable_all_general_skills()
+        .seat_hp(Seat(1), 2, 4)
+        .seat_hp(Seat(2), 2, 3)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = jy.expect_prompt(Seat(0));
+    assert_hint_action_valid(jy.state(), Seat(0), SkillId::Jieyin, |h| {
+        assert_eq!(h.min_cards, 2);
+        assert_eq!(h.max_cards, 2);
+        assert!(h.valid_targets.contains(&Seat(1)));
+        assert!(!h.valid_targets.contains(&Seat(2)));
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: h.eligible_cards[..2].to_vec(),
+            targets: vec![Seat(1)],
+            option: None,
+        }
+    });
+
+    let mut ty = ScenarioBuilder::new(6229)
+        .seat_general(Seat(0), GeneralId(25)) // Taishici (Tianyi)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = ty.expect_prompt(Seat(0));
+    assert_hint_action_valid(ty.state(), Seat(0), SkillId::Tianyi, |h| {
+        assert_eq!(h.max_cards, 0);
+        assert!(h.valid_targets.contains(&Seat(1)));
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: vec![],
+            targets: vec![Seat(1)],
+            option: None,
+        }
+    });
+
+    let mut qn = ScenarioBuilder::new(6230)
+        .seat_general(Seat(0), GeneralId(26)) // Hua Tuo (Qingnang)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 2, 3)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = qn.expect_prompt(Seat(0));
+    assert_hint_action_valid(qn.state(), Seat(0), SkillId::Qingnang, |h| {
+        assert!(h.valid_targets.contains(&Seat(0)));
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: vec![h.eligible_cards[0]],
+            targets: vec![Seat(0)],
+            option: None,
+        }
+    });
+
+    let mut ht = ScenarioBuilder::new(6231)
+        .seat_general(Seat(0), GeneralId(30)) // Lord Zhang Jiao (Huangtian)
+        .seat_general(Seat(1), GeneralId(26)) // Qun Hua Tuo
+        .enable_all_general_skills()
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let _ = ht.expect_prompt(Seat(1));
+    assert_hint_action_valid(ht.state(), Seat(1), SkillId::Huangtian, |h| {
+        assert_eq!(h.valid_targets, vec![Seat(0)]);
+        assert_eq!(h.min_targets, 0);
+        assert_eq!(h.max_targets, 1);
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: vec![h.eligible_cards[0]],
+            targets: vec![Seat(0)],
+            option: None,
+        }
+    });
+
+    let mut lw = ScenarioBuilder::new(6232)
+        .seat_general(Seat(0), GeneralId(31)) // Jia Xu (Luanwu)
+        .enable_all_general_skills()
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = lw.expect_prompt(Seat(0));
+    assert_hint_action_valid(lw.state(), Seat(0), SkillId::Luanwu, |h| {
+        assert_eq!(h.max_cards, 0);
+        assert_eq!(h.max_targets, 0);
+        Action::UseActiveSkill {
+            skill_id: h.skill_id,
+            cards: vec![],
+            targets: vec![],
+            option: None,
+        }
+    });
+}

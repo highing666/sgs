@@ -112,6 +112,16 @@ export type GodView = { match_id: number, frame_seq: number, state_hash: number,
 
 export type SkillSource = "General" | "Equipment";
 
+export type SkillWireKind = "UseCard" | "UseActiveSkill";
+
+export type SkillCardCountRule = "Fixed" | "TargetHandDiff";
+
+export type RangeBypassRule = "Never" | "Always" | "AllCardsRed" | "AnyCardDiamond";
+
+export type CardTargetCapOverride = { card_id: CardId, max_targets: number, };
+
+export type SkillOptionHint = { option: number, eligible_cards: Array<CardId>, valid_targets: Array<Seat>, };
+
 export type CollateralTargetHint = { weapon_holder: Seat, valid_slash_targets: Array<Seat>, };
 
 export type PlayableCardHint = { card_id: CardId, min_targets: number, max_targets: number, valid_targets: Array<Seat>, 
@@ -120,7 +130,32 @@ export type PlayableCardHint = { card_id: CardId, min_targets: number, max_targe
  */
 secondary_targets: Array<CollateralTargetHint>, can_recast: boolean, };
 
-export type UsableSkillHint = { skill_id: SkillId, source: SkillSource, equip_slot: EquipSlot | null, };
+export type UsableSkillHint = { skill_id: SkillId, source: SkillSource, equip_slot: EquipSlot | null, wire_kind: SkillWireKind, 
+/**
+ * Output `CardKind` for `UseCard` `Virtual Card` conversions (`None` for `UseActiveSkill`).
+ */
+output_kind: CardKind | null, eligible_cards: Array<CardId>, min_cards: number, max_cards: number, card_count_rule: SkillCardCountRule, 
+/**
+ * True when all selected cards must share the same suit (e.g. `Luanji`).
+ */
+same_suit: boolean, valid_targets: Array<Seat>, 
+/**
+ * Slot-2 target pool when `ordered_targets` is true and slot 2 has asymmetric legality
+ * (e.g. `Lijian` `[t1_defender, t2_duel_user]`). Empty when slot 2 shares `valid_targets`.
+ */
+secondary_valid_targets: Array<Seat>, min_targets: number, max_targets: number, 
+/**
+ * Optional per-card `max_targets` override (e.g. `Halberd` + `Wusheng` sole `Hand` card).
+ */
+card_target_cap_override: CardTargetCapOverride | null, ordered_targets: boolean, can_recast: boolean, range_bypass: RangeBypassRule, 
+/**
+ * Additional targets unlocked when `range_bypass` is satisfied.
+ */
+range_bypass_targets: Array<Seat>, 
+/**
+ * Per-mode options for multi-mode skills (e.g. `Guose`); empty for single-mode skills.
+ */
+options: Array<SkillOptionHint>, };
 
 export type RespondKind = "Use" | "Respond" | "Discard";
 
