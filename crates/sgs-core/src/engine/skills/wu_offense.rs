@@ -41,22 +41,24 @@ pub(crate) fn trigger_condition_met(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
 ) -> bool {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Fenwei, Timing::TargetSpecified) => {
             state.players[seat.index()].hp >= 1
-                && subject_multi_trick_frame(state, subject_frame_idx).is_some_and(|mt| {
+                && subject_multi_trick_frame(state, ctx.subject_frame_idx).is_some_and(|mt| {
                     mt.initial_target_count >= 2
                         && mt.targets.iter().any(|&t| state.players[t.index()].alive)
                 })
         }
-        (SkillId::Zhaxiang, Timing::AfterLoseHp) => subject_lose_hp_frame(state, subject_frame_idx)
-            .is_some_and(|lh| lh.target == seat && lh.amount > 0),
-        (SkillId::Yingzi, Timing::PhaseDrawCount) => subject_phase_frame(state, subject_frame_idx)
-            .is_some_and(|pf| pf.seat == seat && pf.phase == Phase::Draw),
+        (SkillId::Zhaxiang, Timing::AfterLoseHp) => {
+            subject_lose_hp_frame(state, ctx.subject_frame_idx)
+                .is_some_and(|lh| lh.target == seat && lh.amount > 0)
+        }
+        (SkillId::Yingzi, Timing::PhaseDrawCount) => {
+            subject_phase_frame(state, ctx.subject_frame_idx)
+                .is_some_and(|pf| pf.seat == seat && pf.phase == Phase::Draw)
+        }
         (SkillId::Liuli, Timing::TargetConfirmed) => {
             seat_has_pickable_card(
                 state,
@@ -64,7 +66,7 @@ pub(crate) fn trigger_condition_met(
                 seat,
                 ZoneFilter::HAND_AND_EQUIP,
                 MoveReason::Discard,
-            ) && subject_slash_frame(state, subject_frame_idx).is_some_and(|slash| {
+            ) && subject_slash_frame(state, ctx.subject_frame_idx).is_some_and(|slash| {
                 !slash.cancel_current_target
                     && !slash.target_transferred
                     && slash.targets.get(usize::from(slash.target_idx)) == Some(&seat)
@@ -79,14 +81,14 @@ pub(crate) fn trigger_max_repeats(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
 ) -> u8 {
-    match (skill_id, timing) {
-        (SkillId::Zhaxiang, Timing::AfterLoseHp) => subject_lose_hp_frame(state, subject_frame_idx)
-            .filter(|lh| lh.target == seat)
-            .map_or(1, |lh| lh.amount.max(1)),
+    match (skill_id, ctx.timing) {
+        (SkillId::Zhaxiang, Timing::AfterLoseHp) => {
+            subject_lose_hp_frame(state, ctx.subject_frame_idx)
+                .filter(|lh| lh.target == seat)
+                .map_or(1, |lh| lh.amount.max(1))
+        }
         _ => 1,
     }
 }
@@ -95,14 +97,12 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     state: &mut GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
     sink: &mut S,
 ) {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Fenwei, Timing::TargetSpecified) => {
-            fenwei_execute_trigger(state, seat, subject_frame_idx);
+            fenwei_execute_trigger(state, seat, ctx.subject_frame_idx);
         }
         (SkillId::Zhaxiang, Timing::AfterLoseHp) => {
             if state.active_turn_seat == seat && state.active_phase == Some(Phase::Play) {
@@ -113,12 +113,12 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             push_draw_cards(state, seat, 3, sink);
         }
         (SkillId::Yingzi, Timing::PhaseDrawCount) => {
-            if let Some(pf) = subject_phase_frame_mut(state, subject_frame_idx) {
+            if let Some(pf) = subject_phase_frame_mut(state, ctx.subject_frame_idx) {
                 pf.draw_count = pf.draw_count.saturating_add(1);
             }
         }
         (SkillId::Liuli, Timing::TargetConfirmed) => {
-            liuli_execute_trigger(state, seat, subject_frame_idx);
+            liuli_execute_trigger(state, seat, ctx.subject_frame_idx);
         }
         _ => {}
     }

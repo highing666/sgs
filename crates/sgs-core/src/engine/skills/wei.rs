@@ -86,15 +86,13 @@ pub(crate) fn trigger_condition_met(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
 ) -> bool {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Jianxiong, Timing::Damaged) => {
-            subject_damage_frame(state, subject_frame_idx).is_some_and(|dmg| dmg.target == seat)
+            subject_damage_frame(state, ctx.subject_frame_idx).is_some_and(|dmg| dmg.target == seat)
         }
-        (SkillId::Fankui, Timing::Damaged) => subject_damage_frame(state, subject_frame_idx)
+        (SkillId::Fankui, Timing::Damaged) => subject_damage_frame(state, ctx.subject_frame_idx)
             .is_some_and(|dmg| {
                 dmg.target == seat
                     && dmg.source.is_some_and(|src| {
@@ -110,36 +108,38 @@ pub(crate) fn trigger_condition_met(
                     })
             }),
         (SkillId::Guicai, Timing::JudgeRetrial) => {
-            subject_judge_frame(state, subject_frame_idx).is_some()
+            subject_judge_frame(state, ctx.subject_frame_idx).is_some()
                 && can_seat_retrial(state, seat)
                 && has_eligible_retrial_card(state, seat, false, true)
         }
-        (SkillId::Tiandu, Timing::JudgeResolved) => subject_judge_frame(state, subject_frame_idx)
-            .is_some_and(|j| {
+        (SkillId::Tiandu, Timing::JudgeResolved) => {
+            subject_judge_frame(state, ctx.subject_frame_idx).is_some_and(|j| {
                 j.seat == seat
                     && j.card_id
                         .is_some_and(|c| state.zones.zone_of(c) == Zone::ProcessingZone)
-            }),
-        (SkillId::Yiji, Timing::Damaged) => {
-            subject_damage_frame(state, subject_frame_idx).is_some_and(|dmg| dmg.target == seat)
+            })
         }
-        (SkillId::Tuxi, Timing::PhaseDrawCount) => subject_phase_frame(state, subject_frame_idx)
-            .is_some_and(|pf| {
+        (SkillId::Yiji, Timing::Damaged) => {
+            subject_damage_frame(state, ctx.subject_frame_idx).is_some_and(|dmg| dmg.target == seat)
+        }
+        (SkillId::Tuxi, Timing::PhaseDrawCount) => {
+            subject_phase_frame(state, ctx.subject_frame_idx).is_some_and(|pf| {
                 pf.seat == seat
                     && pf.phase == Phase::Draw
                     && pf.draw_count > 0
                     && !other_alive_seats_with_hand(state, seat).is_empty()
-            }),
+            })
+        }
         (SkillId::Luoshen, Timing::PhasePrepareStart) => {
-            subject_phase_frame(state, subject_frame_idx)
+            subject_phase_frame(state, ctx.subject_frame_idx)
                 .is_some_and(|pf| pf.seat == seat && pf.phase == Phase::Prepare)
         }
-        (SkillId::Jieming, Timing::Damaged) => subject_damage_frame(state, subject_frame_idx)
+        (SkillId::Jieming, Timing::Damaged) => subject_damage_frame(state, ctx.subject_frame_idx)
             .is_some_and(|dmg| {
                 dmg.target == seat && !jieming_eligible_targets(state, seat).is_empty()
             }),
-        (SkillId::Xingshang, Timing::BeforeDeath) => subject_death_frame(state, subject_frame_idx)
-            .is_some_and(|death| {
+        (SkillId::Xingshang, Timing::BeforeDeath) => {
+            subject_death_frame(state, ctx.subject_frame_idx).is_some_and(|death| {
                 death.dead_seat != seat
                     && seat_has_pickable_card(
                         state,
@@ -148,25 +148,27 @@ pub(crate) fn trigger_condition_met(
                         ZoneFilter::HAND_AND_EQUIP,
                         MoveReason::Obtain,
                     )
-            }),
-        (SkillId::Fangzhu, Timing::Damaged) => subject_damage_frame(state, subject_frame_idx)
+            })
+        }
+        (SkillId::Fangzhu, Timing::Damaged) => subject_damage_frame(state, ctx.subject_frame_idx)
             .is_some_and(|dmg| {
                 dmg.target == seat && !other_alive_seats_in_order(state, seat).is_empty()
             }),
-        (SkillId::Songwei, Timing::JudgeResolved) => subject_judge_frame(state, subject_frame_idx)
-            .is_some_and(|j| {
+        (SkillId::Songwei, Timing::JudgeResolved) => {
+            subject_judge_frame(state, ctx.subject_frame_idx).is_some_and(|j| {
                 j.seat == seat
                     && j.result.is_some_and(|r| r.suit.color() == CardColor::Black)
                     && find_lord_with_skill(state, SkillId::Songwei)
                         .is_some_and(|lord| lord != seat)
-            }),
+            })
+        }
         (
             SkillId::Qiaobian,
             Timing::PhaseJudgeStart
             | Timing::PhaseDrawStart
             | Timing::PhasePlayStart
             | Timing::PhaseDiscardStart,
-        ) => qiaobian_trigger_condition_met(state, seat, timing, subject_frame_idx),
+        ) => qiaobian_trigger_condition_met(state, seat, ctx.timing, ctx.subject_frame_idx),
         _ => false,
     }
 }
@@ -175,13 +177,11 @@ pub(crate) fn trigger_max_repeats(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
 ) -> u8 {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Fankui | SkillId::Yiji | SkillId::Jieming, Timing::Damaged) => {
-            subject_damage_frame(state, subject_frame_idx)
+            subject_damage_frame(state, ctx.subject_frame_idx)
                 .filter(|dmg| dmg.target == seat)
                 .map_or(1, |dmg| dmg.amount.max(1))
         }
@@ -193,15 +193,13 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     state: &mut GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
     sink: &mut S,
 ) {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Jianxiong, Timing::Damaged) => {
             let mut obtain_moves: FixedVec<(CardId, Zone, Option<CardKind>), 4> = FixedVec::new();
-            if let Some(dmg) = subject_damage_frame(state, subject_frame_idx)
+            if let Some(dmg) = subject_damage_frame(state, ctx.subject_frame_idx)
                 && let Some(cp) = dmg.from_card
             {
                 for &card_id in cp.cards.iter() {
@@ -222,7 +220,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             }
         }
         (SkillId::Fankui, Timing::Damaged) => {
-            if let Some(dmg) = subject_damage_frame(state, subject_frame_idx)
+            if let Some(dmg) = subject_damage_frame(state, ctx.subject_frame_idx)
                 && let Some(src) = dmg.source
                 && src != seat
                 && state.players[src.index()].alive
@@ -250,7 +248,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             push_retrial_select(state, seat, RetrialMode::ReplaceToDiscard, false, true);
         }
         (SkillId::Tiandu, Timing::JudgeResolved) => {
-            if let Some(j) = subject_judge_frame(state, subject_frame_idx)
+            if let Some(j) = subject_judge_frame(state, ctx.subject_frame_idx)
                 && j.seat == seat
                 && let Some(c) = j.card_id
                 && state.zones.zone_of(c) == Zone::ProcessingZone
@@ -278,7 +276,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
                 SkillActionFrame::new(
                     seat,
                     SkillActionState::Wei(WeiSkillState::TuxiSelectTargets {
-                        phase_frame_idx: subject_frame_idx,
+                        phase_frame_idx: ctx.subject_frame_idx,
                     }),
                 ),
             );
@@ -302,7 +300,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             );
         }
         (SkillId::Xingshang, Timing::BeforeDeath) => {
-            if let Some(death) = subject_death_frame(state, subject_frame_idx)
+            if let Some(death) = subject_death_frame(state, ctx.subject_frame_idx)
                 && death.dead_seat != seat
             {
                 let dead_seat = death.dead_seat;
@@ -343,7 +341,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             | Timing::PhaseDrawStart
             | Timing::PhasePlayStart
             | Timing::PhaseDiscardStart,
-        ) => qiaobian_execute_trigger(state, seat, subject_frame_idx),
+        ) => qiaobian_execute_trigger(state, seat, ctx.subject_frame_idx),
         _ => {}
     }
 }
@@ -416,9 +414,14 @@ pub(crate) fn step_skill_action(
         WeiSkillState::TuxiSelectTargets { phase_frame_idx } => {
             tuxi_step_select_targets(state, owner, phase_frame_idx)
         }
-        WeiSkillState::TuxiPickLoop { targets, cursor } => {
-            tuxi_step_pick_loop(state, owner, targets, cursor)
-        }
+        WeiSkillState::TuxiPickLoop { targets, cursor } => step_blind_hand_pick_loop(
+            state,
+            owner,
+            targets,
+            cursor,
+            |targets, cursor| WeiSkillState::TuxiPickLoop { targets, cursor },
+            ChooseZoneReason::Tuxi,
+        ),
         WeiSkillState::LuoshenStartJudge => luoshen_step_start_judge(state, owner),
         WeiSkillState::LuoshenAskContinue => luoshen_step_ask_continue(state, owner),
         WeiSkillState::LuoshenAwaitJudge | WeiSkillState::LuoshenDone => {
@@ -435,9 +438,14 @@ pub(crate) fn step_skill_action(
         WeiSkillState::FangzhuSelectTarget => fangzhu_step(state, owner),
         WeiSkillState::QiaobianSelectDiscard { .. } => qiaobian_step_select_discard(state, owner),
         WeiSkillState::QiaobianDrawSelectTargets => qiaobian_step_draw_select_targets(state, owner),
-        WeiSkillState::QiaobianDrawPickLoop { targets, cursor } => {
-            qiaobian_step_draw_pick_loop(state, owner, targets, cursor)
-        }
+        WeiSkillState::QiaobianDrawPickLoop { targets, cursor } => step_blind_hand_pick_loop(
+            state,
+            owner,
+            targets,
+            cursor,
+            |targets, cursor| WeiSkillState::QiaobianDrawPickLoop { targets, cursor },
+            ChooseZoneReason::QiaobianDraw,
+        ),
         WeiSkillState::QiaobianMoveSelectSource => qiaobian_step_move_select_source(state, owner),
         WeiSkillState::QiaobianMovePickCard { source } => {
             qiaobian_step_move_pick_card(state, owner, source)
@@ -654,11 +662,16 @@ fn tuxi_step_select_targets(
     true
 }
 
-fn tuxi_step_pick_loop(
+/// Shared blind-hand pick loop used by both `Tuxi` and `Qiaobian` Draw-skip:
+/// advances through `targets` starting at `cursor`, pushing a `ChooseZoneCard` hand-obtain frame
+/// for each alive target with at least one card in `Hand`.
+fn step_blind_hand_pick_loop(
     state: &mut GameState,
     owner: Seat,
     targets: FixedVec<Seat, 8>,
     mut cursor: u8,
+    next_state: fn(FixedVec<Seat, 8>, u8) -> WeiSkillState,
+    reason: ChooseZoneReason,
 ) -> bool {
     if !state.players[owner.index()].alive {
         state.stack.pop();
@@ -669,10 +682,7 @@ fn tuxi_step_pick_loop(
         if state.players[target.index()].alive && !state.zones.hand(target).is_empty() {
             replace_top_skill_action(
                 state,
-                SkillActionFrame::new(
-                    owner,
-                    SkillActionState::Wei(WeiSkillState::TuxiPickLoop { targets, cursor }),
-                ),
+                SkillActionFrame::new(owner, SkillActionState::Wei(next_state(targets, cursor))),
             );
             push_choose_zone_card(
                 state,
@@ -680,7 +690,7 @@ fn tuxi_step_pick_loop(
                     allow_hand: true,
                     allow_equip: false,
                     allow_judge: false,
-                    reason: ChooseZoneReason::Tuxi,
+                    reason,
                     ..ChooseZoneRequest::new(owner, target, Zone::Hand(owner), MoveReason::Obtain)
                 },
             );
@@ -1223,43 +1233,6 @@ fn qiaobian_step_draw_select_targets(state: &mut GameState, owner: Seat) -> bool
     true
 }
 
-fn qiaobian_step_draw_pick_loop(
-    state: &mut GameState,
-    owner: Seat,
-    targets: FixedVec<Seat, 8>,
-    mut cursor: u8,
-) -> bool {
-    if !state.players[owner.index()].alive {
-        state.stack.pop();
-        return false;
-    }
-    while let Some(&target) = targets.get(usize::from(cursor)) {
-        cursor = cursor.saturating_add(1);
-        if state.players[target.index()].alive && !state.zones.hand(target).is_empty() {
-            replace_top_skill_action(
-                state,
-                SkillActionFrame::new(
-                    owner,
-                    SkillActionState::Wei(WeiSkillState::QiaobianDrawPickLoop { targets, cursor }),
-                ),
-            );
-            push_choose_zone_card(
-                state,
-                ChooseZoneRequest {
-                    allow_hand: true,
-                    allow_equip: false,
-                    allow_judge: false,
-                    reason: ChooseZoneReason::QiaobianDraw,
-                    ..ChooseZoneRequest::new(owner, target, Zone::Hand(owner), MoveReason::Obtain)
-                },
-            );
-            return false;
-        }
-    }
-    state.stack.pop();
-    false
-}
-
 fn qiaobian_step_move_select_source(state: &mut GameState, owner: Seat) -> bool {
     if !state.players[owner.index()].alive || qiaobian_movable_sources(state, owner).is_empty() {
         state.stack.pop();
@@ -1308,10 +1281,10 @@ fn qiaobian_step_move_select_dest(
 }
 
 fn qiaobian_decision_move_pick_card(state: &GameState, source: Seat) -> Decision {
-    let mut equip_mask = 0u8;
+    let mut equip_mask = crate::types::EquipSlotMask::EMPTY;
     for slot in EquipSlot::ALL {
         if qiaobian_equip_slot_movable(state, source, slot) {
-            equip_mask |= 1 << slot.index();
+            equip_mask.insert(slot);
         }
     }
     let mut judge_cards = FixedVec::<JudgeCard, 4>::new();

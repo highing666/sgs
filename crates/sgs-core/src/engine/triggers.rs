@@ -15,6 +15,25 @@ const EXTRA_SKILL_SLOT_BASE: usize = 4;
 const EQUIP_SLOT_BASE: usize = 8;
 const CROSS_SEAT_SLOT_BASE: usize = 13;
 
+/// Bundled trigger-window context passed through condition, repeat, and execution dispatch.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TriggerCtx {
+    pub timing: Timing,
+    pub move_batch_idx: Option<u8>,
+    pub subject_frame_idx: Option<u8>,
+}
+
+impl TriggerCtx {
+    #[inline]
+    pub(crate) const fn from_frame(frame: &TriggerWindowFrame) -> Self {
+        Self {
+            timing: frame.timing,
+            move_batch_idx: frame.move_batch_idx,
+            subject_frame_idx: frame.subject_frame_idx,
+        }
+    }
+}
+
 /// Push a `TriggerWindowFrame` bound to the current top frame on `state.stack`.
 pub(crate) fn push_trigger_window(
     state: &mut GameState,
@@ -67,11 +86,9 @@ pub(crate) fn push_trigger_window_for(
 fn collect_matching_skills(
     state: &GameState,
     seat: Seat,
-    timing: Timing,
     bucket: SkillBucket,
     resolved_mask: u16,
-    move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: TriggerCtx,
 ) -> FixedVec<(usize, SkillId), 8> {
     let mut out = FixedVec::new();
     let player = &state.players[seat.index()];
@@ -84,7 +101,7 @@ fn collect_matching_skills(
             return;
         }
         let meta = skill_meta(skill_id);
-        if meta.bucket != bucket || !meta.timings.contains(timing) {
+        if meta.bucket != bucket || !meta.timings.contains(ctx.timing) {
             return;
         }
         if check_lord_owner && meta.is_lord && player.role != Role::Lord {
@@ -103,14 +120,7 @@ fn collect_matching_skills(
         {
             return;
         }
-        if !skill_condition_met(
-            state,
-            seat,
-            skill_id,
-            timing,
-            move_batch_idx,
-            subject_frame_idx,
-        ) {
+        if !skill_condition_met(state, seat, skill_id, ctx) {
             return;
         }
         let _ = out.try_push((slot_idx, skill_id));
@@ -130,22 +140,18 @@ fn collect_matching_skills(
 
     match bucket {
         SkillBucket::General => {
-            for (idx, &skill_id) in
-                crate::engine::skills::collect_cross_seat_trigger_candidates(state, seat, timing)
-                    .iter()
-                    .enumerate()
+            for (idx, &skill_id) in crate::engine::skills::collect_cross_seat_trigger_candidates(
+                state, seat, ctx.timing,
+            )
+            .iter()
+            .enumerate()
             {
                 try_add(CROSS_SEAT_SLOT_BASE + idx, skill_id, false);
             }
         }
         SkillBucket::Equipment => {
-            for &(local_slot, skill_id) in crate::engine::equip::collect_trigger_candidates(
-                state,
-                seat,
-                timing,
-                move_batch_idx,
-            )
-            .iter()
+            for &(local_slot, skill_id) in
+                crate::engine::equip::collect_trigger_candidates(state, seat, ctx).iter()
             {
                 try_add(EQUIP_SLOT_BASE + local_slot, skill_id, true);
             }
@@ -156,43 +162,20 @@ fn collect_matching_skills(
     out
 }
 
-fn skill_condition_met(
-    state: &GameState,
-    seat: Seat,
-    skill_id: SkillId,
-    timing: Timing,
-    move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
-) -> bool {
+fn skill_condition_met(state: &GameState, seat: Seat, skill_id: SkillId, ctx: TriggerCtx) -> bool {
     #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(met) = crate::engine::test_hooks::trigger_condition_met(
-        state,
-        seat,
-        skill_id,
-        timing,
-        move_batch_idx,
-        subject_frame_idx,
-    ) {
+    if let Some(met) = crate::engine::test_hooks::trigger_condition_met(state, seat, skill_id, ctx)
+    {
         return met;
     }
 
     match skill_meta(skill_id).bucket {
-        SkillBucket::General => crate::engine::skills::trigger_condition_met(
-            state,
-            seat,
-            skill_id,
-            timing,
-            move_batch_idx,
-            subject_frame_idx,
-        ),
-        SkillBucket::Equipment => crate::engine::equip::trigger_condition_met(
-            state,
-            seat,
-            skill_id,
-            timing,
-            move_batch_idx,
-            subject_frame_idx,
-        ),
+        SkillBucket::General => {
+            crate::engine::skills::trigger_condition_met(state, seat, skill_id, ctx)
+        }
+        SkillBucket::Equipment => {
+            crate::engine::equip::trigger_condition_met(state, seat, skill_id, ctx)
+        }
         SkillBucket::Rule => false,
     }
 }
@@ -202,49 +185,27 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     state: &mut GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: TriggerCtx,
     sink: &mut S,
 ) {
     sink.emit(GameEvent::SkillTriggered {
         seat,
         skill_id,
-        timing,
+        timing: ctx.timing,
     });
 
     #[cfg(any(test, feature = "test-hooks"))]
-    if crate::engine::test_hooks::execute_trigger_skill(
-        state,
-        seat,
-        skill_id,
-        timing,
-        move_batch_idx,
-        subject_frame_idx,
-        sink,
-    ) {
+    if crate::engine::test_hooks::execute_trigger_skill(state, seat, skill_id, ctx, sink) {
         return;
     }
 
     match skill_meta(skill_id).bucket {
-        SkillBucket::General => crate::engine::skills::execute_trigger_skill(
-            state,
-            seat,
-            skill_id,
-            timing,
-            move_batch_idx,
-            subject_frame_idx,
-            sink,
-        ),
-        SkillBucket::Equipment => crate::engine::equip::execute_trigger_skill(
-            state,
-            seat,
-            skill_id,
-            timing,
-            move_batch_idx,
-            subject_frame_idx,
-            sink,
-        ),
+        SkillBucket::General => {
+            crate::engine::skills::execute_trigger_skill(state, seat, skill_id, ctx, sink)
+        }
+        SkillBucket::Equipment => {
+            crate::engine::equip::execute_trigger_skill(state, seat, skill_id, ctx, sink)
+        }
         SkillBucket::Rule => {}
     }
 }
@@ -266,15 +227,11 @@ fn mark_trigger_slot_used(
     slot_idx: usize,
     skill_id: SkillId,
 ) {
+    let ctx = TriggerCtx::from_frame(frame);
     let max_repeats = match skill_meta(skill_id).bucket {
-        SkillBucket::General => crate::engine::skills::trigger_max_repeats(
-            state,
-            seat,
-            skill_id,
-            frame.timing,
-            frame.move_batch_idx,
-            frame.subject_frame_idx,
-        ),
+        SkillBucket::General => {
+            crate::engine::skills::trigger_max_repeats(state, seat, skill_id, ctx)
+        }
         SkillBucket::Equipment | SkillBucket::Rule => 1,
     }
     .max(1);
@@ -323,22 +280,12 @@ pub(crate) fn step_trigger_window<S: EventSink>(state: &mut GameState, sink: &mu
                     return false;
                 }
 
-                let timing = frame.timing;
                 let bucket = SkillBucket::ORDER[usize::from(frame.bucket_idx)];
                 let seat = Seat((frame.origin_seat.0 + frame.seat_offset) % SEAT_COUNT);
                 let resolved_mask = frame.resolved_mask;
-                let move_batch_idx = frame.move_batch_idx;
-                let subject_frame_idx = frame.subject_frame_idx;
+                let ctx = TriggerCtx::from_frame(&frame);
 
-                let matching = collect_matching_skills(
-                    state,
-                    seat,
-                    timing,
-                    bucket,
-                    resolved_mask,
-                    move_batch_idx,
-                    subject_frame_idx,
-                );
+                let matching = collect_matching_skills(state, seat, bucket, resolved_mask, ctx);
 
                 if matching.is_empty() {
                     advance_cursor(&mut frame);
@@ -353,15 +300,7 @@ pub(crate) fn step_trigger_window<S: EventSink>(state: &mut GameState, sink: &mu
                     if let Some(slot) = state.stack.last_mut() {
                         slot.frame = Frame::TriggerWindow(frame);
                     }
-                    execute_trigger_skill(
-                        state,
-                        seat,
-                        locked_skill,
-                        timing,
-                        move_batch_idx,
-                        subject_frame_idx,
-                        sink,
-                    );
+                    execute_trigger_skill(state, seat, locked_skill, ctx, sink);
                     return false;
                 }
 
@@ -403,15 +342,8 @@ pub(crate) fn collect_awaiting_trigger_skills(
 ) -> FixedVec<SkillId, 8> {
     let bucket = SkillBucket::ORDER[usize::from(frame.bucket_idx)];
     let seat = Seat((frame.origin_seat.0 + frame.seat_offset) % SEAT_COUNT);
-    let matching = collect_matching_skills(
-        state,
-        seat,
-        frame.timing,
-        bucket,
-        frame.resolved_mask,
-        frame.move_batch_idx,
-        frame.subject_frame_idx,
-    );
+    let ctx = TriggerCtx::from_frame(frame);
+    let matching = collect_matching_skills(state, seat, bucket, frame.resolved_mask, ctx);
     let mut out = FixedVec::new();
     for &(_, sid) in matching.iter() {
         let _ = out.try_push(sid);
@@ -431,11 +363,9 @@ pub(crate) fn apply_trigger_choice<S: EventSink>(
     let Frame::TriggerWindow(mut frame) = top.frame else {
         return;
     };
-    let timing = frame.timing;
     let bucket = SkillBucket::ORDER[usize::from(frame.bucket_idx)];
     let seat = Seat((frame.origin_seat.0 + frame.seat_offset) % SEAT_COUNT);
-    let move_batch_idx = frame.move_batch_idx;
-    let subject_frame_idx = frame.subject_frame_idx;
+    let ctx = TriggerCtx::from_frame(&frame);
 
     match chosen {
         None => {
@@ -446,15 +376,7 @@ pub(crate) fn apply_trigger_choice<S: EventSink>(
             }
         }
         Some(skill_id) => {
-            let matching = collect_matching_skills(
-                state,
-                seat,
-                timing,
-                bucket,
-                frame.resolved_mask,
-                move_batch_idx,
-                subject_frame_idx,
-            );
+            let matching = collect_matching_skills(state, seat, bucket, frame.resolved_mask, ctx);
             if let Some(&(slot_idx, _)) = matching.iter().find(|&&(_, sid)| sid == skill_id) {
                 mark_trigger_slot_used(state, &mut frame, seat, slot_idx, skill_id);
             }
@@ -462,15 +384,7 @@ pub(crate) fn apply_trigger_choice<S: EventSink>(
             if let Some(slot) = state.stack.last_mut() {
                 slot.frame = Frame::TriggerWindow(frame);
             }
-            execute_trigger_skill(
-                state,
-                seat,
-                skill_id,
-                timing,
-                move_batch_idx,
-                subject_frame_idx,
-                sink,
-            );
+            execute_trigger_skill(state, seat, skill_id, ctx, sink);
         }
     }
 }

@@ -15,6 +15,7 @@ pub(crate) mod wu_offense;
 use crate::deck::general_def;
 use crate::engine::FrameReturn;
 use crate::engine::decision::{Decision, ValidatedPick};
+use crate::engine::triggers::TriggerCtx;
 use crate::events::EventSink;
 use crate::protocol::{Action, ActionError, RespondKind, UsableSkillHint};
 use crate::skills::{
@@ -119,10 +120,11 @@ pub(crate) fn replace_top_skill_action(state: &mut GameState, frame: SkillAction
 
 #[inline]
 pub(crate) fn is_hand_or_equip(state: &GameState, seat: Seat, card_id: CardId) -> bool {
-    matches!(
-        state.zones.zone_of(card_id),
-        Zone::Hand(s) | Zone::EquipmentZone(s, _) if s == seat
-    )
+    card_id.index() < crate::types::CARD_COUNT
+        && matches!(
+            state.zones.zone_of(card_id),
+            Zone::Hand(s) | Zone::EquipmentZone(s, _) if s == seat
+        )
 }
 
 // =============================================================================
@@ -263,18 +265,16 @@ pub(crate) fn trigger_condition_met(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: TriggerCtx,
 ) -> bool {
     dispatch_faction_skill!(
         skill_id,
-        wei => wei::trigger_condition_met(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx),
-        shu_combat => shu_combat::trigger_condition_met(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx),
-        shu_strategy => shu_strategy::trigger_condition_met(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx),
-        wu_offense => wu_offense::trigger_condition_met(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx),
-        wu_economy => wu_economy::trigger_condition_met(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx),
-        qun => qun::trigger_condition_met(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx),
+        wei => wei::trigger_condition_met(state, seat, skill_id, ctx),
+        shu_combat => shu_combat::trigger_condition_met(state, seat, skill_id, ctx),
+        shu_strategy => shu_strategy::trigger_condition_met(state, seat, skill_id, ctx),
+        wu_offense => wu_offense::trigger_condition_met(state, seat, skill_id, ctx),
+        wu_economy => wu_economy::trigger_condition_met(state, seat, skill_id, ctx),
+        qun => qun::trigger_condition_met(state, seat, skill_id, ctx),
         non_general => false,
     )
 }
@@ -283,17 +283,15 @@ pub(crate) fn trigger_max_repeats(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: TriggerCtx,
 ) -> u8 {
     dispatch_faction_skill!(
         skill_id,
-        wei => wei::trigger_max_repeats(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx),
+        wei => wei::trigger_max_repeats(state, seat, skill_id, ctx),
         shu_combat => 1,
         shu_strategy => 1,
-        wu_offense => wu_offense::trigger_max_repeats(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx),
-        wu_economy => wu_economy::trigger_max_repeats(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx),
+        wu_offense => wu_offense::trigger_max_repeats(state, seat, skill_id, ctx),
+        wu_economy => wu_economy::trigger_max_repeats(state, seat, skill_id, ctx),
         qun => 1,
         non_general => 1,
     )
@@ -303,19 +301,17 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     state: &mut GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: TriggerCtx,
     sink: &mut S,
 ) {
     dispatch_faction_skill!(
         skill_id,
-        wei => wei::execute_trigger_skill(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx, sink),
-        shu_combat => shu_combat::execute_trigger_skill(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx, sink),
-        shu_strategy => shu_strategy::execute_trigger_skill(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx, sink),
-        wu_offense => wu_offense::execute_trigger_skill(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx, sink),
-        wu_economy => wu_economy::execute_trigger_skill(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx, sink),
-        qun => qun::execute_trigger_skill(state, seat, skill_id, timing, move_batch_idx, subject_frame_idx, sink),
+        wei => wei::execute_trigger_skill(state, seat, skill_id, ctx, sink),
+        shu_combat => shu_combat::execute_trigger_skill(state, seat, skill_id, ctx, sink),
+        shu_strategy => shu_strategy::execute_trigger_skill(state, seat, skill_id, ctx, sink),
+        wu_offense => wu_offense::execute_trigger_skill(state, seat, skill_id, ctx, sink),
+        wu_economy => wu_economy::execute_trigger_skill(state, seat, skill_id, ctx, sink),
+        qun => qun::execute_trigger_skill(state, seat, skill_id, ctx, sink),
         non_general => {},
     )
 }

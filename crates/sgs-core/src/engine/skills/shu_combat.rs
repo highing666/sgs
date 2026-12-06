@@ -89,21 +89,20 @@ pub(crate) fn trigger_condition_met(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
 ) -> bool {
-    match (skill_id, timing) {
-        (SkillId::Tieqi, Timing::TargetSpecified) => subject_slash_frame(state, subject_frame_idx)
-            .is_some_and(|slash| {
+    match (skill_id, ctx.timing) {
+        (SkillId::Tieqi, Timing::TargetSpecified) => {
+            subject_slash_frame(state, ctx.subject_frame_idx).is_some_and(|slash| {
                 slash.user == seat
                     && slash
                         .targets
                         .get(usize::from(slash.target_idx))
                         .is_some_and(|&t| state.players[t.index()].alive)
-            }),
+            })
+        }
         (SkillId::Yajiao, Timing::CardUsing | Timing::CardResponded) => {
-            yajiao_subject_card_kind(state, seat, subject_frame_idx).is_some()
+            yajiao_subject_card_kind(state, seat, ctx.subject_frame_idx).is_some()
                 && (!state.zones.draw_pile().is_empty() || !state.zones.discard_pile().is_empty())
         }
         _ => false,
@@ -114,17 +113,15 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     state: &mut GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
     sink: &mut S,
 ) {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Tieqi, Timing::TargetSpecified) => {
-            tieqi_execute_trigger(state, seat, subject_frame_idx);
+            tieqi_execute_trigger(state, seat, ctx.subject_frame_idx);
         }
         (SkillId::Yajiao, Timing::CardUsing | Timing::CardResponded) => {
-            yajiao_execute_trigger(state, seat, subject_frame_idx, sink);
+            yajiao_execute_trigger(state, seat, ctx.subject_frame_idx, sink);
         }
         _ => {}
     }
