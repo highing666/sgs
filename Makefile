@@ -1,4 +1,4 @@
-.PHONY: gen-ts check-sandbox check-fast check-deep build-release worktree-setup worktree-add
+.PHONY: gen-ts check-sandbox check-fast check-e2e check-deep build-release worktree-setup worktree-add
 
 # Default macOS CommandLineTools paths when running inside a sandbox where
 # /var/db/xcode_select_link is unreadable. No-op on Linux CI or custom toolchains.
@@ -32,6 +32,11 @@ check-sandbox:
 
 check-fast: check-sandbox
 	cargo test -p sgs-server
+
+check-e2e:
+	cd web && npm run build
+	cargo build -p sgs-server
+	cd web && npm run test:e2e
 
 check-deep:
 	cargo test --workspace --all-features

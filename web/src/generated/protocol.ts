@@ -164,6 +164,40 @@ card_id: CardId | null, expected_from: Zone, actual_zone: Zone, reason: MoveReas
 
 export type HealthResponse = { status: string, version: string, protocol_version: number, };
 
-export type ClientMessage = { "type": "Ping", seq: number, } | { "type": "JoinRoom", nickname: string, session_token: string | null, } | { "type": "SubmitAction", prompt_id: PromptId, action: Action, };
+export type RoomId = string;
 
-export type ServerMessage = { "type": "Welcome", protocol_version: number, server_version: string, } | { "type": "Pong", seq: number, } | { "type": "ActionRejected", prompt_id: PromptId, reason: string, } | { "type": "Error", reason: string, };
+export type MemberId = string;
+
+export type AiPreset = "Fast" | "Standard" | "Master";
+
+export type RoomPhase = "Lobby" | "Drafting" | "Playing" | "Finished";
+
+export type RoomSettings = { ai_preset: AiPreset, 
+/**
+ * Maximum AI thinking budget per decision step (ms).
+ */
+ai_max_think_ms: number, 
+/**
+ * Minimum display pacing interval between consecutive AI steps (ms, default 500).
+ */
+ai_min_step_delay_ms: number, 
+/**
+ * Optional per-prompt decision time limit for human players (seconds; `None` = unlimited).
+ */
+human_turn_timeout_secs: number | null, };
+
+export type RoomMemberView = { member_id: MemberId, nickname: string, online: boolean, is_host: boolean, seat: Seat | null, ai_takeover: boolean, };
+
+export type RoomPublicState = { room_id: RoomId, phase: RoomPhase, host_member_id: MemberId | null, max_humans: number, settings: RoomSettings, members: Array<RoomMemberView>, };
+
+export type ErrorCode = "InvalidMessage" | "InvalidNickname" | "NicknameTaken" | "RoomFull" | "MatchInProgress" | "InvalidSessionToken" | "SessionSuperseded" | "NotInRoom" | "NotHost" | "InvalidSettings" | "MemberNotFound" | "MemberNotOffline" | "TargetNotOnline" | "InvalidPasscode" | "NotLocalhost" | "InvalidPhase";
+
+export type RoomControl = { "type": "UpdateSettings", settings: RoomSettings, } | { "type": "KickOfflineMember", member_id: MemberId, } | { "type": "TransferHost", target_member_id: MemberId, } | { "type": "TakeoverHost", 
+/**
+ * `None` uses localhost loopback privilege; `Some(code)` validates the startup one-time passcode.
+ */
+passcode: string | null, } | { "type": "LeaveRoom" };
+
+export type ClientMessage = { "type": "Ping", seq: number, } | { "type": "JoinRoom", nickname: string, session_token: string | null, } | { "type": "RoomControl", control: RoomControl, } | { "type": "SubmitAction", prompt_id: PromptId, action: Action, };
+
+export type ServerMessage = { "type": "Welcome", protocol_version: number, server_version: string, is_loopback: boolean, } | { "type": "SessionAssigned", room_id: RoomId, member_id: MemberId, nickname: string, session_token: string, reconnected: boolean, } | { "type": "RoomSnapshot", room: RoomPublicState, } | { "type": "Pong", seq: number, } | { "type": "ActionRejected", prompt_id: PromptId, reason: string, } | { "type": "Error", code: ErrorCode, reason: string, };
