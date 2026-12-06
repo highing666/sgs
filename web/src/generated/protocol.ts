@@ -124,11 +124,11 @@ export type DyingContext = { dying_seat: Seat, peaches_needed: number, allow_alc
 
 export type ChooseZoneReason = "Snatch" | "Dismantlement" | "IceSword" | "KylinBow" | "SkillPick" | "Fankui" | "Tuxi" | "QiaobianDraw" | "QiaobianMove" | "Liyu";
 
-export type SelectCardsReason = "DiscardPhase" | "Pindian" | "FireAttackShow" | "FireAttackDiscard" | "AxeForceHit" | "DoubleSwordsDiscard" | "AmazingGrace" | "SkillDiscard" | "Retrial" | "QiaobianSkip" | "YijueShow" | "TieqiDiscard" | "LiuliDiscard" | "JizhiDiscard";
+export type SelectCardsReason = "DiscardPhase" | "Pindian" | "FireAttackShow" | "FireAttackDiscard" | "AxeForceHit" | "DoubleSwordsDiscard" | "AmazingGrace" | "Retrial" | "QiaobianSkip" | "YijueShow" | "TieqiDiscard" | "LiuliDiscard" | "JizhiDiscard";
 
-export type SelectTargetsReason = "SkillTarget" | "ExtraTargets" | "TransferTarget" | "CancelTarget" | "Fangzhu" | "Jieming" | "Tuxi" | "QiaobianDraw" | "QiaobianMoveSource" | "QiaobianMoveDest" | "YajiaoGive" | "Lianying" | "QuhuDamage" | "LiyuDuel" | "Leiji" | "LuanwuSlash";
+export type SelectTargetsReason = "SkillTarget" | "TransferTarget" | "CancelTarget" | "Fangzhu" | "Jieming" | "Tuxi" | "QiaobianDraw" | "QiaobianMoveSource" | "QiaobianMoveDest" | "YajiaoGive" | "Lianying" | "QuhuDamage" | "LiyuDuel" | "Leiji" | "LuanwuSlash";
 
-export type ChooseOptionReason = "DoubleSwordsChoice" | "BladeFollowUp" | "FanConvertFire" | "IceSwordPrevent" | "FanjianChoice" | "LuanwuChoice" | "GenericChoice" | "RendeVirtualBasic" | "YijueHeal" | "YajiaoDiscard";
+export type ChooseOptionReason = "DoubleSwordsChoice" | "FanjianChoice" | "RendeVirtualBasic" | "YijueHeal" | "YajiaoDiscard";
 
 export type TriggerSkillOption = { skill_id: SkillId, source: SkillSource, equip_slot: EquipSlot | null, };
 

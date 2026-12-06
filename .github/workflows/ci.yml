@@ -42,3 +42,19 @@ jobs:
 
       - name: Run Fast Gate
         run: make check-fast
+
+  deep-gate:
+    name: Deep Gate (All Features + 1,000-Game Self-Play)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Deep Gate
+        run: make check-deep

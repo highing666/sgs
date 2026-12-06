@@ -281,7 +281,6 @@ pub enum SelectCardsReason {
     AxeForceHit,
     DoubleSwordsDiscard,
     AmazingGrace,
-    SkillDiscard,
     Retrial,
     QiaobianSkip,
     YijueShow,
@@ -294,7 +293,6 @@ pub enum SelectCardsReason {
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 pub enum SelectTargetsReason {
     SkillTarget,
-    ExtraTargets,
     TransferTarget,
     CancelTarget,
     Fangzhu,
@@ -315,12 +313,7 @@ pub enum SelectTargetsReason {
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 pub enum ChooseOptionReason {
     DoubleSwordsChoice,
-    BladeFollowUp,
-    FanConvertFire,
-    IceSwordPrevent,
     FanjianChoice,
-    LuanwuChoice,
-    GenericChoice,
     RendeVirtualBasic,
     YijueHeal,
     YajiaoDiscard,
