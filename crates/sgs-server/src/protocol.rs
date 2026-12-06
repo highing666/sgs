@@ -146,4 +146,82 @@ mod ts_export_tests {
             "web/src/generated/protocol.ts is out of sync with Rust ts-rs types; run `make gen-ts`"
         );
     }
+
+    /// Guards against exporting dead `pub` wire-protocol `*Reason` enum variants
+    /// (invisible to rustc's `dead_code` lint) to `web/src/generated/protocol.ts`.
+    #[test]
+    fn every_protocol_reason_variant_is_constructed_in_engine() {
+        use std::fs;
+        use std::path::{Path, PathBuf};
+
+        fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    collect_rs_files(&path, out);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let core_src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sgs-core/src");
+        let proto_path = core_src_dir.join("protocol.rs");
+        let proto_src = fs::read_to_string(&proto_path).expect("read protocol.rs");
+
+        let mut files = Vec::new();
+        collect_rs_files(&core_src_dir, &mut files);
+        let mut engine_src = String::new();
+        for path in files {
+            if path == proto_path {
+                continue;
+            }
+            let text = fs::read_to_string(&path).expect("read rs file");
+            let non_test = text.split("#[cfg(test)]").next().unwrap_or(&text);
+            engine_src.push_str(non_test);
+            engine_src.push('\n');
+        }
+
+        let mut dead_variants = Vec::new();
+        for enum_name in [
+            "ChooseZoneReason",
+            "SelectCardsReason",
+            "SelectTargetsReason",
+            "ChooseOptionReason",
+        ] {
+            let header = format!("pub enum {enum_name} {{");
+            let after = proto_src
+                .split_once(&header)
+                .unwrap_or_else(|| panic!("missing `{header}` in protocol.rs"))
+                .1;
+            let body = after
+                .split_once('}')
+                .unwrap_or_else(|| panic!("unterminated `{header}` in protocol.rs"))
+                .0;
+
+            let mut variant_count = 0usize;
+            for raw_line in body.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                    continue;
+                }
+                let variant = line.trim_end_matches(',').trim();
+                if variant.is_empty() {
+                    continue;
+                }
+                variant_count += 1;
+                let qualified = format!("{enum_name}::{variant}");
+                if !engine_src.contains(&qualified) {
+                    dead_variants.push(qualified);
+                }
+            }
+            assert!(variant_count > 0, "parsed 0 variants for {enum_name}");
+        }
+
+        assert!(
+            dead_variants.is_empty(),
+            "unused wire-protocol *Reason enum variants found in crates/sgs-core/src/protocol.rs \
+             (remove dead variants and re-run `make gen-ts`): {dead_variants:?}"
+        );
+    }
 }

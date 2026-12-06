@@ -54,6 +54,7 @@ pub fn distance(state: &GameState, from: Seat, to: Seat) -> Option<u8> {
     if state.zones.equip(to, EquipSlot::DefensiveHorse).is_some() {
         delta += 1;
     }
+    delta += crate::engine::skills::distance_modifier(state, from, to);
 
     Some((base + delta).max(1) as u8)
 }
@@ -81,7 +82,10 @@ pub fn in_attack_range(state: &GameState, from: Seat, to: Seat) -> bool {
 /// Pure uncached hand limit for `seat` at discard phase.
 pub fn max_hand_size(state: &GameState, seat: Seat) -> usize {
     let p = &state.players[seat.index()];
-    let raw = i16::from(p.hp) + i16::from(p.hand_limit_turn_delta);
+    let base =
+        crate::engine::skills::hand_limit_base_override(state, seat).unwrap_or(i16::from(p.hp));
+    let bonus = crate::engine::skills::hand_limit_bonus(state, seat);
+    let raw = base + bonus + i16::from(p.hand_limit_turn_delta);
     raw.max(0) as usize
 }
 
@@ -97,14 +101,20 @@ pub fn countable_hand_size(state: &GameState, seat: Seat) -> usize {
         .count()
 }
 
-/// Pure uncached Play-phase Slash limit (`None` = unlimited, e.g. ZhugeCrossbow).
+/// Pure uncached Play-phase Slash limit (`None` = unlimited, e.g. ZhugeCrossbow / Paoxiao).
 pub fn slash_limit(state: &GameState, seat: Seat) -> Option<u8> {
-    if let Some(weapon_id) = state.zones.equip(seat, EquipSlot::Weapon)
-        && card_def(weapon_id).kind == CardKind::ZhugeCrossbow
-    {
-        return None;
+    match crate::engine::skills::slash_limit_modifier(state, seat) {
+        crate::engine::skills::SlashLimitMod::Banned => Some(0),
+        crate::engine::skills::SlashLimitMod::Unlimited => None,
+        crate::engine::skills::SlashLimitMod::Normal(bonus) => {
+            if let Some(weapon_id) = state.zones.equip(seat, EquipSlot::Weapon)
+                && card_def(weapon_id).kind == CardKind::ZhugeCrossbow
+            {
+                return None;
+            }
+            Some(1u8.saturating_add(bonus))
+        }
     }
-    Some(1)
 }
 
 /// Pure uncached check whether `seat` has remaining Play-phase Slash quota.
@@ -125,9 +135,14 @@ pub fn is_valid_card_target(
     if !state.players[user.index()].alive || !state.players[target.index()].alive {
         return false;
     }
+    if crate::engine::skills::is_card_target_immune(state, user, card_play, target) {
+        return false;
+    }
     match card_play.kind {
         CardKind::Slash | CardKind::FireSlash | CardKind::ThunderSlash => {
-            in_attack_range(state, user, target)
+            user != target
+                && (crate::engine::skills::slash_ignores_distance(state, user, card_play)
+                    || in_attack_range(state, user, target))
         }
         CardKind::Peach => {
             user == target && state.players[user.index()].hp < state.players[user.index()].max_hp
@@ -135,10 +150,13 @@ pub fn is_valid_card_target(
         CardKind::Alcohol => user == target,
         CardKind::Snatch => {
             user != target
-                && distance(state, user, target).is_some_and(|d| d <= 1)
+                && (crate::engine::skills::trick_ignores_distance(state, user)
+                    || distance(state, user, target).is_some_and(|d| d <= 1))
                 && seat_has_any_area_card(state, target)
         }
-        CardKind::Dismantlement => user != target && seat_has_any_area_card(state, target),
+        CardKind::Dismantlement => {
+            user != target && seat_has_any_discardable_area_card(state, user, target)
+        }
         CardKind::Duel => user != target,
         CardKind::Collateral => {
             user != target && state.zones.equip(target, EquipSlot::Weapon).is_some()
@@ -153,7 +171,8 @@ pub fn is_valid_card_target(
         }
         CardKind::SupplyShortage => {
             user != target
-                && distance(state, user, target).is_some_and(|d| d <= 1)
+                && (crate::engine::skills::trick_ignores_distance(state, user)
+                    || distance(state, user, target).is_some_and(|d| d <= 1))
                 && !has_delayed_trick(state, target, CardKind::SupplyShortage)
         }
         CardKind::SavageAssault | CardKind::ArcheryAttack => user != target,
@@ -170,6 +189,19 @@ pub fn seat_has_any_area_card(state: &GameState, seat: Seat) -> bool {
             .iter()
             .any(|&slot| state.zones.equip(seat, slot).is_some())
         || !state.zones.judge_zone(seat).is_empty()
+}
+
+/// Pure check whether `chooser` can legally discard at least one card from `target`'s areas
+/// (respects Qicai protection of Armor/Horses against other-seat discards).
+pub fn seat_has_any_discardable_area_card(state: &GameState, chooser: Seat, target: Seat) -> bool {
+    !state.zones.hand(target).is_empty()
+        || !state.zones.judge_zone(target).is_empty()
+        || EquipSlot::ALL.iter().any(|&slot| {
+            state.zones.equip(target, slot).is_some()
+                && !crate::engine::skills::equip_protected_from_other_discard(
+                    state, chooser, target, slot,
+                )
+        })
 }
 
 pub fn has_delayed_trick(state: &GameState, seat: Seat, kind: CardKind) -> bool {

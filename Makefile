@@ -1,4 +1,4 @@
-.PHONY: gen-ts check-sandbox check-fast check-deep build-release worktree-setup
+.PHONY: gen-ts check-sandbox check-fast check-deep build-release worktree-setup worktree-add
 
 # Default macOS CommandLineTools paths when running inside a sandbox where
 # /var/db/xcode_select_link is unreadable. No-op on Linux CI or custom toolchains.
@@ -16,6 +16,10 @@ check-sandbox:
 	cargo fmt --all -- --check
 	@if cargo tree -p sgs-core --prefix none | grep -q '^tokio '; then \
 		echo "ERROR: sgs-core must not depend on tokio" >&2; \
+		exit 1; \
+	fi
+	@if grep -rnE '\.(relocate_card_raw|pin_to_draw_pile_top)\(' crates/sgs-core/src/engine/skills/; then \
+		echo "ERROR: engine/skills/ must route zone changes through push_move_cards (02-core-engine §2.3)" >&2; \
 		exit 1; \
 	fi
 	cargo clippy -p sgs-core --lib -- -D warnings
@@ -37,6 +41,19 @@ build-release:
 	$(MAKE) gen-ts
 	cd web && npm run typecheck && npm run build
 	SGS_REQUIRE_WEB_DIST=1 cargo build --release -p sgs-server
+
+# Create a shared git worktree under /tmp/sgs-worktrees/<NAME> (writable by all
+# subagent sandboxes) and symlink web/node_modules.
+# Usage: make worktree-add NAME=m3-1 BRANCH=feat/m3-1 [BASE=HEAD]
+WORKTREE_ROOT ?= /tmp/sgs-worktrees
+worktree-add:
+	@if [ -z "$(NAME)" ] || [ -z "$(BRANCH)" ]; then \
+		echo "usage: make worktree-add NAME=<dir-name> BRANCH=<new-branch> [BASE=HEAD]" >&2; \
+		exit 1; \
+	fi
+	@mkdir -p "$(WORKTREE_ROOT)"
+	git worktree add -b "$(BRANCH)" "$(WORKTREE_ROOT)/$(NAME)" "$(or $(BASE),HEAD)"
+	$(MAKE) -C "$(WORKTREE_ROOT)/$(NAME)" worktree-setup
 
 # Symlink main workspace's web/node_modules into a git worktree so web checks run without `npm ci`.
 worktree-setup:

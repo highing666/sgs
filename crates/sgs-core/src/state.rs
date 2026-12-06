@@ -10,7 +10,17 @@ use crate::types::{
 
 pub const CONTINUATION_STACK_CAP: usize = 64;
 pub const MOVE_BATCH_POOL_CAP: usize = 4;
-pub const MOVE_BATCH_MAX_CARDS: usize = 32;
+pub const MOVE_BATCH_MAX_CARDS: usize = CARD_COUNT;
+
+/// Taishi Ci `Tianyi` turn-scoped Pindian outcome state.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TianyiState {
+    #[default]
+    None = 0,
+    Won = 1,
+    Lost = 2,
+}
 
 /// Per-seat mutable runtime state (zero heap, `Copy`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -32,6 +42,24 @@ pub struct PlayerState {
     pub alcohol_used_in_play: u8,
     pub slash_used_in_play: u8,
     pub skills_sealed_until_turn_end: bool,
+    /// Yijue black card: bans using/responding/converting `Hand` cards until TurnEnd (allows Equip skills).
+    pub hand_cards_banned_until_turn_end: bool,
+    /// Yijue black card: bitmask (`1 << attacker.0`) of attackers whose Heart Slash deals +1 to this seat.
+    pub yijue_heart_slash_from_mask: u8,
+    /// Jie Zhangfei Paoxiao: accumulated +1 per Jink-dodged Slash this turn, consumed on next Slash damage.
+    pub paoxiao_pending_bonus: u8,
+    /// Jie Huanggai Zhaxiang: accumulated Play-phase Slash quota bonus (`> 0` => red Slash no-dist & undodgeable).
+    pub zhaxiang_slash_bonus: u8,
+    /// Taishici Tianyi turn-scoped Pindian outcome (`None` / `Won` / `Lost`).
+    pub tianyi_state: TianyiState,
+    /// Jie Liubei Rende (phase-scoped): bitmask of seats already given cards in this Play phase.
+    pub rende_given_targets_mask: u8,
+    /// Jie Liubei Rende (phase-scoped): total cards given in this Play phase.
+    pub rende_given_count: u8,
+    /// Jie Liubei Rende (phase-scoped): whether the virtual basic card has already been used.
+    pub rende_virtual_used: bool,
+    /// Jie Liubei Jijiang (phase-scoped): locked for remainder of Play phase after active all-pass.
+    pub jijiang_locked_in_play: bool,
     pub limited_used_mask: u32,
     pub phase_skill_used_mask: u32,
     pub turn_skill_used_mask: u32,
@@ -71,6 +99,15 @@ impl PlayerState {
             alcohol_used_in_play: 0,
             slash_used_in_play: 0,
             skills_sealed_until_turn_end: false,
+            hand_cards_banned_until_turn_end: false,
+            yijue_heart_slash_from_mask: 0,
+            paoxiao_pending_bonus: 0,
+            zhaxiang_slash_bonus: 0,
+            tianyi_state: TianyiState::None,
+            rende_given_targets_mask: 0,
+            rende_given_count: 0,
+            rende_virtual_used: false,
+            jijiang_locked_in_play: false,
             limited_used_mask: 0,
             phase_skill_used_mask: 0,
             turn_skill_used_mask: 0,
@@ -100,6 +137,15 @@ impl PlayerState {
             alcohol_used_in_play: 0,
             slash_used_in_play: 0,
             skills_sealed_until_turn_end: false,
+            hand_cards_banned_until_turn_end: false,
+            yijue_heart_slash_from_mask: 0,
+            paoxiao_pending_bonus: 0,
+            zhaxiang_slash_bonus: 0,
+            tianyi_state: TianyiState::None,
+            rende_given_targets_mask: 0,
+            rende_given_count: 0,
+            rende_virtual_used: false,
+            jijiang_locked_in_play: false,
             limited_used_mask: 0,
             phase_skill_used_mask: 0,
             turn_skill_used_mask: 0,
@@ -128,6 +174,15 @@ impl PlayerState {
         h.write_u8(self.alcohol_used_in_play);
         h.write_u8(self.slash_used_in_play);
         h.write_bool(self.skills_sealed_until_turn_end);
+        h.write_bool(self.hand_cards_banned_until_turn_end);
+        h.write_u8(self.yijue_heart_slash_from_mask);
+        h.write_u8(self.paoxiao_pending_bonus);
+        h.write_u8(self.zhaxiang_slash_bonus);
+        h.write_u8(self.tianyi_state as u8);
+        h.write_u8(self.rende_given_targets_mask);
+        h.write_u8(self.rende_given_count);
+        h.write_bool(self.rende_virtual_used);
+        h.write_bool(self.jijiang_locked_in_play);
         h.write_u32(self.limited_used_mask);
         h.write_u32(self.phase_skill_used_mask);
         h.write_u32(self.turn_skill_used_mask);
@@ -502,13 +557,82 @@ pub(crate) fn hash_zone(zone: Zone, h: &mut StableHasher) {
     }
 }
 
-/// Entry in a unified `MoveCards` batch.
+/// Compact 1-byte bijective encoding of `Zone` so `MoveEntry` fits in 4 bytes and
+/// `MoveBatch` can hold all `CARD_COUNT` (160) cards atomically within the 10 KiB `GameState` budget.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackedZone(u8);
+
+impl PackedZone {
+    #[inline]
+    pub const fn pack(zone: Zone) -> Self {
+        let code = match zone {
+            Zone::DrawPile => 0,
+            Zone::DiscardPile => 1,
+            Zone::ProcessingZone => 2,
+            Zone::Hand(s) => 3 + s.0,
+            Zone::EquipmentZone(s, slot) => 11 + s.0 * 4 + (slot.index() as u8),
+            Zone::JudgeZone(s) => 43 + s.0,
+            Zone::SpecialPile(s, SpecialPileKind::Qianxun) => 51 + s.0,
+            Zone::SpecialPile(s, SpecialPileKind::PublicPile) => 59 + s.0,
+        };
+        Self(code)
+    }
+
+    #[inline]
+    pub const fn unpack(self) -> Zone {
+        match self.0 {
+            0 => Zone::DrawPile,
+            1 => Zone::DiscardPile,
+            2 => Zone::ProcessingZone,
+            3..=10 => Zone::Hand(Seat(self.0 - 3)),
+            11..=42 => {
+                let rel = self.0 - 11;
+                let seat = Seat(rel / 4);
+                let slot = EquipSlot::ALL[(rel % 4) as usize];
+                Zone::EquipmentZone(seat, slot)
+            }
+            43..=50 => Zone::JudgeZone(Seat(self.0 - 43)),
+            51..=58 => Zone::SpecialPile(Seat(self.0 - 51), SpecialPileKind::Qianxun),
+            59..=66 => Zone::SpecialPile(Seat(self.0 - 59), SpecialPileKind::PublicPile),
+            _ => Zone::DrawPile,
+        }
+    }
+}
+
+/// Entry in a unified `MoveCards` batch (4 bytes compact POD).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct MoveEntry {
     pub card_id: CardId,
-    pub expected_from: Zone,
-    pub to: Zone,
+    expected_from: PackedZone,
+    to: PackedZone,
     pub judge_virtual_as: Option<CardKind>,
+}
+
+impl MoveEntry {
+    #[inline]
+    pub const fn new(
+        card_id: CardId,
+        expected_from: Zone,
+        to: Zone,
+        judge_virtual_as: Option<CardKind>,
+    ) -> Self {
+        Self {
+            card_id,
+            expected_from: PackedZone::pack(expected_from),
+            to: PackedZone::pack(to),
+            judge_virtual_as,
+        }
+    }
+
+    #[inline]
+    pub const fn expected_from(&self) -> Zone {
+        self.expected_from.unpack()
+    }
+
+    #[inline]
+    pub const fn to(&self) -> Zone {
+        self.to.unpack()
+    }
 }
 
 /// Pooled `MoveBatch` stored on `GameState` so `MoveCardsFrame` stays compact.
@@ -517,6 +641,9 @@ pub struct MoveBatch {
     pub in_use: bool,
     pub reason: MoveReason,
     pub actor: Option<Seat>,
+    /// When `true`, entries targeting `Zone::DrawPile` are placed at the TOP of `DrawPile`
+    /// (`draw_pile[0]`) instead of the bottom.
+    pub to_draw_pile_top: bool,
     pub entries: FixedVec<MoveEntry, MOVE_BATCH_MAX_CARDS>,
 }
 
@@ -534,11 +661,12 @@ impl MoveBatch {
             }
             None => h.write_u8(0),
         }
+        h.write_bool(self.to_draw_pile_top);
         h.write_u8(self.entries.len() as u8);
         for e in self.entries.iter() {
             h.write_u8(e.card_id.0);
-            hash_zone(e.expected_from, h);
-            hash_zone(e.to, h);
+            hash_zone(e.expected_from(), h);
+            hash_zone(e.to(), h);
             match e.judge_virtual_as {
                 Some(k) => {
                     h.write_u8(1);
@@ -580,6 +708,7 @@ pub enum TurnStage {
 pub struct TurnFrame {
     pub seat: Seat,
     pub stage: TurnStage,
+    pub turn_end_triggered: bool,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -597,6 +726,7 @@ pub struct PhaseFrame {
     pub phase: Phase,
     pub stage: PhaseStage,
     pub draw_count: u8,
+    pub draw_count_checked: bool,
     /// Number of hand cards required to be discarded during `Phase::Discard`.
     pub discard_required: u8,
     /// Delayed-trick physical cards already judged during this `Phase::Judge`
@@ -638,6 +768,8 @@ pub struct TriggerWindowFrame {
     pub seat_offset: u8,
     /// Bitmask of skills already resolved or declined for the current `(bucket, seat)` scan.
     pub resolved_mask: u16,
+    /// Number of times the current repeatable skill (e.g. Fankui/Yiji/Jieming/Xiaoji/Zhaxiang) has triggered.
+    pub repeat_count: u8,
     /// Optional index into `move_batches` when `timing == BeforeCardsMove` or `AfterCardsMove`.
     pub move_batch_idx: Option<u8>,
     /// Stack index of the originating frame that opened this `TriggerWindow`.
@@ -726,6 +858,8 @@ pub struct SlashFrame {
     pub dodged: bool,
     pub cancel_current_target: bool,
     pub offset_checked: bool,
+    pub cannot_jink: bool,
+    pub target_transferred: bool,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -748,6 +882,8 @@ pub struct BasicEffectFrame {
     pub target: Seat,
     pub kind: BasicEffectKind,
     pub cards: FixedVec<CardId, 4>,
+    pub card_play: CardPlay,
+    pub from_hand: bool,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -757,6 +893,7 @@ pub enum DamageStage {
     Modify,
     Taken,
     ApplyHp,
+    AfterDamageDealt,
     AfterDamaged,
     ChainPropagate,
 }
@@ -778,11 +915,21 @@ pub struct DamageFrame {
     pub from_card: Option<CardPlay>,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum LoseHpStage {
+    #[default]
+    Apply,
+    AfterLoseHp,
+    Done,
+}
+
 /// Explicit continuation frame for `LoseHp` (bypasses all `Damage` prevention/modifiers/chain/hurt timings).
+/// Runs Dying rescue before triggering `Timing::AfterLoseHp` if the target survives.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoseHpFrame {
     pub target: Seat,
     pub amount: u8,
+    pub stage: LoseHpStage,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -842,6 +989,9 @@ pub struct NullifyFrame {
     pub seat_offset: u8,
     pub depth: u8,
     pub currently_effective: bool,
+    pub last_user: Option<Seat>,
+    pub last_used_card: Option<CardId>,
+    pub last_from_hand: bool,
     pub in_flight_cards: FixedVec<CardId, 16>,
 }
 
@@ -888,6 +1038,7 @@ pub struct RetrialFrame {
     pub retrier: Seat,
     pub mode: RetrialMode,
     pub black_only: bool,
+    pub allow_equip: bool,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -907,6 +1058,7 @@ pub struct DelayedTrickFrame {
     pub virtual_as: CardKind,
     pub stage: DelayedTrickStage,
     pub nullified: bool,
+    pub before_effect_checked: bool,
     pub judge_result: Option<JudgeResult>,
 }
 
@@ -941,6 +1093,7 @@ impl Default for EightDiagramFrame {
 pub enum MultiTrickStage {
     #[default]
     MoveToProcessing,
+    TargetSpecified,
     RevealAmazingGrace,
     TargetConfirmed,
     Nullify,
@@ -956,9 +1109,11 @@ pub struct MultiTrickFrame {
     pub card_play: CardPlay,
     pub targets: FixedVec<Seat, 8>,
     pub target_idx: u8,
+    pub initial_target_count: u8,
     pub stage: MultiTrickStage,
     pub current_target_nullified: bool,
     pub cancel_current_target: bool,
+    pub before_effect_checked: bool,
     /// Revealed public cards in `ProcessingZone` for `AmazingGrace`.
     pub amazing_grace_pool: FixedVec<CardId, 8>,
 }
@@ -1008,6 +1163,8 @@ pub struct SingleTrickFrame {
     pub card_play: CardPlay,
     pub stage: SingleTrickStage,
     pub nullified: bool,
+    pub skip_nullify: bool,
+    pub before_effect_checked: bool,
     pub duel_slashes_required_by_target: u8,
     pub duel_slashes_required_by_user: u8,
 }
@@ -1054,13 +1211,14 @@ pub enum RequestCardKind {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum RequestCardStage {
     #[default]
+    CheckLordChain,
     CheckArmor,
     AwaitCard,
 }
 
 /// Unified single-seat continuation frame for requesting a `Slash` or `Jink` via `RespondCard`
-/// (`Use` / `Respond` / `Discard`), absorbing `EightDiagram`, `Virtual Card` conversion skills,
-/// and `Processing Zone` cleanup.
+/// (`Use` / `Respond` / `Discard`), absorbing `LordChain`, `EightDiagram`/`Bazhen`,
+/// `Virtual Card` conversion skills, and `Processing Zone` cleanup.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct RequestCardFrame {
     pub responder: Seat,
@@ -1070,6 +1228,8 @@ pub struct RequestCardFrame {
     pub target_seat: Option<Seat>,
     pub ignore_armor: bool,
     pub auto_consume: bool,
+    pub allow_lord_chain: bool,
+    pub lord_chain_tried: bool,
     pub stage: RequestCardStage,
 }
 
@@ -1083,9 +1243,69 @@ impl Default for RequestCardFrame {
             target_seat: None,
             ignore_armor: false,
             auto_consume: true,
-            stage: RequestCardStage::CheckArmor,
+            allow_lord_chain: true,
+            lord_chain_tried: false,
+            stage: RequestCardStage::CheckLordChain,
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum LordChainStage {
+    #[default]
+    AskTrigger,
+    AskNext,
+}
+
+/// Reusable sequential faction response chain frame shared by Lord skills (`Hujia`, `Jijiang`).
+/// Filters strictly by public `Kingdom` (never private hand) and delegates to child `RequestCardFrame`
+/// with `allow_lord_chain = false` to allow nested armor/conversion skills while preventing recursion.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LordChainFrame {
+    pub skill_id: SkillId,
+    pub lord: Seat,
+    pub kingdom: Kingdom,
+    pub card_kind: RequestCardKind,
+    pub respond_kind: RespondKind,
+    pub source_seat: Option<Seat>,
+    pub target_seat: Option<Seat>,
+    pub seat_offset: u8,
+    pub from_play_phase: bool,
+    pub play_targets: FixedVec<Seat, 8>,
+    pub stage: LordChainStage,
+}
+
+impl Default for LordChainFrame {
+    fn default() -> Self {
+        Self {
+            skill_id: SkillId::None,
+            lord: Seat::LORD,
+            kingdom: Kingdom::Wei,
+            card_kind: RequestCardKind::Jink,
+            respond_kind: RespondKind::Use,
+            source_seat: None,
+            target_seat: None,
+            seat_offset: 1,
+            from_play_phase: false,
+            play_targets: FixedVec::new(),
+            stage: LordChainStage::AskTrigger,
+        }
+    }
+}
+
+/// Compact reusable multi-step continuation frame for M2 general skills dispatched by `skill_id`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkillActionFrame {
+    pub skill_id: SkillId,
+    pub owner: Seat,
+    pub stage: u8,
+    pub target: Option<Seat>,
+    pub target2: Option<Seat>,
+    pub card: Option<CardId>,
+    pub subject_frame_idx: Option<u8>,
+    pub aux: [u8; 4],
+    pub pool: FixedVec<CardId, 8>,
+    pub targets: FixedVec<Seat, 8>,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1171,6 +1391,8 @@ pub enum Frame {
     Blade(BladeFrame),
     Axe(AxeFrame),
     IceSword(IceSwordFrame),
+    LordChain(LordChainFrame),
+    SkillAction(SkillActionFrame),
 }
 
 impl Default for Frame {
@@ -1235,6 +1457,8 @@ enum FrameTag {
     Blade = 24,
     Axe = 25,
     IceSword = 26,
+    LordChain = 27,
+    SkillAction = 28,
 }
 
 #[repr(u8)]
@@ -1292,6 +1516,8 @@ impl Frame {
             Frame::Blade(_) => FrameTag::Blade,
             Frame::Axe(_) => FrameTag::Axe,
             Frame::IceSword(_) => FrameTag::IceSword,
+            Frame::LordChain(_) => FrameTag::LordChain,
+            Frame::SkillAction(_) => FrameTag::SkillAction,
         }
     }
 }
@@ -1362,12 +1588,14 @@ impl StackEntry {
                     }
                     TurnStage::End => h.write_u8(2),
                 }
+                h.write_bool(f.turn_end_triggered);
             }
             Frame::Phase(f) => {
                 h.write_u8(f.seat.0);
                 h.write_u8(f.phase as u8);
                 h.write_u8(f.stage as u8);
                 h.write_u8(f.draw_count);
+                h.write_bool(f.draw_count_checked);
                 h.write_u8(f.discard_required);
                 h.write_u8(f.judged_cards.len() as u8);
                 for &c in f.judged_cards.iter() {
@@ -1385,6 +1613,7 @@ impl StackEntry {
                 h.write_u8(f.bucket_idx);
                 h.write_u8(f.seat_offset);
                 h.write_u16(f.resolved_mask);
+                h.write_u8(f.repeat_count);
                 match f.move_batch_idx {
                     Some(idx) => {
                         h.write_u8(1);
@@ -1447,6 +1676,8 @@ impl StackEntry {
                 h.write_bool(f.dodged);
                 h.write_bool(f.cancel_current_target);
                 h.write_bool(f.offset_checked);
+                h.write_bool(f.cannot_jink);
+                h.write_bool(f.target_transferred);
             }
             Frame::BasicEffect(f) => {
                 h.write_u8(f.actor.0);
@@ -1465,6 +1696,8 @@ impl StackEntry {
                 for &c in f.cards.iter() {
                     h.write_u8(c.0);
                 }
+                hash_card_play(&f.card_play, h);
+                h.write_bool(f.from_hand);
             }
             Frame::Damage(f) => {
                 match f.source {
@@ -1493,6 +1726,7 @@ impl StackEntry {
             Frame::LoseHp(f) => {
                 h.write_u8(f.target.0);
                 h.write_u8(f.amount);
+                h.write_u8(f.stage as u8);
             }
             Frame::Dying(f) => {
                 h.write_u8(f.dying_seat.0);
@@ -1538,6 +1772,21 @@ impl StackEntry {
                 h.write_u8(f.seat_offset);
                 h.write_u8(f.depth);
                 h.write_bool(f.currently_effective);
+                match f.last_user {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                match f.last_used_card {
+                    Some(c) => {
+                        h.write_u8(1);
+                        h.write_u8(c.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_bool(f.last_from_hand);
                 h.write_u8(f.in_flight_cards.len() as u8);
                 for &c in f.in_flight_cards.iter() {
                     h.write_u8(c.0);
@@ -1568,6 +1817,7 @@ impl StackEntry {
                 h.write_u8(f.retrier.0);
                 h.write_u8(f.mode as u8);
                 h.write_bool(f.black_only);
+                h.write_bool(f.allow_equip);
             }
             Frame::DelayedTrick(f) => {
                 h.write_u8(f.seat.0);
@@ -1575,6 +1825,7 @@ impl StackEntry {
                 h.write_u8(f.virtual_as as u8);
                 h.write_u8(f.stage as u8);
                 h.write_bool(f.nullified);
+                h.write_bool(f.before_effect_checked);
                 match f.judge_result {
                     Some(r) => {
                         h.write_u8(1);
@@ -1607,9 +1858,11 @@ impl StackEntry {
                     h.write_u8(t.0);
                 }
                 h.write_u8(f.target_idx);
+                h.write_u8(f.initial_target_count);
                 h.write_u8(f.stage as u8);
                 h.write_bool(f.current_target_nullified);
                 h.write_bool(f.cancel_current_target);
+                h.write_bool(f.before_effect_checked);
                 h.write_u8(f.amazing_grace_pool.len() as u8);
                 for &c in f.amazing_grace_pool.iter() {
                     h.write_u8(c.0);
@@ -1671,6 +1924,8 @@ impl StackEntry {
                     }
                 }
                 h.write_bool(f.nullified);
+                h.write_bool(f.skip_nullify);
+                h.write_bool(f.before_effect_checked);
                 h.write_u8(f.duel_slashes_required_by_target);
                 h.write_u8(f.duel_slashes_required_by_user);
             }
@@ -1713,6 +1968,8 @@ impl StackEntry {
                 }
                 h.write_bool(f.ignore_armor);
                 h.write_bool(f.auto_consume);
+                h.write_bool(f.allow_lord_chain);
+                h.write_bool(f.lord_chain_tried);
                 h.write_u8(f.stage as u8);
             }
             Frame::DoubleSwords(f) => {
@@ -1734,6 +1991,76 @@ impl StackEntry {
                 h.write_u8(f.chooser.0);
                 h.write_u8(f.target.0);
                 h.write_u8(f.remaining_discards);
+            }
+            Frame::LordChain(f) => {
+                h.write_u16(f.skill_id as u16);
+                h.write_u8(f.lord.0);
+                h.write_u8(f.kingdom as u8);
+                h.write_u8(f.card_kind as u8);
+                h.write_u8(f.respond_kind as u8);
+                match f.source_seat {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                match f.target_seat {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u8(f.seat_offset);
+                h.write_bool(f.from_play_phase);
+                h.write_u8(f.play_targets.len() as u8);
+                for &t in f.play_targets.iter() {
+                    h.write_u8(t.0);
+                }
+                h.write_u8(f.stage as u8);
+            }
+            Frame::SkillAction(f) => {
+                h.write_u16(f.skill_id as u16);
+                h.write_u8(f.owner.0);
+                h.write_u8(f.stage);
+                match f.target {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                match f.target2 {
+                    Some(s) => {
+                        h.write_u8(1);
+                        h.write_u8(s.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                match f.card {
+                    Some(c) => {
+                        h.write_u8(1);
+                        h.write_u8(c.0);
+                    }
+                    None => h.write_u8(0),
+                }
+                match f.subject_frame_idx {
+                    Some(idx) => {
+                        h.write_u8(1);
+                        h.write_u8(idx);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_bytes(&f.aux);
+                h.write_u8(f.pool.len() as u8);
+                for &c in f.pool.iter() {
+                    h.write_u8(c.0);
+                }
+                h.write_u8(f.targets.len() as u8);
+                for &t in f.targets.iter() {
+                    h.write_u8(t.0);
+                }
             }
         }
     }
@@ -1840,9 +2167,17 @@ pub struct GameState {
     pub pending_blind_map: FixedVec<CardId, CARD_COUNT>,
     /// General picks archived in `Seat Order` (populated during two-stage `Drafting`).
     pub draft_picks: [GeneralId; SEAT_COUNT as usize],
+    /// Per-seat bitmask (`1 << seat.0`) enabling static `GENERALS[i].skills`.
+    /// `0xFF` in real matches (`GameState::new_match`); `0x00` by default in `ScenarioBuilder`
+    /// unless a seat is configured via `.seat_general(...)` or `.enable_all_general_skills()`.
+    pub general_skills_enabled_mask: u8,
 }
 
 impl GameState {
+    #[inline]
+    pub const fn general_skills_enabled(&self, seat: Seat) -> bool {
+        (self.general_skills_enabled_mask & (1u8 << seat.0)) != 0
+    }
     /// Construct a deterministic 8-player match initialized with shuffled roles (Lord at Seat 0)
     /// and a two-stage secret general draft (`DraftLord` -> `DraftOther`) before dealing 4 cards
     /// per seat and entering Lord's Turn 1.
@@ -1905,6 +2240,7 @@ impl GameState {
                     in_use: true,
                     reason,
                     actor,
+                    to_draw_pile_top: false,
                     entries: FixedVec::new(),
                 };
                 return idx as u8;
@@ -1969,6 +2305,7 @@ impl GameState {
         for &g in &self.draft_picks {
             h.write_u8(g.0);
         }
+        h.write_u8(self.general_skills_enabled_mask);
         h.finish()
     }
 

@@ -30,6 +30,7 @@ fn t3_09_new_match_two_stage_draft_determinism_pools_zero_leakage_and_opening_de
     assert_eq!(state_a.state_hash(), state_b.state_hash());
     assert_ne!(state_a.state_hash(), state_other_seed.state_hash());
     assert_eq!(state_a.status, MatchStatus::Drafting);
+    assert_eq!(state_a.general_skills_enabled_mask, 0xFF);
     assert!(state_a.verify_invariants().is_ok());
     assert!(verify_zero_leakage(&state_a).is_ok());
 

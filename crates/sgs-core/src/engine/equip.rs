@@ -29,20 +29,32 @@ pub fn active_weapon(state: &GameState, seat: Seat) -> Option<CardKind> {
         .map(|id| card_def(id).kind)
 }
 
-/// Pure uncached maximum number of targets `actor` may designate for a `Slash` backed by `cards`.
-/// `Halberd` expands max targets to 3 when `cards` consumes all remaining cards in `actor`'s `Hand`.
-pub(crate) fn slash_max_targets(state: &GameState, actor: Seat, cards: &[CardId]) -> usize {
-    if active_weapon(state, actor) == Some(CardKind::Halberd) && !cards.is_empty() {
-        let hand = state.zones.hand(actor);
-        if !hand.is_empty() && hand.iter().all(|c| cards.contains(c)) {
-            return 3;
-        }
+/// Returns `true` when `actor` has `Halberd` equipped and `play.cards` consumes all remaining
+/// cards in `Hand` (the OL condition for `Halberd` adding +2 Slash target capacity).
+pub(crate) fn halberd_active(state: &GameState, actor: Seat, play: &CardPlay) -> bool {
+    if active_weapon(state, actor) != Some(CardKind::Halberd) || play.cards.is_empty() {
+        return false;
     }
-    1
+    let hand = state.zones.hand(actor);
+    !hand.is_empty() && hand.iter().all(|c| play.cards.contains(c))
+}
+
+/// Pure uncached maximum number of targets `actor` may designate for a `Slash` `play`.
+/// `Halberd` expands base targets to 3 when `play.cards` consumes all remaining cards in `Hand`;
+/// `Tianyi` (won) stacks `+1` extra target on top.
+pub(crate) fn slash_max_targets(state: &GameState, actor: Seat, play: &CardPlay) -> usize {
+    let base = if halberd_active(state, actor, play) {
+        3
+    } else {
+        1
+    };
+    base + usize::from(crate::engine::skills::slash_extra_targets(
+        state, actor, play,
+    ))
 }
 
 /// Returns the active armor `CardKind` currently protecting `seat`, or `None` when
-/// `ignore_armor` is set, `seat` is dead, or no armor is equipped.
+/// `ignore_armor` is set, `seat` is dead, or no armor is equipped (falls back to virtual armor e.g. `Bazhen`).
 pub fn active_armor(state: &GameState, seat: Seat, ignore_armor: bool) -> Option<CardKind> {
     if ignore_armor || !state.players[seat.index()].alive {
         return None;
@@ -51,6 +63,7 @@ pub fn active_armor(state: &GameState, seat: Seat, ignore_armor: bool) -> Option
         .zones
         .equip(seat, EquipSlot::Armor)
         .map(|id| card_def(id).kind)
+        .or_else(|| crate::engine::skills::virtual_armor(state, seat, ignore_armor))
 }
 
 /// Returns the blocking armor `SkillId` when `target`'s active armor nullifies `slash_play`:
@@ -163,6 +176,7 @@ pub fn push_respond_slash(
             target_seat,
             ignore_armor: false,
             auto_consume: true,
+            allow_lord_chain: true,
         },
     );
 }
@@ -238,19 +252,21 @@ pub(crate) fn step_eight_diagram<S: EventSink>(state: &mut GameState, sink: &mut
             let succeeded = frame
                 .judge_result
                 .is_some_and(|r| r.suit.color() == CardColor::Red);
+            let seat = frame.seat;
+            let respond_kind = frame.respond_kind;
             if succeeded {
-                match frame.respond_kind {
+                match respond_kind {
                     RespondKind::Use => {
-                        sink.emit(GameEvent::CardUsed {
-                            seat: frame.seat,
+                        sink.emit_with(|| GameEvent::CardUsed {
+                            seat,
                             kind: CardKind::Jink,
                             cards: Vec::new(),
                             targets: Vec::new(),
                         });
                     }
                     RespondKind::Respond | RespondKind::Discard => {
-                        sink.emit(GameEvent::CardResponded {
-                            seat: frame.seat,
+                        sink.emit_with(|| GameEvent::CardResponded {
+                            seat,
                             kind: CardKind::Jink,
                             cards: Vec::new(),
                         });
@@ -259,6 +275,31 @@ pub(crate) fn step_eight_diagram<S: EventSink>(state: &mut GameState, sink: &mut
             }
             state.stack.pop();
             deliver_return_to_parent(state, FrameReturn::EightDiagram(succeeded), sink);
+            if succeeded {
+                let timing = match respond_kind {
+                    RespondKind::Use => Timing::CardUsing,
+                    RespondKind::Respond | RespondKind::Discard => Timing::CardResponded,
+                };
+                let play = CardPlay::from_virtual(CardKind::Jink, &[], Some(SkillId::EightDiagram));
+                state.stack.push(StackEntry::new(Frame::BasicEffect(
+                    crate::state::BasicEffectFrame {
+                        actor: seat,
+                        target: seat,
+                        kind: crate::state::BasicEffectKind::CleanupOnly,
+                        cards: crate::types::FixedVec::new(),
+                        card_play: play,
+                        from_hand: false,
+                    },
+                )));
+                let effect_idx = state.stack.len().checked_sub(1).map(|i| i as u8);
+                crate::engine::push_trigger_window_for(
+                    state,
+                    timing,
+                    state.active_turn_seat,
+                    None,
+                    effect_idx,
+                );
+            }
             false
         }
     }
@@ -480,6 +521,7 @@ pub(crate) fn step_blade(state: &mut GameState) -> bool {
                     target_seat: Some(frame.target),
                     ignore_armor: false,
                     auto_consume: false,
+                    allow_lord_chain: true,
                 },
             );
             false
@@ -696,9 +738,15 @@ pub(crate) fn apply_axe_discard<S: EventSink>(
 // KylinBow (麒麟弓) & IceSword (寒冰剑) Helpers & Continuation Frame
 // =============================================================================
 
-pub(crate) fn seat_has_horse(state: &GameState, seat: Seat) -> bool {
-    state.zones.equip(seat, EquipSlot::OffensiveHorse).is_some()
-        || state.zones.equip(seat, EquipSlot::DefensiveHorse).is_some()
+pub(crate) fn seat_has_discardable_horse(state: &GameState, chooser: Seat, target: Seat) -> bool {
+    [EquipSlot::OffensiveHorse, EquipSlot::DefensiveHorse]
+        .iter()
+        .any(|&slot| {
+            state.zones.equip(target, slot).is_some()
+                && !crate::engine::skills::equip_protected_from_other_discard(
+                    state, chooser, target, slot,
+                )
+        })
 }
 
 pub(crate) fn seat_has_hand_or_equip(state: &GameState, seat: Seat) -> bool {
@@ -706,6 +754,20 @@ pub(crate) fn seat_has_hand_or_equip(state: &GameState, seat: Seat) -> bool {
         || EquipSlot::ALL
             .iter()
             .any(|&slot| state.zones.equip(seat, slot).is_some())
+}
+
+pub(crate) fn seat_has_discardable_hand_or_equip(
+    state: &GameState,
+    chooser: Seat,
+    target: Seat,
+) -> bool {
+    !state.zones.hand(target).is_empty()
+        || EquipSlot::ALL.iter().any(|&slot| {
+            state.zones.equip(target, slot).is_some()
+                && !crate::engine::skills::equip_protected_from_other_discard(
+                    state, chooser, target, slot,
+                )
+        })
 }
 
 pub(crate) fn push_ice_sword(state: &mut GameState, chooser: Seat, target: Seat) {
@@ -729,7 +791,7 @@ pub(crate) fn step_ice_sword(state: &mut GameState) {
     if frame.remaining_discards == 0
         || !state.players[frame.chooser.index()].alive
         || !state.players[frame.target.index()].alive
-        || !seat_has_hand_or_equip(state, frame.target)
+        || !seat_has_discardable_hand_or_equip(state, frame.chooser, frame.target)
     {
         state.stack.pop();
         return;

@@ -9,8 +9,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use sgs_core::{
-    Action, CardId, CardKind, CardSpec, GameState, MatchConfig, NoopSink, Phase, PromptKind,
-    RecordingSink, ScenarioBuilder, Seat, StepOutcome, apply_action, card_def, step_until_decision,
+    Action, CardId, CardKind, CardSpec, GameState, GeneralId, MatchConfig, NoopSink, Phase,
+    PromptKind, RecordingSink, Role, ScenarioBuilder, Seat, SkillId, StepOutcome, Suit,
+    apply_action, card_def, step_until_decision,
 };
 
 struct CountingAlloc;
@@ -371,6 +372,276 @@ fn noop_sink_erases_event_allocations_on_request_card_apply_action() {
         noop_jink_allocs, 0,
         "apply_action(SubmitResponse Jink) under NoopSink must allocate 0 times, observed {noop_jink_allocs}"
     );
+}
+
+#[test]
+fn noop_sink_erases_event_allocations_with_all_general_skills_enabled() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. All 8 seats assigned real generals across Wei/Shu/Wu/Qun with `general_skills_enabled_mask == 0xFF`.
+    //    Verify strictly 0 heap allocations on:
+    //    (a) `apply_action(UseCard)` with general conversion skill (界关羽【武圣】),
+    //    (b) `apply_action(SubmitResponse)` with general conversion skill (界甄姬【倾国】),
+    //    (c) `step_until_decision` resolving Death -> MatchFinished with all general triggers scanned.
+    let runner_conv = ScenarioBuilder::new(2026_0510)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(9)) // 界关羽 (Wusheng)
+        .seat_general(Seat(1), GeneralId(4)) // 界甄姬 (Qingguo)
+        .seat_general(Seat(2), GeneralId(0)) // 界曹操
+        .seat_general(Seat(3), GeneralId(1)) // 界司马懿
+        .seat_general(Seat(4), GeneralId(19)) // 界黄盖
+        .seat_general(Seat(5), GeneralId(22)) // 界陆逊
+        .seat_general(Seat(6), GeneralId(26)) // 标华佗
+        .seat_general(Seat(7), GeneralId(31)) // 贾诩
+        .enable_all_general_skills()
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .seat_hp(Seat(0), 4, 4)
+        .seat_hp(Seat(1), 1, 3)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::with_suit(CardKind::Jink, Suit::Heart),
+                CardSpec::kind(CardKind::FireSlash),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+
+    let mut state = *runner_conv.state();
+    assert_eq!(state.general_skills_enabled_mask, 0xFF);
+    let red_jink = find_hand_card(&state, Seat(0), CardKind::Jink);
+    let black_slash = find_hand_card(&state, Seat(1), CardKind::Slash);
+
+    // Advance to PlayPhase
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+
+    // (a) Measure `apply_action` for 界关羽【武圣】 converting red Jink -> Slash under NoopSink
+    let wusheng_action = Action::UseCard {
+        cards: vec![red_jink],
+        targets: vec![Seat(1)],
+        as_card: Some(CardKind::Slash),
+        recast: false,
+        skill_id: Some(SkillId::Wusheng),
+    };
+    let mut state_ws_rec = state;
+    let (ws_res, ws_noop_allocs) =
+        measure_allocs(|| apply_action(&mut state, wusheng_action, &mut NoopSink));
+    ws_res.expect("valid Wusheng conversion");
+    assert_eq!(
+        ws_noop_allocs, 0,
+        "apply_action(Wusheng UseCard) under NoopSink with 32 generals enabled must allocate 0 times, observed {ws_noop_allocs}"
+    );
+    let mut rec_ws = RecordingSink::new();
+    let (_, ws_rec_allocs) = measure_allocs(|| {
+        apply_action(
+            &mut state_ws_rec,
+            Action::UseCard {
+                cards: vec![red_jink],
+                targets: vec![Seat(1)],
+                as_card: Some(CardKind::Slash),
+                recast: false,
+                skill_id: Some(SkillId::Wusheng),
+            },
+            &mut rec_ws,
+        )
+        .unwrap()
+    });
+    assert!(ws_rec_allocs > 0 && !rec_ws.events().is_empty());
+
+    // Advance to Seat(1) Jink prompt
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+
+    // (b) Measure `apply_action` for 界甄姬【倾国】 converting black Slash -> Jink under NoopSink
+    let qingguo_action = Action::SubmitResponse {
+        cards: vec![black_slash],
+        as_card: Some(CardKind::Jink),
+        skill_id: Some(SkillId::Qingguo),
+    };
+    let (qg_res, qg_noop_allocs) =
+        measure_allocs(|| apply_action(&mut state, qingguo_action, &mut NoopSink));
+    qg_res.expect("valid Qingguo conversion");
+    assert_eq!(
+        qg_noop_allocs, 0,
+        "apply_action(Qingguo SubmitResponse) under NoopSink with 32 generals enabled must allocate 0 times, observed {qg_noop_allocs}"
+    );
+
+    // (c) Now finish Seat(1) with a lethal Slash and assert strictly 0 heap allocations on
+    //     `step_until_decision` resolving Death -> MatchFinished with `general_skills_enabled_mask == 0xFF`!
+    let runner_lethal = ScenarioBuilder::new(2026_0511)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(0)) // 界曹操
+        .seat_general(Seat(1), GeneralId(6)) // 曹丕
+        .enable_all_general_skills()
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .seat_hp(Seat(0), 4, 4)
+        .seat_hp(Seat(1), 1, 3)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::FireSlash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let mut lethal_state = *runner_lethal.state();
+    assert_eq!(lethal_state.general_skills_enabled_mask, 0xFF);
+    let fslash = find_hand_card(&lethal_state, Seat(0), CardKind::FireSlash);
+    assert!(matches!(
+        step_until_decision(&mut lethal_state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut lethal_state,
+        Action::UseCard {
+            cards: vec![fslash],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+    loop {
+        match step_until_decision(&mut lethal_state, &mut NoopSink) {
+            StepOutcome::NeedDecision(prompt) => {
+                if prompt.seat == Seat(1)
+                    && matches!(
+                        prompt.kind,
+                        PromptKind::RespondCard {
+                            dying_ctx: Some(_),
+                            ..
+                        }
+                    )
+                {
+                    break;
+                }
+                apply_action(&mut lethal_state, Action::Pass, &mut NoopSink).unwrap();
+            }
+            StepOutcome::Finished(_) => panic!("finished before final dying pass"),
+        }
+    }
+    apply_action(&mut lethal_state, Action::Pass, &mut NoopSink).unwrap();
+    let mut lethal_rec = lethal_state;
+    let (outcome, death_noop_allocs) =
+        measure_allocs(|| step_until_decision(&mut lethal_state, &mut NoopSink));
+    assert!(matches!(outcome, StepOutcome::Finished(_)));
+    assert_eq!(
+        death_noop_allocs, 0,
+        "NoopSink Death -> Finished with all general skills enabled must perform 0 heap allocations, observed {death_noop_allocs}"
+    );
+    let mut rec_death = RecordingSink::new();
+    let (rec_outcome, death_rec_allocs) =
+        measure_allocs(|| step_until_decision(&mut lethal_rec, &mut rec_death));
+    assert!(matches!(rec_outcome, StepOutcome::Finished(_)));
+    assert!(death_rec_allocs > 0 && !rec_death.events().is_empty());
+
+    // 2. Compare full hot-path turn with `general_skills_enabled_mask == 0xFF` across all 8 seats
+    //    (NoopSink vs RecordingSink): bit-exact state_hash and strictly fewer allocations under NoopSink.
+    let (mut state_noop, alcohol, fire_slash, horse, ex_nihilo) = build_hot_path_state();
+    state_noop.general_skills_enabled_mask = 0xFF;
+    let mut state_rec = state_noop;
+    let (_, noop_allocs) = measure_allocs(|| {
+        let mut sink = NoopSink;
+        drive_turn_with_skills(
+            &mut state_noop,
+            &mut sink,
+            horse,
+            alcohol,
+            fire_slash,
+            ex_nihilo,
+        );
+    });
+    let (_, rec_allocs) = measure_allocs(|| {
+        let mut sink = RecordingSink::new();
+        drive_turn_with_skills(
+            &mut state_rec,
+            &mut sink,
+            horse,
+            alcohol,
+            fire_slash,
+            ex_nihilo,
+        );
+    });
+    assert_eq!(state_noop.state_hash(), state_rec.state_hash());
+    assert!(
+        noop_allocs < rec_allocs,
+        "NoopSink ({noop_allocs}) with 32 generals enabled must allocate strictly less than RecordingSink ({rec_allocs})"
+    );
+}
+
+fn drive_turn_with_skills<S: sgs_core::EventSink>(
+    state: &mut GameState,
+    sink: &mut S,
+    horse: CardId,
+    alcohol: CardId,
+    fire_slash: CardId,
+    ex_nihilo: CardId,
+) {
+    let script = [
+        Action::UseCard {
+            cards: vec![horse],
+            targets: vec![],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        Action::UseCard {
+            cards: vec![alcohol],
+            targets: vec![],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        Action::UseCard {
+            cards: vec![fire_slash],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        Action::UseCard {
+            cards: vec![ex_nihilo],
+            targets: vec![],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        Action::EndPlayPhase,
+    ];
+    let mut idx = 0usize;
+    for _ in 0..64 {
+        let StepOutcome::NeedDecision(prompt) = step_until_decision(state, sink) else {
+            break;
+        };
+        if matches!(prompt.kind, PromptKind::PlayPhase { .. }) {
+            if prompt.seat == Seat(0) && idx < script.len() {
+                apply_action(state, script[idx].clone(), sink).unwrap();
+                idx += 1;
+            } else {
+                break;
+            }
+        } else {
+            apply_action(state, Action::Pass, sink).unwrap();
+        }
+    }
 }
 
 fn drive_turn<S: sgs_core::EventSink>(

@@ -26,6 +26,7 @@ fn new_post_draft_match(seed: u64) -> GameState {
         apply_action(&mut state, Action::PickGeneral { general_id }, &mut sink)
             .expect("draft pick");
     }
+    state.general_skills_enabled_mask = 0;
     state
 }
 
@@ -212,6 +213,9 @@ fn safety_valve_ends_match_as_draw_by_turn_limit_at_200_turns() {
                         .take(usize::from(min_count))
                         .collect();
                     apply_action(&mut state, Action::ConfirmCards { cards }, &mut noop).unwrap();
+                }
+                PromptKind::ChooseTriggerSkill { .. } => {
+                    apply_action(&mut state, Action::Pass, &mut noop).unwrap();
                 }
                 other => panic!("unexpected prompt in safety valve loop: {other:?}"),
             },
