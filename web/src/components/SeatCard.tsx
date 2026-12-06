@@ -261,6 +261,29 @@ export function SeatCard({
             ? `${SUIT_META[card.suit].symbol}${formatRank(card.rank)}${CARD_KIND_NAMES[card.kind]}`
             : "—";
 
+          if (isCardSelectable && card && !skillBinding?.active) {
+            return (
+              <button
+                key={slot}
+                type="button"
+                data-testid={`equip-card-${card.id}`}
+                data-selected={isCardSelected ? "true" : "false"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onClickEquipCard(card.id);
+                }}
+                className={`truncate rounded px-1 py-0.5 text-left transition ${
+                  isCardSelected
+                    ? "bg-amber-400 font-semibold text-stone-950 ring-2 ring-amber-300"
+                    : "bg-sky-500/20 text-sky-200 ring-1 ring-sky-400 hover:bg-sky-500/35"
+                }`}
+              >
+                <span className="mr-0.5 opacity-75">{shortLabel}</span>
+                {labelText}
+              </button>
+            );
+          }
+
           if (skillBinding && onClickEquipSkill) {
             const skillInfo = SKILL_DICT[skillBinding.skillId];
             return (
@@ -282,29 +305,6 @@ export function SeatCard({
                 }`}
               >
                 <span className="mr-0.5 opacity-80">{shortLabel}</span>
-                {labelText}
-              </button>
-            );
-          }
-
-          if (isCardSelectable && card) {
-            return (
-              <button
-                key={slot}
-                type="button"
-                data-testid={`equip-card-${card.id}`}
-                data-selected={isCardSelected ? "true" : "false"}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onClickEquipCard(card.id);
-                }}
-                className={`truncate rounded px-1 py-0.5 text-left transition ${
-                  isCardSelected
-                    ? "bg-amber-400 font-semibold text-stone-950 ring-2 ring-amber-300"
-                    : "bg-sky-500/20 text-sky-200 ring-1 ring-sky-400 hover:bg-sky-500/35"
-                }`}
-              >
-                <span className="mr-0.5 opacity-75">{shortLabel}</span>
                 {labelText}
               </button>
             );

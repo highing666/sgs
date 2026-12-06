@@ -71,7 +71,7 @@ pub fn choose_action(view: &PlayerView, preset: AiPreset, seed: u64) -> Action {
         PromptKind::PlayPhase {
             playable_cards,
             usable_skills,
-        } => play::choose_play_phase(view, playable_cards, usable_skills, preset, seed),
+        } => play::choose_play_phase(view, playable_cards, usable_skills, seed),
         PromptKind::RespondCard {
             respond_kind,
             required_cards,
@@ -84,17 +84,17 @@ pub fn choose_action(view: &PlayerView, preset: AiPreset, seed: u64) -> Action {
             target_seat,
         } => respond::choose_respond_card(
             view,
-            *respond_kind,
-            required_cards,
-            *min_count,
-            *max_count,
-            *allow_pass,
-            nullify_ctx.as_ref(),
-            dying_ctx.as_ref(),
-            *source_seat,
-            *target_seat,
-            preset,
-            seed,
+            &respond::RespondPromptCtx {
+                respond_kind: *respond_kind,
+                required_cards,
+                min_count: *min_count,
+                max_count: *max_count,
+                allow_pass: *allow_pass,
+                nullify_ctx: nullify_ctx.as_ref(),
+                dying_ctx: dying_ctx.as_ref(),
+                source_seat: *source_seat,
+                target_seat: *target_seat,
+            },
         ),
         PromptKind::ChooseZoneCard {
             target,
@@ -104,49 +104,48 @@ pub fn choose_action(view: &PlayerView, preset: AiPreset, seed: u64) -> Action {
             allow_hand,
             allow_equip,
             allow_judge,
-            reason,
+            ..
         } => prompts::choose_zone_card(
             view,
-            *target,
-            hand_slots,
-            equips,
-            judge_zone,
-            *allow_hand,
-            *allow_equip,
-            *allow_judge,
-            *reason,
-            seed,
+            &prompts::ChooseZonePromptCtx {
+                target: *target,
+                hand_slots,
+                equips,
+                judge_zone,
+                allow_hand: *allow_hand,
+                allow_equip: *allow_equip,
+                allow_judge: *allow_judge,
+                seed,
+            },
         ),
         PromptKind::GuanxingArrange { cards } => prompts::choose_guanxing(view, cards),
         PromptKind::DistributeCards {
             cards,
             eligible_targets,
-            max_targets,
             min_assign,
             max_assign,
+            ..
         } => prompts::choose_distribute_cards(
             view,
             cards,
             eligible_targets,
-            *max_targets,
             *min_assign,
             *max_assign,
         ),
         PromptKind::SelectCards {
             min_count,
-            max_count,
             allow_pass,
             selectable_cards,
             reason,
             ..
         } => prompts::choose_select_cards(
             view,
-            *min_count,
-            *max_count,
-            *allow_pass,
-            selectable_cards,
-            *reason,
-            preset,
+            &prompts::SelectCardsPromptCtx {
+                min_count: *min_count,
+                allow_pass: *allow_pass,
+                selectable_cards,
+                reason: *reason,
+            },
         ),
         PromptKind::SelectTargets {
             min_count,
@@ -162,8 +161,8 @@ pub fn choose_action(view: &PlayerView, preset: AiPreset, seed: u64) -> Action {
             eligible_targets,
             *reason,
         ),
-        PromptKind::ChooseTriggerSkill { timing, options } => {
-            prompts::choose_trigger_skill(view, *timing, options)
+        PromptKind::ChooseTriggerSkill { options, .. } => {
+            prompts::choose_trigger_skill(view, options)
         }
         PromptKind::ChooseOption { reason, options } => {
             prompts::choose_option(view, *reason, options)

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -174,6 +174,20 @@ impl Room {
             .or_else(|| self.members.first())
             .map(|m| m.member_id.clone());
     }
+
+    fn ai_managed_set(&self) -> HashMap<MemberId, bool> {
+        self.members
+            .iter()
+            .map(|m| (m.member_id.clone(), m.ai_takeover))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RoomRuntimeConfig {
+    replays_dir: PathBuf,
+    ai_delay_override: Option<u32>,
+    human_timeout_override: Option<Duration>,
 }
 
 struct RoomRegistry {
@@ -181,10 +195,8 @@ struct RoomRegistry {
     default_room_id: RoomId,
     next_conn_id: u64,
     one_time_passcode: Option<String>,
-    replays_dir: PathBuf,
     fixed_seed: Option<u64>,
-    ai_min_step_delay_override_ms: Option<u32>,
-    human_turn_timeout_override: Option<Duration>,
+    runtime: RoomRuntimeConfig,
 }
 
 /// Thread-safe multi-room capable hub (single default room in v1).
@@ -210,10 +222,12 @@ impl RoomHub {
                 default_room_id,
                 next_conn_id: 1,
                 one_time_passcode: Some(admin_passcode),
-                replays_dir,
                 fixed_seed,
-                ai_min_step_delay_override_ms,
-                human_turn_timeout_override,
+                runtime: RoomRuntimeConfig {
+                    replays_dir,
+                    ai_delay_override: ai_min_step_delay_override_ms,
+                    human_timeout_override: human_turn_timeout_override,
+                },
             })),
         }
     }
@@ -383,10 +397,8 @@ impl RoomHub {
     pub async fn handle_room_control(&self, conn: &ConnContext, control: RoomControl) {
         let mut reg = self.inner.lock().await;
         let room_id = reg.default_room_id.clone();
-        let replays_dir = reg.replays_dir.clone();
         let fixed_seed = reg.fixed_seed;
-        let ai_delay_override = reg.ai_min_step_delay_override_ms;
-        let human_timeout_override = reg.human_turn_timeout_override;
+        let runtime = reg.runtime.clone();
 
         // Check caller membership first.
         let (caller_idx, caller_member_id) = {
@@ -568,6 +580,8 @@ impl RoomHub {
                     return;
                 }
 
+                // Spec (#51 §3): seat only currently online humans and fill remaining seats with AI.
+                room.members.retain(|m| m.active_conn.is_some());
                 for member in &mut room.members {
                     member.ai_takeover = false;
                 }
@@ -586,13 +600,8 @@ impl RoomHub {
                 let mut session = MatchSession::start(generation, match_id, seed, &member_ids);
                 let preset = room.settings.ai_preset;
 
-                let ai_managed_set: HashMap<MemberId, bool> = room
-                    .members
-                    .iter()
-                    .map(|m| (m.member_id.clone(), m.ai_takeover))
-                    .collect();
-                let is_ai_managed =
-                    |mid: &MemberId| ai_managed_set.get(mid).copied().unwrap_or(false);
+                let ai_managed = room.ai_managed_set();
+                let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
 
                 let mut transition_events = Vec::new();
                 let mut finished_result = None;
@@ -625,9 +634,7 @@ impl RoomHub {
                     &transition_events,
                     finished_result,
                     true,
-                    &replays_dir,
-                    ai_delay_override,
-                    human_timeout_override,
+                    &runtime,
                 );
             }
 
@@ -655,13 +662,8 @@ impl RoomHub {
                 room.members[target_idx].ai_takeover = enabled;
 
                 let preset = room.settings.ai_preset;
-                let ai_managed_set: HashMap<MemberId, bool> = room
-                    .members
-                    .iter()
-                    .map(|m| (m.member_id.clone(), m.ai_takeover))
-                    .collect();
-                let is_ai_managed =
-                    |mid: &MemberId| ai_managed_set.get(mid).copied().unwrap_or(false);
+                let ai_managed = room.ai_managed_set();
+                let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
 
                 let mut transition_events = Vec::new();
                 let mut finished_result = None;
@@ -694,9 +696,7 @@ impl RoomHub {
                     &transition_events,
                     finished_result,
                     true,
-                    &replays_dir,
-                    ai_delay_override,
-                    human_timeout_override,
+                    &runtime,
                 );
             }
 
@@ -720,7 +720,7 @@ impl RoomHub {
                 }
                 room.broadcast_snapshot();
                 room.send_game_frame_to_member(caller_idx, &[]);
-                self.schedule_playing_tasks(room, ai_delay_override, human_timeout_override);
+                self.schedule_playing_tasks(room, &runtime);
             }
 
             RoomControl::AbortMatch { confirmed } => {
@@ -799,9 +799,7 @@ impl RoomHub {
     pub async fn submit_action(&self, conn: &ConnContext, prompt_id: PromptId, action: Action) {
         let mut reg = self.inner.lock().await;
         let room_id = reg.default_room_id.clone();
-        let replays_dir = reg.replays_dir.clone();
-        let ai_delay_override = reg.ai_min_step_delay_override_ms;
-        let human_timeout_override = reg.human_turn_timeout_override;
+        let runtime = reg.runtime.clone();
 
         let room = reg
             .rooms
@@ -827,12 +825,8 @@ impl RoomHub {
 
         let caller_member_id = room.members[caller_idx].member_id.clone();
         let preset = room.settings.ai_preset;
-        let ai_managed_set: HashMap<MemberId, bool> = room
-            .members
-            .iter()
-            .map(|m| (m.member_id.clone(), m.ai_takeover))
-            .collect();
-        let is_ai_managed = |mid: &MemberId| ai_managed_set.get(mid).copied().unwrap_or(false);
+        let ai_managed = room.ai_managed_set();
+        let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
 
         let Some(session) = room.active_match.as_mut() else {
             send_action_rejected(&conn.tx, prompt_id, "当前没有活跃对局");
@@ -871,15 +865,7 @@ impl RoomHub {
 
         match result {
             Ok((events, finished)) => {
-                self.sync_room_phase_and_broadcast(
-                    room,
-                    &events,
-                    finished,
-                    false,
-                    &replays_dir,
-                    ai_delay_override,
-                    human_timeout_override,
-                );
+                self.sync_room_phase_and_broadcast(room, &events, finished, false, &runtime);
             }
             Err(reason) => {
                 send_action_rejected(&conn.tx, prompt_id, reason);
@@ -902,21 +888,18 @@ impl RoomHub {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn sync_room_phase_and_broadcast(
         &self,
         room: &mut Room,
         raw_events: &[GameEvent],
         finished_result: Option<MatchResult>,
         force_snapshot: bool,
-        replays_dir: &Path,
-        ai_delay_override: Option<u32>,
-        human_timeout_override: Option<Duration>,
+        runtime: &RoomRuntimeConfig,
     ) {
         if let Some(result) = finished_result {
             room.phase = RoomPhase::Finished;
             let replay_info = room.active_match.as_mut().and_then(|session| {
-                match session.finalize_and_persist_replay(result, replays_dir) {
+                match session.finalize_and_persist_replay(result, &runtime.replays_dir) {
                     Ok(info) => Some(info),
                     Err(err) => {
                         error!(error = %err, "failed to persist replay JSON to disk");
@@ -952,25 +935,16 @@ impl RoomHub {
         room.broadcast_game_frames(raw_events);
 
         if room.phase == RoomPhase::Playing {
-            self.schedule_playing_tasks(room, ai_delay_override, human_timeout_override);
+            self.schedule_playing_tasks(room, runtime);
         }
     }
 
-    fn schedule_playing_tasks(
-        &self,
-        room: &mut Room,
-        ai_delay_override: Option<u32>,
-        human_timeout_override: Option<Duration>,
-    ) {
+    fn schedule_playing_tasks(&self, room: &mut Room, runtime: &RoomRuntimeConfig) {
         if room.phase != RoomPhase::Playing {
             return;
         }
-        let ai_managed_set: HashMap<MemberId, bool> = room
-            .members
-            .iter()
-            .map(|m| (m.member_id.clone(), m.ai_takeover))
-            .collect();
-        let is_ai_managed = |mid: &MemberId| ai_managed_set.get(mid).copied().unwrap_or(false);
+        let ai_managed = room.ai_managed_set();
+        let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
 
         let Some(session) = room.active_match.as_mut() else {
             return;
@@ -985,7 +959,9 @@ impl RoomHub {
                 return;
             }
             session.scheduled_ai_prompt = Some(prompt.id);
-            let delay_ms = ai_delay_override.unwrap_or(room.settings.ai_min_step_delay_ms);
+            let delay_ms = runtime
+                .ai_delay_override
+                .unwrap_or(room.settings.ai_min_step_delay_ms);
             let preset = room.settings.ai_preset;
             let step_seed = session.step_seed(prompt.id);
             // Zero-cheating boundary: AI task receives ONLY the acting seat's projected `PlayerView`.
@@ -1001,7 +977,7 @@ impl RoomHub {
                 } else {
                     tokio::task::yield_now().await;
                 }
-                hub.complete_ai_step(generation, seat, prompt_id, chosen)
+                hub.complete_scheduled_step(generation, seat, prompt_id, true, Some(chosen))
                     .await;
             });
         } else if let Some(secs) = room.settings.human_turn_timeout_secs {
@@ -1009,32 +985,32 @@ impl RoomHub {
                 return;
             }
             session.scheduled_timeout_prompt = Some(prompt.id);
-            let dur =
-                human_timeout_override.unwrap_or_else(|| Duration::from_secs(u64::from(secs)));
+            let dur = runtime
+                .human_timeout_override
+                .unwrap_or_else(|| Duration::from_secs(u64::from(secs)));
             let hub = self.clone();
             let seat = prompt.seat;
             let prompt_id = prompt.id;
 
             tokio::spawn(async move {
                 tokio::time::sleep(dur).await;
-                hub.complete_human_timeout(generation, seat, prompt_id)
+                hub.complete_scheduled_step(generation, seat, prompt_id, false, None)
                     .await;
             });
         }
     }
 
-    async fn complete_ai_step(
+    async fn complete_scheduled_step(
         &self,
         generation: u64,
         seat: Seat,
         prompt_id: PromptId,
-        candidate: Action,
+        expect_ai_controlled: bool,
+        ai_candidate: Option<Action>,
     ) {
         let mut reg = self.inner.lock().await;
         let room_id = reg.default_room_id.clone();
-        let replays_dir = reg.replays_dir.clone();
-        let ai_delay_override = reg.ai_min_step_delay_override_ms;
-        let human_timeout_override = reg.human_turn_timeout_override;
+        let runtime = reg.runtime.clone();
 
         let room = reg
             .rooms
@@ -1043,12 +1019,8 @@ impl RoomHub {
         if room.phase != RoomPhase::Playing {
             return;
         }
-        let ai_managed_set: HashMap<MemberId, bool> = room
-            .members
-            .iter()
-            .map(|m| (m.member_id.clone(), m.ai_takeover))
-            .collect();
-        let is_ai_managed = |mid: &MemberId| ai_managed_set.get(mid).copied().unwrap_or(false);
+        let ai_managed = room.ai_managed_set();
+        let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
 
         let Some(session) = room.active_match.as_mut() else {
             return;
@@ -1062,92 +1034,38 @@ impl RoomHub {
         if prompt.id != prompt_id || prompt.seat != seat {
             return;
         }
-        if !session.is_seat_ai_controlled(seat, &is_ai_managed) {
+        if session.is_seat_ai_controlled(seat, &is_ai_managed) != expect_ai_controlled {
             return;
         }
 
-        let action = if validate_action(&session.state, &prompt, &candidate).is_ok() {
-            candidate
-        } else {
-            let mut legal = Vec::new();
-            legal_actions(&session.state, &prompt, &mut legal);
-            legal.into_iter().next().unwrap_or(Action::Pass)
+        let (step_seat, step_pid, action) = match ai_candidate {
+            Some(candidate) => {
+                let valid = if validate_action(&session.state, &prompt, &candidate).is_ok() {
+                    candidate
+                } else {
+                    let mut legal = Vec::new();
+                    legal_actions(&session.state, &prompt, &mut legal);
+                    legal.into_iter().next().unwrap_or(Action::Pass)
+                };
+                (seat, prompt_id, valid)
+            }
+            None => match session.choose_timeout_fallback_action() {
+                Some(fallback) => fallback,
+                None => return,
+            },
         };
 
-        match session.apply_validated_step(seat, prompt_id, action) {
+        match session.apply_validated_step(step_seat, step_pid, action) {
             Ok((events, finished)) => {
-                self.sync_room_phase_and_broadcast(
-                    room,
-                    &events,
-                    finished,
-                    false,
-                    &replays_dir,
-                    ai_delay_override,
-                    human_timeout_override,
-                );
+                self.sync_room_phase_and_broadcast(room, &events, finished, false, &runtime);
             }
             Err(err) => {
-                error!(error = %err, "AI step failed unexpectedly");
-            }
-        }
-    }
-
-    async fn complete_human_timeout(&self, generation: u64, seat: Seat, prompt_id: PromptId) {
-        let mut reg = self.inner.lock().await;
-        let room_id = reg.default_room_id.clone();
-        let replays_dir = reg.replays_dir.clone();
-        let ai_delay_override = reg.ai_min_step_delay_override_ms;
-        let human_timeout_override = reg.human_turn_timeout_override;
-
-        let room = reg
-            .rooms
-            .get_mut(&room_id)
-            .expect("default room must exist");
-        if room.phase != RoomPhase::Playing {
-            return;
-        }
-        let ai_managed_set: HashMap<MemberId, bool> = room
-            .members
-            .iter()
-            .map(|m| (m.member_id.clone(), m.ai_takeover))
-            .collect();
-        let is_ai_managed = |mid: &MemberId| ai_managed_set.get(mid).copied().unwrap_or(false);
-
-        let Some(session) = room.active_match.as_mut() else {
-            return;
-        };
-        if session.generation != generation {
-            return;
-        }
-        let Some(prompt) = current_prompt(&session.state) else {
-            return;
-        };
-        if prompt.id != prompt_id || prompt.seat != seat {
-            return;
-        }
-        if session.is_seat_ai_controlled(seat, &is_ai_managed) {
-            return;
-        }
-
-        let Some((fallback_seat, fallback_pid, action)) = session.choose_timeout_fallback_action()
-        else {
-            return;
-        };
-
-        match session.apply_validated_step(fallback_seat, fallback_pid, action) {
-            Ok((events, finished)) => {
-                self.sync_room_phase_and_broadcast(
-                    room,
-                    &events,
-                    finished,
-                    false,
-                    &replays_dir,
-                    ai_delay_override,
-                    human_timeout_override,
-                );
-            }
-            Err(err) => {
-                error!(error = %err, "human timeout fallback failed unexpectedly");
+                let label = if expect_ai_controlled {
+                    "AI step"
+                } else {
+                    "human timeout fallback"
+                };
+                error!(error = %err, "{label} failed unexpectedly");
             }
         }
     }

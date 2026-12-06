@@ -224,7 +224,7 @@ export type ReplayErrorCode = "NotFound" | "InvalidRequest" | "InvalidMatchId" |
 
 export type ApiErrorResponse = { code: ReplayErrorCode, reason: string, };
 
-export type ReplayLoadRequest = { match_id: string, } | { replay_json: string, };
+export type ReplayLoadRequest = { match_id: string, } | { replay_json: string, } | { replay: Record<string, unknown>, };
 
 export type ReplaySummary = { match_id: string | null, engine_version: string, ruleset_id: string, 
 /**

@@ -6,7 +6,6 @@ use sgs_core::{
     SEAT_COUNT, Seat, SkillId, Suit, UsableSkillHint, card_def,
 };
 
-use crate::AiPreset;
 use crate::eval::{
     GEN_JIE_HUANGGAI, GEN_JIE_LVBU, GEN_JIE_ZHANGFEI, GEN_SUNSHANGXIANG, card_keep_value,
     equip_cards, equip_quality, is_kongcheng, is_weimu_immune, mix_seed, my_seat, role_hostility,
@@ -23,7 +22,6 @@ pub(crate) fn choose_play_phase(
     view: &PlayerView,
     playable_cards: &[PlayableCardHint],
     usable_skills: &[UsableSkillHint],
-    _preset: AiPreset,
     seed: u64,
 ) -> Action {
     let Some(me) = my_seat(view) else {

@@ -10,15 +10,14 @@ use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{Response, StatusCode, header};
 use sgs_core::{
-    ENGINE_VERSION, GameEvent, GameState, RULESET_ID, RecordingSink, Replay, ReplayError,
-    SEAT_COUNT, Seat, StepOutcome, ViewerScope, apply_action, project_events, project_god_events,
-    project_god_view, project_view, step_until_decision,
+    GameEvent, GameState, Replay, ReplayError, SEAT_COUNT, Seat, ViewerScope, project_events,
+    project_god_events, project_god_view, project_view,
 };
 
 use crate::AppState;
 use crate::protocol::{
     ApiErrorResponse, ReplayErrorCode, ReplayEventIndexEntry, ReplayFrameResponse, ReplayFrameView,
-    ReplayGodView, ReplayLoadRequest, ReplayLoadResponse, ReplaySummary, format_state_hash_hex,
+    ReplayGodView, ReplayLoadResponse, ReplaySummary, format_state_hash_hex,
 };
 
 /// Default maximum number of decoded replays retained in memory (LRU eviction).
@@ -155,65 +154,114 @@ pub(crate) async fn load_replay_handler(
         ));
     }
 
-    let raw_obj: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)
+    let mut raw_obj: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)
         .map_err(|err| {
             api_error(
                 StatusCode::BAD_REQUEST,
                 ReplayErrorCode::InvalidRequest,
-                format!("请求 JSON 格式错误（需传 match_id 或 replay_json）：{err}"),
+                format!("请求 JSON 格式错误（需传 match_id、replay_json 或 replay）：{err}"),
             )
         })?;
-    if raw_obj.len() != 1
-        || !(raw_obj.contains_key("match_id") || raw_obj.contains_key("replay_json"))
-    {
+    if raw_obj.len() != 1 {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             ReplayErrorCode::InvalidRequest,
-            "请求体必须仅包含 match_id 或 replay_json 其中之一",
+            "请求体必须仅包含 match_id、replay_json 或 replay 其中之一",
         ));
     }
-    let req: ReplayLoadRequest = serde_json::from_slice(&bytes).map_err(|err| {
-        api_error(
+
+    enum ReplayInput {
+        RawJson {
+            source_match_id: Option<String>,
+            raw_json: String,
+        },
+        DirectObject(serde_json::Value),
+    }
+
+    let input = if let Some(val) = raw_obj.remove("match_id") {
+        let match_id = val.as_str().map(str::to_owned).ok_or_else(|| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                ReplayErrorCode::InvalidRequest,
+                "match_id 必须为字符串",
+            )
+        })?;
+        validate_safe_match_id(&match_id)?;
+        let file_path = state.replays.replays_dir.join(format!("{match_id}.json"));
+        let content = read_replay_file(file_path).await?;
+        ReplayInput::RawJson {
+            source_match_id: Some(match_id),
+            raw_json: content,
+        }
+    } else if let Some(val) = raw_obj.remove("replay_json") {
+        let replay_json = val.as_str().map(str::to_owned).ok_or_else(|| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                ReplayErrorCode::InvalidRequest,
+                "replay_json 必须为字符串",
+            )
+        })?;
+        if replay_json.trim().is_empty() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                ReplayErrorCode::InvalidReplayJson,
+                "replay_json 不能为空",
+            ));
+        }
+        if replay_json.len() > MAX_REPLAY_JSON_BYTES {
+            return Err(api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ReplayErrorCode::PayloadTooLarge,
+                "复盘 JSON 超过 8 MiB 上限",
+            ));
+        }
+        ReplayInput::RawJson {
+            source_match_id: None,
+            raw_json: replay_json,
+        }
+    } else if let Some(val) = raw_obj.remove("replay") {
+        if !val.is_object() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                ReplayErrorCode::InvalidReplayJson,
+                "replay 必须为合法的 Replay JSON 对象",
+            ));
+        }
+        ReplayInput::DirectObject(val)
+    } else {
+        return Err(api_error(
             StatusCode::BAD_REQUEST,
             ReplayErrorCode::InvalidRequest,
-            format!("请求 JSON 格式错误（需传 match_id 或 replay_json）：{err}"),
-        )
-    })?;
-
-    let (source_match_id, raw_json) = match req {
-        ReplayLoadRequest::ByMatchId { match_id } => {
-            validate_safe_match_id(&match_id)?;
-            let file_path = state.replays.replays_dir.join(format!("{match_id}.json"));
-            let content = read_replay_file(file_path).await?;
-            (Some(match_id), content)
-        }
-        ReplayLoadRequest::ByReplayJson { replay_json } => {
-            if replay_json.trim().is_empty() {
-                return Err(api_error(
-                    StatusCode::BAD_REQUEST,
-                    ReplayErrorCode::InvalidReplayJson,
-                    "replay_json 不能为空",
-                ));
-            }
-            if replay_json.len() > MAX_REPLAY_JSON_BYTES {
-                return Err(api_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    ReplayErrorCode::PayloadTooLarge,
-                    "复盘 JSON 超过 8 MiB 上限",
-                ));
-            }
-            (None, replay_json)
-        }
+            "请求体必须仅包含 match_id、replay_json 或 replay 其中之一",
+        ));
     };
 
     let (cached, mut response, final_hash) = tokio::task::spawn_blocking(move || {
-        let replay = Replay::from_json(&raw_json).map_err(|err| {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                ReplayErrorCode::InvalidReplayJson,
-                format!("无效的 Replay JSON：{err:?}"),
-            )
-        })?;
+        let (source_match_id, replay) = match input {
+            ReplayInput::RawJson {
+                source_match_id,
+                raw_json,
+            } => {
+                let replay = Replay::from_json(&raw_json).map_err(|err| {
+                    api_error(
+                        StatusCode::BAD_REQUEST,
+                        ReplayErrorCode::InvalidReplayJson,
+                        format!("无效的 Replay JSON：{err:?}"),
+                    )
+                })?;
+                (source_match_id, replay)
+            }
+            ReplayInput::DirectObject(val) => {
+                let replay: Replay = serde_json::from_value(val).map_err(|err| {
+                    api_error(
+                        StatusCode::BAD_REQUEST,
+                        ReplayErrorCode::InvalidReplayJson,
+                        format!("无效的 Replay JSON 对象：{err}"),
+                    )
+                })?;
+                (None, replay)
+            }
+        };
         replay_and_capture_frames(&replay, source_match_id)
     })
     .await
@@ -387,205 +435,57 @@ async fn read_replay_file(file_path: PathBuf) -> Result<String, ApiError> {
     })
 }
 
-fn verify_checkpoints_at(
-    replay: &Replay,
-    step_index: u32,
-    state: &GameState,
-) -> Result<(), ReplayError> {
-    for cp in &replay.checkpoint_hashes {
-        if cp.step_index == step_index {
-            let actual = state.state_hash();
-            if actual != cp.state_hash {
-                return Err(ReplayError::CheckpointHashMismatch {
-                    step_index,
-                    expected: cp.state_hash,
-                    actual,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Deterministically replay a command-sourced `Replay` from `(match_config, initial_seed)`
-/// via native `sgs-core`, verifying version, ruleset, every invariant, every checkpoint hash,
-/// `draft_picks`, `result`, and `final_state_hash`, while caching every resting frame's
-/// `GameState` and raw `GameEvent`s.
-fn replay_and_capture_frames(
-    replay: &Replay,
-    source_match_id: Option<String>,
-) -> Result<(CachedReplay, ReplayLoadResponse, u64), ApiError> {
-    if replay.engine_version != ENGINE_VERSION {
-        return Err(api_error(
+fn map_replay_error(err: ReplayError) -> ApiError {
+    match err {
+        ReplayError::VersionMismatch { expected, actual } => api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             ReplayErrorCode::VersionMismatch,
-            format!(
-                "引擎版本不匹配：期望 {ENGINE_VERSION}，实际 {}",
-                replay.engine_version
-            ),
-        ));
-    }
-    if replay.ruleset_id != RULESET_ID {
-        return Err(api_error(
+            format!("引擎版本不匹配：期望 {expected}，实际 {actual}"),
+        ),
+        ReplayError::RulesetMismatch { expected, actual } => api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             ReplayErrorCode::RulesetMismatch,
-            format!(
-                "规则集不匹配：期望 {RULESET_ID}，实际 {}",
-                replay.ruleset_id
-            ),
-        ));
-    }
-
-    for cp in &replay.checkpoint_hashes {
-        if usize::try_from(cp.step_index).unwrap_or(usize::MAX) > replay.actions.len() {
-            return Err(api_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ReplayErrorCode::VerificationFailed,
-                format!(
-                    "检查点步数越界：step_index={} > total_actions={}",
-                    cp.step_index,
-                    replay.actions.len()
-                ),
-            ));
-        }
-    }
-
-    let mut state = GameState::new_match(replay.match_config, replay.initial_seed);
-    state.verify_invariants().map_err(|error| {
-        api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ReplayErrorCode::VerificationFailed,
-            format!("初始状态不变量校验失败：{error:?}"),
-        )
-    })?;
-    verify_checkpoints_at(replay, 0, &state).map_err(|err| {
-        api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ReplayErrorCode::VerificationFailed,
-            format!("初始检查点哈希校验失败：{err:?}"),
-        )
-    })?;
-
-    let mut frames = Vec::with_capacity(replay.actions.len() + 1);
-    let mut init_sink = RecordingSink::new();
-    let mut next_outcome = step_until_decision(&mut state, &mut init_sink);
-    frames.push(CachedFrame {
-        state,
-        events: init_sink.take_events(),
-    });
-
-    for (step_idx, rec) in replay.actions.iter().enumerate() {
-        let prompt = match next_outcome {
-            StepOutcome::NeedDecision(p) => p,
-            StepOutcome::Finished(_) => {
-                return Err(api_error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    ReplayErrorCode::VerificationFailed,
-                    format!("第 {step_idx} 步动作之前对局已提前结束"),
-                ));
-            }
-        };
-
-        if prompt.id != rec.prompt_id {
-            return Err(api_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ReplayErrorCode::VerificationFailed,
-                format!(
-                    "第 {step_idx} 步 prompt_id 不匹配：期望 {:?}，实际 {:?}",
-                    prompt.id, rec.prompt_id
-                ),
-            ));
-        }
-        if prompt.seat != rec.seat {
-            return Err(api_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ReplayErrorCode::VerificationFailed,
-                format!(
-                    "第 {step_idx} 步席位不匹配：期望 {:?}，实际 {:?}",
-                    prompt.seat, rec.seat
-                ),
-            ));
-        }
-
-        let mut step_sink = RecordingSink::new();
-        apply_action(&mut state, rec.action.clone(), &mut step_sink).map_err(|error| {
-            api_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ReplayErrorCode::VerificationFailed,
-                format!("第 {step_idx} 步动作重放失败：{error:?}"),
-            )
-        })?;
-        state.verify_invariants().map_err(|error| {
-            api_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ReplayErrorCode::VerificationFailed,
-                format!("第 {} 步状态不变量校验失败：{error:?}", step_idx + 1),
-            )
-        })?;
-        verify_checkpoints_at(replay, (step_idx + 1) as u32, &state).map_err(|err| {
-            api_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ReplayErrorCode::VerificationFailed,
-                format!("检查点哈希校验失败：{err:?}"),
-            )
-        })?;
-
-        next_outcome = step_until_decision(&mut state, &mut step_sink);
-        frames.push(CachedFrame {
-            state,
-            events: step_sink.take_events(),
-        });
-    }
-
-    let actual_result = match next_outcome {
-        StepOutcome::Finished(r) => r,
-        StepOutcome::NeedDecision(_) => {
-            return Err(api_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ReplayErrorCode::VerificationFailed,
-                "动作序列重放完毕后对局仍未结束",
-            ));
-        }
-    };
-
-    state.verify_invariants().map_err(|error| {
-        api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ReplayErrorCode::VerificationFailed,
-            format!("终局状态不变量校验失败：{error:?}"),
-        )
-    })?;
-
-    if state.draft_picks != replay.draft_picks {
-        return Err(api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ReplayErrorCode::VerificationFailed,
-            "选将记录 draft_picks 与确定性重放结果不一致",
-        ));
-    }
-    if actual_result != replay.result {
-        return Err(api_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ReplayErrorCode::VerificationFailed,
-            format!(
-                "终局胜负结果不一致：期望 {:?}，实际 {:?}",
-                replay.result, actual_result
-            ),
-        ));
-    }
-
-    let actual_hash = state.state_hash();
-    if actual_hash != replay.final_state_hash {
-        return Err(api_error(
+            format!("规则集不匹配：期望 {expected}，实际 {actual}"),
+        ),
+        ReplayError::HashMismatch { expected, actual } => api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             ReplayErrorCode::VerificationFailed,
             format!(
                 "终局 state_hash 校验失败：期望 {}，实际 {}",
-                format_state_hash_hex(replay.final_state_hash),
-                format_state_hash_hex(actual_hash)
+                format_state_hash_hex(expected),
+                format_state_hash_hex(actual)
             ),
-        ));
+        ),
+        other => api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ReplayErrorCode::VerificationFailed,
+            format!("确定性重放校验失败：{other:?}"),
+        ),
     }
+}
+
+/// Deterministically replay a command-sourced `Replay` from `(match_config, initial_seed)`
+/// via `sgs_core::Replay::verify_and_replay_with_observer`, verifying version, ruleset,
+/// invariants, checkpoint hashes, `draft_picks`, `result`, and `final_state_hash`, while
+/// caching every resting frame's `GameState` and raw `GameEvent`s.
+fn replay_and_capture_frames(
+    replay: &Replay,
+    source_match_id: Option<String>,
+) -> Result<(CachedReplay, ReplayLoadResponse, u64), ApiError> {
+    let mut frames = Vec::with_capacity(replay.actions.len() + 1);
+    let trace = replay
+        .verify_and_replay_with_observer(|_idx, state, events| {
+            frames.push(CachedFrame {
+                state: *state,
+                events,
+            });
+        })
+        .map_err(map_replay_error)?;
+
+    let final_state = &frames
+        .last()
+        .expect("verified replay always produces at least one frame")
+        .state;
 
     let events_index = frames
         .iter()
@@ -601,17 +501,17 @@ fn replay_and_capture_frames(
         })
         .collect();
 
-    let roles = core::array::from_fn(|i| state.players[i].role);
+    let roles = core::array::from_fn(|i| final_state.players[i].role);
     let summary = ReplaySummary {
         match_id: source_match_id,
         engine_version: replay.engine_version.clone(),
         ruleset_id: replay.ruleset_id.clone(),
         initial_seed_hex: format_state_hash_hex(replay.initial_seed),
-        result: actual_result,
+        result: trace.result,
         total_actions: u32::try_from(replay.actions.len()).unwrap_or(u32::MAX),
-        total_rounds: state.round,
-        total_turns: state.turn_count,
-        draft_picks: state.draft_picks,
+        total_rounds: final_state.round,
+        total_turns: final_state.turn_count,
+        draft_picks: trace.draft_picks,
         roles,
     };
 
@@ -620,11 +520,11 @@ fn replay_and_capture_frames(
         summary,
         total_frames: u32::try_from(frames.len()).unwrap_or(u32::MAX),
         hash_verified: true,
-        final_state_hash: format_state_hash_hex(actual_hash),
+        final_state_hash: format_state_hash_hex(trace.final_state_hash),
         events_index,
     };
 
-    Ok((CachedReplay { frames }, response, actual_hash))
+    Ok((CachedReplay { frames }, response, trace.final_state_hash))
 }
 
 #[cfg(test)]

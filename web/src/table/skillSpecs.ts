@@ -294,7 +294,7 @@ const PLAY_SKILL_SPECS: Partial<Record<SkillId, PlaySkillUiSpec>> = {
     minTargets: 2,
     maxTargets: 2,
     orderedTargets: true,
-    instruction: "离间：请选择 1 张牌，并依次指定 2 名男性角色（目标1 先出杀）",
+    instruction: "离间：请选择 1 张牌，并依次指定 2 名男性角色（目标1 先打出【杀】）",
   },
   Huangtian: {
     skillId: "Huangtian",
@@ -314,7 +314,7 @@ const PLAY_SKILL_SPECS: Partial<Record<SkillId, PlaySkillUiSpec>> = {
     maxCards: 0,
     minTargets: 0,
     maxTargets: 0,
-    instruction: "乱武（限定技）：点击确认立即发动，令所有其他角色出【杀】或失血",
+    instruction: "乱武（限定技）：点击确认立即发动，令所有其他角色使用【杀】或失去体力",
   },
 };
 
@@ -371,6 +371,70 @@ export function isCardEligibleForPlaySkill(
   }
 }
 
+/**
+ * Mirrors `sgs-core`'s `slash_ignores_distance` rules (`engine/skills/passive.rs`):
+ * - `Wusheng` Diamond Slash
+ * - `Tianyi` (Taishici, non-sealed) Won allows out-of-range Slash targets
+ * - `Zhaxiang` (JieHuanggai, Locked Skill) Red Slash ignores distance
+ * - Also honors any out-of-range physical Slash target already present in `PlayableCardHint`.
+ */
+function canSlashBypassAttackRange(
+  skillId: SkillId,
+  view: PlayerView,
+  viewerSeat: Seat,
+  selectedCardIds: readonly CardId[],
+): boolean {
+  const selfSeat = view.seats[viewerSeat];
+  if (!selfSeat) return false;
+
+  const selectedCards = selectedCardIds
+    .map((id) => findViewerCard(view, viewerSeat, id)?.card)
+    .filter((c): c is CardView => c !== undefined);
+
+  const genInfo = getGeneralInfo(selfSeat.general);
+  const ownedSkills = new Set<SkillId>(genInfo?.skills ?? []);
+
+  if (
+    skillId === "Wusheng" &&
+    selectedCards.length > 0 &&
+    selectedCards[0].suit === "Diamond"
+  ) {
+    return true;
+  }
+
+  // Tianyi (Taishici): non-locked skill; while unsealed, winning Pindian removes Slash range limit.
+  if (ownedSkills.has("Tianyi") && !selfSeat.skills_sealed) {
+    return true;
+  }
+
+  // Zhaxiang (JieHuanggai): Locked Skill; Red Slash ignores distance (2 Red cards for Spear, 1 Red card otherwise).
+  if (ownedSkills.has("Zhaxiang")) {
+    if (
+      selectedCards.length === 0 ||
+      selectedCards.every((c) => c.color === "Red")
+    ) {
+      return true;
+    }
+  }
+
+  // If the server already marked any out-of-range target legal for a physical Slash in hand,
+  // allow selecting out-of-range targets for Slash conversions too.
+  if (view.my_prompt?.kind.type === "PlayPhase") {
+    for (const hint of view.my_prompt.kind.playable_cards) {
+      const card = view.my_hand.find((c) => c.id === hint.card_id);
+      if (
+        card &&
+        isSlashKind(card.kind) &&
+        hint.valid_targets.some((t) => !view.seats[t]?.in_my_attack_range)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 export function getEligibleTargetsForPlaySkill(
   skillId: SkillId,
   view: PlayerView,
@@ -390,18 +454,13 @@ export function getEligibleTargetsForPlaySkill(
     case "Spear":
     case "Longdan":
     case "Jijiang":
-      for (const s of otherAlive) {
-        if (s.in_my_attack_range) out.add(s.seat);
-      }
-      return out;
-
     case "Wusheng": {
-      // Diamond Wusheng Slash has no distance limit.
-      const firstCard =
-        selectedCardIds.length > 0
-          ? findViewerCard(view, viewerSeat, selectedCardIds[0])?.card
-          : null;
-      const ignoreRange = firstCard?.suit === "Diamond";
+      const ignoreRange = canSlashBypassAttackRange(
+        skillId,
+        view,
+        viewerSeat,
+        selectedCardIds,
+      );
       for (const s of otherAlive) {
         if (ignoreRange || s.in_my_attack_range) out.add(s.seat);
       }

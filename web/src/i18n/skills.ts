@@ -161,7 +161,7 @@ export const SKILL_DICT: Record<SkillId, SkillInfo> = {
   },
   Zhaxiang: {
     name: "诈降",
-    desc: "锁定技，每失去1点体力摸3张牌；若在出牌阶段，额外出杀+1且红杀无距离不可闪",
+    desc: "锁定技，每失去1点体力摸3张牌；若在出牌阶段，使用【杀】次数+1且红色【杀】无距离限制且不可闪避",
   },
   Yingzi: {
     name: "英姿",
@@ -202,7 +202,7 @@ export const SKILL_DICT: Record<SkillId, SkillInfo> = {
   },
   Tianyi: {
     name: "天义",
-    desc: "出牌阶段限一次，拼点赢则本回合出杀+1、无距离限制且可多指定一目标",
+    desc: "出牌阶段限一次，拼点赢则本回合使用【杀】次数+1、无距离限制且可多指定一目标",
   },
   Jijiu: { name: "急救", desc: "回合外可将一张红色牌当【桃】使用" },
   Qingnang: {
@@ -245,7 +245,7 @@ export const SKILL_DICT: Record<SkillId, SkillInfo> = {
   },
   Luanwu: {
     name: "乱武",
-    desc: "限定技，令所有其他角色依次对距离最近目标出【杀】否则失去1点体力",
+    desc: "限定技，令所有其他角色依次对距离最近目标使用【杀】否则失去1点体力",
   },
   Weimu: { name: "帷幕", desc: "锁定技，你不能成为黑色锦囊牌的目标" },
 };

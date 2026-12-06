@@ -12,7 +12,7 @@ use sgs_core::{
     project_events, project_view, step_until_decision, validate_action,
 };
 
-use crate::protocol::{DraftingPublicState, MemberId, ServerMessage};
+use crate::protocol::{DraftingPublicState, MemberId, ServerMessage, format_state_hash_hex};
 
 /// Base offset for synthetic parallel `OthersPick` prompt IDs so they never collide with
 /// `sgs-core`'s sequential `PromptId` counter (which starts at 1).
@@ -421,7 +421,7 @@ impl MatchSession {
         let info = ReplayReadyInfo {
             match_id: self.match_id.clone(),
             result,
-            final_state_hash_hex: format!("{:016x}", replay.final_state_hash),
+            final_state_hash_hex: format_state_hash_hex(replay.final_state_hash),
             total_actions: u32::try_from(replay.actions.len()).unwrap_or(u32::MAX),
         };
         self.replay_ready = Some(info.clone());
