@@ -7,7 +7,7 @@ use rand_core::{RngCore, SeedableRng};
 use sgs_core::{
     Action, ActionError, GENERAL_COUNT, GameState, GeneralId, InvariantError, LeakError,
     MatchConfig, MatchResult, NoopSink, Prompt, Replay, ReplayError, ReplayRecorder, SEAT_COUNT,
-    StepOutcome, apply_action, general_def, legal_actions, step_until_decision,
+    StepOutcome, apply_action, general_def, legal_actions, step_until_decision, validate_action,
     verify_zero_leakage,
 };
 
@@ -175,6 +175,12 @@ pub enum SmokeError {
         step: usize,
         prompt: Box<Prompt>,
     },
+    ValidationRejected {
+        seed: u64,
+        step: usize,
+        action: Box<Action>,
+        error: ActionError,
+    },
     ActionRejected {
         seed: u64,
         step: usize,
@@ -238,6 +244,15 @@ impl fmt::Display for SmokeError {
             Self::EmptyLegalActions { seed, step, prompt } => write!(
                 f,
                 "seed={seed} step={step}: legal_actions returned empty for prompt {prompt:?}"
+            ),
+            Self::ValidationRejected {
+                seed,
+                step,
+                action,
+                error,
+            } => write!(
+                f,
+                "seed={seed} step={step}: legal action {action:?} rejected by validate_action: {error:?}"
             ),
             Self::ActionRejected {
                 seed,
@@ -316,8 +331,9 @@ impl std::error::Error for SmokeError {}
 /// Run a single complete 8-player 32-general Junzheng match using uniformly random legal
 /// actions driven by a deterministic per-game `ChaCha8Rng`.
 ///
-/// On step 0 and immediately after every `apply_action`:
+/// On step 0 and on every decision step / immediately after every `apply_action`:
 /// - asserts `state.general_skills_enabled_mask == 0xFF` (all 32 generals active);
+/// - asserts `validate_action(&state, &prompt, &action).is_ok()` before every `apply_action`;
 /// - asserts `state.verify_invariants()` (160-card conservation across 7 zones + valid stack);
 /// - asserts `verify_zero_leakage(&state)` (all 8 seats + `PublicObserver`);
 /// - enforces `max_actions` cap to fail immediately on any deadlock or infinite loop.
@@ -385,6 +401,15 @@ pub fn run_single_random_game(
 
                 let idx = (action_rng.next_u64() as usize) % legal.len();
                 let action = legal[idx].clone();
+
+                validate_action(&state, &prompt, &action).map_err(|error| {
+                    SmokeError::ValidationRejected {
+                        seed,
+                        step,
+                        action: Box::new(action.clone()),
+                        error,
+                    }
+                })?;
 
                 apply_action(&mut state, action.clone(), &mut sink).map_err(|error| {
                     SmokeError::ActionRejected {

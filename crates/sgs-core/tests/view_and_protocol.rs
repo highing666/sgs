@@ -269,55 +269,61 @@ fn player_view_and_god_view_expose_match_id_and_processing_zone_virtual_as() {
 }
 
 #[test]
-fn validate_action_enforces_guanxing_permutation_and_distribute_cards_rules() {
-    use sgs_core::engine::validate_action;
-    use sgs_core::{ActionError, CardAssignment, CardView, PendingDecision, Prompt, PromptId};
-
-    let mut state = new_post_draft_match(555);
-    state.players[3].alive = false; // Seat(3) dead
-    let pid = PromptId(77);
-    state.pending = PendingDecision {
-        active: true,
-        prompt_id: pid,
-        seat: Seat(0),
+fn validate_action_and_legal_actions_enforce_live_decision_truth_on_guanxing_and_yiji() {
+    use sgs_core::engine::{legal_actions, validate_action};
+    use sgs_core::scenario::{CardSpec, ScenarioBuilder};
+    use sgs_core::{
+        ActionError, CardAssignment, CardKind, CardView, GeneralId, PendingDecision, Phase, Prompt,
+        PromptId, SkillId, Suit,
     };
 
-    let c0 = state.zones.draw_pile()[0];
-    let c1 = state.zones.draw_pile()[1];
-    let c2 = state.zones.draw_pile()[2];
-    let outsider = state.zones.draw_pile()[3];
+    const GEN_JIE_GUOJIA: GeneralId = GeneralId(2);
+    const GEN_ZHUGELIANG: GeneralId = GeneralId(13);
 
-    let gx_prompt = Prompt {
-        id: pid,
-        seat: Seat(0),
-        kind: PromptKind::GuanxingArrange {
-            cards: vec![
-                CardView::from_card_id(c0),
-                CardView::from_card_id(c1),
-                CardView::from_card_id(c2),
-            ],
+    // -------------------------------------------------------------------------
+    // 1. Real ScenarioBuilder-backed Guanxing (Zhuge Liang) scenario
+    // -------------------------------------------------------------------------
+    let mut gx_runner = ScenarioBuilder::new(55501)
+        .seat_general(Seat(0), GEN_ZHUGELIANG)
+        .draw_pile_top(&[
+            CardSpec::with_suit(CardKind::Slash, Suit::Spade),
+            CardSpec::with_suit(CardKind::Jink, Suit::Diamond),
+            CardSpec::with_suit(CardKind::Peach, Suit::Heart),
+            CardSpec::with_suit(CardKind::Alcohol, Suit::Club),
+            CardSpec::with_suit(CardKind::ExNihilo, Suit::Heart),
+        ])
+        .start_at(Seat(0), Phase::Prepare)
+        .build();
+
+    let _ = gx_runner.expect_prompt(Seat(0));
+    gx_runner.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Guanxing,
         },
-    };
-
-    // Valid permutation
-    assert!(
-        validate_action(
-            &state,
-            &gx_prompt,
-            &Action::SubmitGuanxing {
-                top: vec![c2, c0],
-                bottom: vec![c1],
-            },
-        )
-        .is_ok()
     );
+    let gx_prompt = gx_runner.expect_prompt(Seat(0));
+    let gx_cards: Vec<CardId> = match &gx_prompt.kind {
+        PromptKind::GuanxingArrange { cards } => cards.iter().map(|c| c.id).collect(),
+        other => panic!("expected GuanxingArrange prompt, got {other:?}"),
+    };
+    assert_eq!(gx_cards.len(), 5);
+    let outsider = gx_runner.state().zones.draw_pile()[5];
+
+    // Valid arbitrary permutation
+    let valid_gx = Action::SubmitGuanxing {
+        top: vec![gx_cards[2], gx_cards[0], gx_cards[4]],
+        bottom: vec![gx_cards[1], gx_cards[3]],
+    };
+    assert!(validate_action(gx_runner.state(), &gx_prompt, &valid_gx).is_ok());
+
     // Reject wrong count
     assert!(
         validate_action(
-            &state,
+            gx_runner.state(),
             &gx_prompt,
             &Action::SubmitGuanxing {
-                top: vec![c0, c1],
+                top: vec![gx_cards[0], gx_cards[1]],
                 bottom: vec![],
             },
         )
@@ -326,195 +332,337 @@ fn validate_action_enforces_guanxing_permutation_and_distribute_cards_rules() {
     // Reject duplicate across top/bottom
     assert_eq!(
         validate_action(
-            &state,
+            gx_runner.state(),
             &gx_prompt,
             &Action::SubmitGuanxing {
-                top: vec![c0, c1],
-                bottom: vec![c0],
+                top: vec![gx_cards[0], gx_cards[1], gx_cards[2], gx_cards[3]],
+                bottom: vec![gx_cards[0]],
             },
         ),
-        Err(ActionError::DuplicateCard(c0))
+        Err(ActionError::DuplicateCard(gx_cards[0]))
     );
-    // Reject card not in Guanxing pool
+    // Reject card outside Guanxing pool
     assert!(matches!(
         validate_action(
-            &state,
+            gx_runner.state(),
             &gx_prompt,
             &Action::SubmitGuanxing {
-                top: vec![c0, c1],
+                top: vec![gx_cards[0], gx_cards[1], gx_cards[2], gx_cards[3]],
                 bottom: vec![outsider],
             },
         ),
         Err(ActionError::InvalidCardSelection(_))
     ));
+    // Reject wrong action variant
+    assert_eq!(
+        validate_action(gx_runner.state(), &gx_prompt, &Action::Pass),
+        Err(ActionError::WrongActionForPrompt)
+    );
 
-    // DistributeCards with explicit card pool
-    let dist_prompt = Prompt {
-        id: pid,
-        seat: Seat(0),
-        kind: PromptKind::DistributeCards {
-            cards: vec![CardView::from_card_id(c0), CardView::from_card_id(c1)],
-            eligible_targets: vec![Seat(1), Seat(2), Seat(3)],
-            max_targets: 1,
-            min_assign: 1,
-            max_assign: 2,
+    // Mismatched prompt.id / prompt.seat must be rejected with NoActivePrompt and empty legal_actions
+    let mut bad_id_prompt = gx_prompt.clone();
+    bad_id_prompt.id = PromptId(gx_prompt.id.0 + 1);
+    assert_eq!(
+        validate_action(gx_runner.state(), &bad_id_prompt, &valid_gx),
+        Err(ActionError::NoActivePrompt)
+    );
+    let mut legal = vec![Action::Pass];
+    legal_actions(gx_runner.state(), &bad_id_prompt, &mut legal);
+    assert!(
+        legal.is_empty(),
+        "mismatched prompt.id must yield empty legal_actions"
+    );
+
+    let mut bad_seat_prompt = gx_prompt.clone();
+    bad_seat_prompt.seat = Seat(1);
+    assert_eq!(
+        validate_action(gx_runner.state(), &bad_seat_prompt, &valid_gx),
+        Err(ActionError::NoActivePrompt)
+    );
+    legal = vec![Action::Pass];
+    legal_actions(gx_runner.state(), &bad_seat_prompt, &mut legal);
+    assert!(
+        legal.is_empty(),
+        "mismatched prompt.seat must yield empty legal_actions"
+    );
+
+    // Apply valid Guanxing through the public engine seam and confirm draw-pile arrangement
+    gx_runner.act(Seat(0), valid_gx);
+    let dp = gx_runner.state().zones.draw_pile();
+    assert_eq!(&dp[..3], &[gx_cards[2], gx_cards[0], gx_cards[4]]);
+    assert_eq!(&dp[dp.len() - 2..], &[gx_cards[1], gx_cards[3]]);
+
+    // -------------------------------------------------------------------------
+    // 2. Real ScenarioBuilder-backed Yiji (Jie Guo Jia) DistributeCards scenario
+    // -------------------------------------------------------------------------
+    let mut yiji_runner = ScenarioBuilder::new(55502)
+        .seat_general(Seat(1), GEN_JIE_GUOJIA)
+        .seat_hp(Seat(1), 3, 3)
+        .seat_dead(Seat(3))
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Peach)])
+        .draw_pile_top(&[
+            CardSpec::kind(CardKind::Jink),
+            CardSpec::kind(CardKind::Alcohol),
+        ])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+
+    let slash = yiji_runner.state().zones.hand(Seat(0))[0];
+    yiji_runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![slash],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
         },
-    };
-    // Valid assignment (1 target, 2 cards)
+    );
+    yiji_runner.act(Seat(1), Action::Pass); // Take 1 damage -> Yiji trigger window
+    let _ = yiji_runner.expect_prompt(Seat(1));
+    yiji_runner.act(
+        Seat(1),
+        Action::TriggerSkill {
+            skill_id: SkillId::Yiji,
+        },
+    );
+
+    let yiji_prompt = yiji_runner.expect_prompt(Seat(1));
+    assert!(matches!(
+        yiji_prompt.kind,
+        PromptKind::DistributeCards {
+            max_targets: 2,
+            min_assign: 0,
+            max_assign: 2,
+            ..
+        }
+    ));
+    let hand = yiji_runner.state().zones.hand(Seat(1)).to_vec();
+    assert_eq!(hand.len(), 3);
+    let (h0, h1, h2) = (hand[0], hand[1], hand[2]);
+    let foreign_card = yiji_runner.state().zones.draw_pile()[0];
+
+    // Valid: keep all (0 cards)
     assert!(
         validate_action(
-            &state,
-            &dist_prompt,
+            yiji_runner.state(),
+            &yiji_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![],
+            },
+        )
+        .is_ok()
+    );
+    // Valid: 2 cards to 1 alive target
+    assert!(
+        validate_action(
+            yiji_runner.state(),
+            &yiji_prompt,
             &Action::SubmitDistribution {
                 assignments: vec![
                     CardAssignment {
-                        card_id: c0,
-                        target: Seat(1),
+                        card_id: h0,
+                        target: Seat(2),
                     },
                     CardAssignment {
-                        card_id: c1,
-                        target: Seat(1),
+                        card_id: h1,
+                        target: Seat(2),
                     },
                 ],
             },
         )
         .is_ok()
     );
-    // Reject below min_assign
-    assert_eq!(
-        validate_action(
-            &state,
-            &dist_prompt,
-            &Action::SubmitDistribution {
-                assignments: vec![],
+    // Valid: 2 cards split across 2 alive targets
+    let split_dist = Action::SubmitDistribution {
+        assignments: vec![
+            CardAssignment {
+                card_id: h0,
+                target: Seat(0),
             },
-        ),
-        Err(ActionError::CardCountOutOfRange {
-            min: 1,
-            max: 2,
-            actual: 0,
-        })
-    );
-    // Reject duplicate card
+            CardAssignment {
+                card_id: h1,
+                target: Seat(2),
+            },
+        ],
+    };
+    assert!(validate_action(yiji_runner.state(), &yiji_prompt, &split_dist).is_ok());
+
+    // Reject exceeding max_assign (3 > 2)
     assert_eq!(
         validate_action(
-            &state,
-            &dist_prompt,
+            yiji_runner.state(),
+            &yiji_prompt,
             &Action::SubmitDistribution {
                 assignments: vec![
                     CardAssignment {
-                        card_id: c0,
-                        target: Seat(1),
+                        card_id: h0,
+                        target: Seat(0),
                     },
                     CardAssignment {
-                        card_id: c0,
-                        target: Seat(1),
-                    },
-                ],
-            },
-        ),
-        Err(ActionError::DuplicateCard(c0))
-    );
-    // Reject card outside pool
-    assert!(matches!(
-        validate_action(
-            &state,
-            &dist_prompt,
-            &Action::SubmitDistribution {
-                assignments: vec![CardAssignment {
-                    card_id: outsider,
-                    target: Seat(1),
-                }],
-            },
-        ),
-        Err(ActionError::InvalidCardSelection(_))
-    ));
-    // Reject ineligible target
-    assert!(matches!(
-        validate_action(
-            &state,
-            &dist_prompt,
-            &Action::SubmitDistribution {
-                assignments: vec![CardAssignment {
-                    card_id: c0,
-                    target: Seat(4),
-                }],
-            },
-        ),
-        Err(ActionError::InvalidTargetSelection(_))
-    ));
-    // Reject dead target even if listed
-    assert!(matches!(
-        validate_action(
-            &state,
-            &dist_prompt,
-            &Action::SubmitDistribution {
-                assignments: vec![CardAssignment {
-                    card_id: c0,
-                    target: Seat(3),
-                }],
-            },
-        ),
-        Err(ActionError::InvalidTargetSelection(_))
-    ));
-    // Reject exceeding max_targets (2 distinct targets when max_targets == 1)
-    assert!(matches!(
-        validate_action(
-            &state,
-            &dist_prompt,
-            &Action::SubmitDistribution {
-                assignments: vec![
-                    CardAssignment {
-                        card_id: c0,
-                        target: Seat(1),
+                        card_id: h1,
+                        target: Seat(2),
                     },
                     CardAssignment {
-                        card_id: c1,
+                        card_id: h2,
                         target: Seat(2),
                     },
                 ],
             },
         ),
-        Err(ActionError::InvalidTargetSelection(_))
-    ));
-
-    // DistributeCards with empty cards pool falls back to actor's Hand(Seat(0))
-    let h0 = state.zones.hand(Seat(0))[0];
-    let hand_dist_prompt = Prompt {
-        id: pid,
-        seat: Seat(0),
-        kind: PromptKind::DistributeCards {
-            cards: vec![],
-            eligible_targets: vec![Seat(1)],
-            max_targets: 1,
-            min_assign: 1,
-            max_assign: 2,
-        },
-    };
-    assert!(
+        Err(ActionError::CardCountOutOfRange {
+            min: 0,
+            max: 2,
+            actual: 3,
+        })
+    );
+    // Reject duplicate card
+    assert_eq!(
         validate_action(
-            &state,
-            &hand_dist_prompt,
+            yiji_runner.state(),
+            &yiji_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![
+                    CardAssignment {
+                        card_id: h0,
+                        target: Seat(2),
+                    },
+                    CardAssignment {
+                        card_id: h0,
+                        target: Seat(2),
+                    },
+                ],
+            },
+        ),
+        Err(ActionError::DuplicateCard(h0))
+    );
+    // Reject card not in Guo Jia's hand
+    assert!(matches!(
+        validate_action(
+            yiji_runner.state(),
+            &yiji_prompt,
+            &Action::SubmitDistribution {
+                assignments: vec![CardAssignment {
+                    card_id: foreign_card,
+                    target: Seat(2),
+                }],
+            },
+        ),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+    // Reject self as target
+    assert!(matches!(
+        validate_action(
+            yiji_runner.state(),
+            &yiji_prompt,
             &Action::SubmitDistribution {
                 assignments: vec![CardAssignment {
                     card_id: h0,
                     target: Seat(1),
                 }],
             },
-        )
-        .is_ok()
-    );
+        ),
+        Err(ActionError::InvalidTargetSelection(_))
+    ));
+    // Reject dead seat as target
     assert!(matches!(
         validate_action(
-            &state,
-            &hand_dist_prompt,
+            yiji_runner.state(),
+            &yiji_prompt,
             &Action::SubmitDistribution {
                 assignments: vec![CardAssignment {
-                    card_id: outsider,
-                    target: Seat(1),
+                    card_id: h0,
+                    target: Seat(3),
                 }],
             },
         ),
-        Err(ActionError::InvalidCardSelection(_))
+        Err(ActionError::InvalidTargetSelection(_))
     ));
+
+    // Apply valid distribution and verify cards moved
+    yiji_runner.act(Seat(1), split_dist);
+    let _ = yiji_runner.expect_prompt(Seat(0));
+    assert_eq!(yiji_runner.state().zones.zone_of(h0), Zone::Hand(Seat(0)));
+    assert_eq!(yiji_runner.state().zones.zone_of(h1), Zone::Hand(Seat(2)));
+    assert_eq!(yiji_runner.state().zones.zone_of(h2), Zone::Hand(Seat(1)));
+
+    // -------------------------------------------------------------------------
+    // 3. Anti-spoofing: detached synthetic Prompt & forged PromptKind rejected
+    // -------------------------------------------------------------------------
+    // 3a. Forged PromptKind with matching prompt.id & seat cannot spoof live PlayPhase decision
+    let play_prompt = yiji_runner.expect_prompt(Seat(0));
+    assert!(matches!(play_prompt.kind, PromptKind::PlayPhase { .. }));
+    let dp0 = yiji_runner.state().zones.draw_pile()[0];
+    let forged_gx_prompt = Prompt {
+        id: play_prompt.id,
+        seat: play_prompt.seat,
+        kind: PromptKind::GuanxingArrange {
+            cards: vec![CardView::from_card_id(dp0)],
+        },
+    };
+    assert_eq!(
+        validate_action(
+            yiji_runner.state(),
+            &forged_gx_prompt,
+            &Action::SubmitGuanxing {
+                top: vec![dp0],
+                bottom: vec![],
+            },
+        ),
+        Err(ActionError::WrongActionForPrompt),
+        "forged PromptKind must NOT bypass live Decision validation"
+    );
+    assert!(
+        validate_action(
+            yiji_runner.state(),
+            &forged_gx_prompt,
+            &Action::EndPlayPhase
+        )
+        .is_ok(),
+        "live PlayPhase action must validate against live GameState Decision regardless of forged PromptKind"
+    );
+    legal.clear();
+    legal_actions(yiji_runner.state(), &forged_gx_prompt, &mut legal);
+    assert!(
+        legal
+            .iter()
+            .all(|a| !matches!(a, Action::SubmitGuanxing { .. })),
+        "legal_actions must enumerate from live Decision, never a forged PromptKind"
+    );
+
+    // 3b. Detached synthetic Prompt on a state with no awaiting continuation frame -> NoActivePrompt
+    let mut detached_state = new_post_draft_match(55503);
+    let detached_pid = PromptId(77);
+    detached_state.pending = PendingDecision {
+        active: true,
+        prompt_id: detached_pid,
+        seat: Seat(0),
+    };
+    let dc0 = detached_state.zones.draw_pile()[0];
+    let detached_prompt = Prompt {
+        id: detached_pid,
+        seat: Seat(0),
+        kind: PromptKind::GuanxingArrange {
+            cards: vec![CardView::from_card_id(dc0)],
+        },
+    };
+    assert_eq!(
+        validate_action(
+            &detached_state,
+            &detached_prompt,
+            &Action::SubmitGuanxing {
+                top: vec![dc0],
+                bottom: vec![],
+            },
+        ),
+        Err(ActionError::NoActivePrompt),
+        "detached synthetic Prompt without live awaiting frame must be rejected"
+    );
+    legal = vec![Action::Pass];
+    legal_actions(&detached_state, &detached_prompt, &mut legal);
+    assert!(
+        legal.is_empty(),
+        "detached synthetic Prompt must yield empty legal_actions"
+    );
 }
