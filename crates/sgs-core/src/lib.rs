@@ -29,9 +29,10 @@ pub use engine::{
 pub use events::{EventSink, GameEvent, NoopSink, RecordingSink, ViewEvent};
 pub use protocol::{
     Action, ActionError, ActiveDecisionView, CardAssignment, CardView, ChooseOptionReason,
-    ChooseZoneReason, CollateralTargetHint, DyingContext, EquipSlotsView, GodView, JudgeCardView,
-    NullifyContext, PlayableCardHint, PlayerView, ProcessingCardView, Prompt, PromptKind,
-    PromptOption, RespondKind, SeatGodView, SeatPublicView, SelectCardsReason, SelectTargetsReason,
+    ChooseZoneReason, CollateralTargetHint, DyingContext, EquipSlotsView, EquipZoneCardView,
+    GodView, JudgeCardView, NullifyContext, PlayableCardHint, PlayerView, ProcessingCardView,
+    Prompt, PromptKind, PromptOption, PromptOptionKey, RespondKind, RespondReason,
+    RespondSkillHint, SeatGodView, SeatPublicView, SelectCardsReason, SelectTargetsReason,
     SkillSource, SpecialPileView, StepOutcome, TriggerSkillOption, UsableSkillHint, ViewerScope,
     ZoneCardPick,
 };

@@ -43,6 +43,8 @@ function adaptGodSeatToPublicView(
     turned_over: sg.turned_over,
     drunk: sg.drunk,
     skills_sealed: sg.skills_sealed,
+    hand_cards_banned: sg.hand_cards_banned,
+    max_hand_size: hasGeneral ? sg.max_hand_size : 0,
     role: sg.role,
     distance_from_me: null,
     in_my_attack_range: false,

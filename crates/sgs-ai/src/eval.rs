@@ -3,33 +3,22 @@
 
 use sgs_core::{
     CardColor, CardId, CardKind, CardView, EquipSlot, GENERAL_COUNT, GeneralId, Kingdom,
-    PlayerView, Role, SEAT_COUNT, Seat, SeatPublicView, Suit, general_def,
+    PlayerView, Role, SEAT_COUNT, Seat, SeatPublicView, SkillId, Suit, general_def,
 };
 
 use crate::AiPreset;
 
-// Well-known GeneralIds for readability (matches `sgs_core::GENERALS`).
-pub(crate) const GEN_JIE_CAOCAO: GeneralId = GeneralId(0);
-pub(crate) const GEN_JIE_SIMAYI: GeneralId = GeneralId(1);
-pub(crate) const GEN_JIE_GUOJIA: GeneralId = GeneralId(2);
-pub(crate) const GEN_JIE_ZHENJI: GeneralId = GeneralId(4);
-pub(crate) const GEN_XUNYU: GeneralId = GeneralId(5);
-pub(crate) const GEN_CAOPI: GeneralId = GeneralId(6);
-pub(crate) const GEN_JIE_GUANYU: GeneralId = GeneralId(9);
-pub(crate) const GEN_JIE_ZHANGFEI: GeneralId = GeneralId(10);
-pub(crate) const GEN_JIE_ZHAOYUN: GeneralId = GeneralId(11);
-pub(crate) const GEN_ZHUGELIANG: GeneralId = GeneralId(13);
-pub(crate) const GEN_JIE_HUANGYUEYING: GeneralId = GeneralId(14);
-pub(crate) const GEN_WOLONG_ZHUGE: GeneralId = GeneralId(15);
-pub(crate) const GEN_PANGTONG: GeneralId = GeneralId(16);
-pub(crate) const GEN_JIE_GANNING: GeneralId = GeneralId(18);
-pub(crate) const GEN_JIE_HUANGGAI: GeneralId = GeneralId(19);
-pub(crate) const GEN_JIE_DAQIAO: GeneralId = GeneralId(21);
-pub(crate) const GEN_SUNSHANGXIANG: GeneralId = GeneralId(23);
-pub(crate) const GEN_HUATUO: GeneralId = GeneralId(26);
-pub(crate) const GEN_JIE_LVBU: GeneralId = GeneralId(27);
-pub(crate) const GEN_ZHANGJIAO: GeneralId = GeneralId(30);
-pub(crate) const GEN_JIAXU: GeneralId = GeneralId(31);
+/// Whether `general` owns `skill_id` in `sgs_core::GENERALS` metadata.
+#[inline]
+pub(crate) fn general_has_skill(general: Option<GeneralId>, skill_id: SkillId) -> bool {
+    general.is_some_and(|gid| general_def(gid).skills.contains(&skill_id))
+}
+
+/// Whether `sv` has `skill_id` active (non-sealed) according to `sgs_core::GENERALS`.
+#[inline]
+pub(crate) fn seat_has_active_skill(sv: &SeatPublicView, skill_id: SkillId) -> bool {
+    !sv.skills_sealed && general_has_skill(sv.general, skill_id)
+}
 
 /// Deterministic SplitMix64 mixer for zero-dependency tie-breaking.
 #[inline]
@@ -53,34 +42,35 @@ pub(crate) fn seat_view(view: &PlayerView, seat: Seat) -> &SeatPublicView {
 
 #[inline]
 pub(crate) fn is_kongcheng(sv: &SeatPublicView) -> bool {
-    sv.general == Some(GEN_ZHUGELIANG) && sv.hand_count == 0
+    general_has_skill(sv.general, SkillId::Kongcheng) && sv.hand_count == 0
 }
 
 #[inline]
 pub(crate) fn is_weimu_immune(sv: &SeatPublicView, color: CardColor) -> bool {
     // Weimu is a Locked Skill: immune to Black Tricks & Delayed Tricks even when skills_sealed.
-    sv.general == Some(GEN_JIAXU) && color == CardColor::Black
+    general_has_skill(sv.general, SkillId::Weimu) && color == CardColor::Black
 }
 
 #[inline]
 pub(crate) fn is_qicai_active(sv: &SeatPublicView) -> bool {
     // Qicai is a Locked Skill: Armor & Horses cannot be discarded by others.
-    sv.general == Some(GEN_JIE_HUANGYUEYING)
+    general_has_skill(sv.general, SkillId::Qicai)
 }
 
 #[inline]
 pub(crate) fn is_masochism_general(general: Option<GeneralId>) -> bool {
-    matches!(
-        general,
-        Some(GEN_JIE_CAOCAO | GEN_JIE_SIMAYI | GEN_JIE_GUOJIA | GEN_XUNYU | GEN_CAOPI)
-    )
-}
-
-/// Whether `me` might currently have `hand_cards_banned_until_turn_end` active from Jie Guan Yu's `Yijue`.
-#[inline]
-pub(crate) fn hand_might_be_banned_by_yijue(view: &PlayerView, me: Seat) -> bool {
-    let sv = seat_view(view, me);
-    sv.skills_sealed && seat_view(view, view.active_turn_seat).general == Some(GEN_JIE_GUANYU)
+    general.is_some_and(|gid| {
+        general_def(gid).skills.iter().any(|skill| {
+            matches!(
+                skill,
+                SkillId::Jianxiong
+                    | SkillId::Fankui
+                    | SkillId::Yiji
+                    | SkillId::Jieming
+                    | SkillId::Fangzhu
+            )
+        })
+    })
 }
 
 /// Collect all cards in `me`'s `EquipmentZone` as `CardView`s.
@@ -347,25 +337,28 @@ pub(crate) fn card_keep_value(view: &PlayerView, card: CardView) -> i32 {
         }
     };
 
-    // General-specific synergy bonuses (strictly from public general + card suit/color).
+    // General-specific synergy bonuses (derived directly from `sgs_core::general_def` skills).
     if let Some(sv) = my_sv
         && !sv.skills_sealed
+        && let Some(gid) = sv.general
     {
-        match sv.general {
-            Some(GEN_JIE_ZHENJI) if card.color == CardColor::Black => val += 22,
-            Some(GEN_HUATUO) if card.color == CardColor::Red => val += 28,
-            Some(GEN_WOLONG_ZHUGE) if card.color == CardColor::Black => val += 24,
-            Some(GEN_WOLONG_ZHUGE) if card.color == CardColor::Red => val += 10,
-            Some(GEN_JIE_GUANYU) if card.color == CardColor::Red => val += 14,
-            Some(GEN_JIE_GANNING) if card.color == CardColor::Black => val += 12,
-            Some(GEN_PANGTONG) if card.suit == Suit::Club => val += 12,
-            Some(GEN_JIE_DAQIAO) if card.suit == Suit::Diamond => val += 14,
-            Some(GEN_JIE_ZHAOYUN) if card.kind.is_slash() || card.kind == CardKind::Jink => {
-                val += 14;
+        for &skill in general_def(gid).skills {
+            match skill {
+                SkillId::Qingguo if card.color == CardColor::Black => val += 22,
+                SkillId::Jijiu if card.color == CardColor::Red => val += 28,
+                SkillId::Kanpo if card.color == CardColor::Black => val += 24,
+                SkillId::Huoji if card.color == CardColor::Red => val += 10,
+                SkillId::Wusheng if card.color == CardColor::Red => val += 14,
+                SkillId::Qixi if card.color == CardColor::Black => val += 12,
+                SkillId::Lianhuan if card.suit == Suit::Club => val += 12,
+                SkillId::Guose if card.suit == Suit::Diamond => val += 14,
+                SkillId::Longdan if card.kind.is_slash() || card.kind == CardKind::Jink => {
+                    val += 14;
+                }
+                SkillId::Guicai | SkillId::Guidao if card.color == CardColor::Black => val += 8,
+                SkillId::Paoxiao if card.kind.is_slash() => val += 18,
+                _ => {}
             }
-            Some(GEN_JIE_SIMAYI | GEN_ZHANGJIAO) if card.color == CardColor::Black => val += 8,
-            Some(GEN_JIE_ZHANGFEI) if card.kind.is_slash() => val += 18,
-            _ => {}
         }
     }
 
@@ -499,7 +492,10 @@ pub(crate) fn draft_general_score(
                 Kingdom::Wei | Kingdom::Shu | Kingdom::Wu | Kingdom::Qun => 10,
             };
         }
-        if my_role == Role::Rebel && lord_id == GEN_JIE_CAOCAO && general_id == GEN_JIE_HUANGGAI {
+        if my_role == Role::Rebel
+            && lord_def.skills.contains(&SkillId::Jianxiong)
+            && cand_def.skills.contains(&SkillId::Kurou)
+        {
             score += 4;
         }
     }

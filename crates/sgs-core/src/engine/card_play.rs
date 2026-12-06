@@ -5,8 +5,8 @@ use crate::deck::card_def;
 use crate::engine::{combat, equip, judge, tricks_multi, tricks_single};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, CollateralTargetHint, PlayableCardHint, RespondKind, SkillSource,
-    UsableSkillHint,
+    Action, ActionError, CollateralTargetHint, PlayableCardHint, RespondKind, RespondSkillHint,
+    SkillSource, UsableSkillHint,
 };
 use crate::queries::{
     alive_seats_in_order, can_use_slash_in_play_phase, in_attack_range, is_valid_card_target,
@@ -406,6 +406,42 @@ pub(crate) fn validate_response_conversion(
     } else {
         Err(ActionError::InvalidSkillChoice(skill_id))
     }
+}
+
+/// Compute authoritative `Virtual Card` conversion hints for `PromptKind::RespondCard`.
+pub(crate) fn compute_respond_usable_skills(
+    state: &GameState,
+    seat: Seat,
+    respond_kind: RespondKind,
+    required_cards: &[CardKind],
+) -> Vec<RespondSkillHint> {
+    let mut out = Vec::new();
+    for spec in VIRTUAL_CONVERSIONS {
+        let mode_ok = match respond_kind {
+            RespondKind::Use => spec.allow_use_response,
+            RespondKind::Respond => spec.allow_respond,
+            RespondKind::Discard => false,
+        };
+        if !mode_ok
+            || !required_cards.contains(&spec.output_kind)
+            || !seat_owns_conversion_skill(state, seat, spec)
+        {
+            continue;
+        }
+        let eligible_cards = eligible_conversion_cards(state, seat, spec);
+        if eligible_cards.len() < usize::from(spec.card_count) {
+            continue;
+        }
+        out.push(RespondSkillHint {
+            skill_id: spec.skill_id,
+            source: spec.source,
+            equip_slot: spec.equip_slot,
+            output_kind: spec.output_kind,
+            card_count: spec.card_count,
+            eligible_cards,
+        });
+    }
+    out
 }
 
 /// Enumerate bounded legal `Action::SubmitResponse` candidates for any active conversion skills.

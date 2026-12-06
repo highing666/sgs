@@ -4,8 +4,6 @@ import type {
   Action,
   CardAssignment,
   CardId,
-  CardView,
-  EquipSlot,
   PlayerView,
   Prompt,
   PromptId,
@@ -25,7 +23,6 @@ import {
   SELECT_CARDS_REASON_NAMES,
   TIMING_NAMES,
   formatOptionKey,
-  inferEquipSlotFromCardKind,
 } from "../i18n/prompts";
 import { SKILL_DICT } from "../i18n/skills";
 
@@ -36,19 +33,6 @@ interface PromptPanelProps {
   cardSelectionMax: number;
   onToggleCard: (cardId: CardId, maxCount: number) => void;
   onSubmitAction: (promptId: PromptId, action: Action) => void;
-}
-
-function resolveEquipSlot(
-  view: PlayerView,
-  targetSeat: Seat,
-  card: CardView,
-): EquipSlot {
-  const equips = view.seats[targetSeat]?.equips;
-  if (equips?.weapon?.id === card.id) return "Weapon";
-  if (equips?.armor?.id === card.id) return "Armor";
-  if (equips?.offensive_horse?.id === card.id) return "OffensiveHorse";
-  if (equips?.defensive_horse?.id === card.id) return "DefensiveHorse";
-  return inferEquipSlotFromCardKind(card.kind);
 }
 
 function moveItem<T>(list: readonly T[], index: number, delta: number): T[] {
@@ -124,8 +108,7 @@ export function PromptPanel({
 
             {/* Face-up Equipment Zone cards */}
             {kind.allow_equip &&
-              kind.equips.map((eq) => {
-                const slot = resolveEquipSlot(view, kind.target, eq);
+              kind.equips.map(({ slot, card: eq }) => {
                 const sm = SUIT_META[eq.suit];
                 return (
                   <button

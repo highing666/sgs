@@ -1800,9 +1800,13 @@ fn t1_weapons_10_kylin_bow_discards_target_horse_only_and_skips_when_no_horse_or
             assert!(!allow_judge);
             assert_eq!(*reason, ChooseZoneReason::KylinBow);
             assert_eq!(equips.len(), 2);
-            assert!(equips.iter().any(|c| c.id == chitu));
-            assert!(equips.iter().any(|c| c.id == dilu));
-            assert!(!equips.iter().any(|c| c.id == halberd || c.id == shield));
+            assert!(equips.iter().any(|c| c.card.id == chitu));
+            assert!(equips.iter().any(|c| c.card.id == dilu));
+            assert!(
+                !equips
+                    .iter()
+                    .any(|c| c.card.id == halberd || c.card.id == shield)
+            );
         }
         other => panic!("expected ChooseZoneCard(KylinBow), got {other:?}"),
     }
@@ -2124,7 +2128,7 @@ fn t1_weapons_11_ice_sword_prevents_damage_suppresses_hurt_and_discards_two_sequ
             assert!(!allow_judge);
             assert_eq!(hand_slots.len(), 2);
             assert_eq!(equips.len(), 1);
-            assert_eq!(equips[0].id, lion);
+            assert_eq!(equips[0].card.id, lion);
             assert!(judge_zone.is_empty());
             assert_eq!(*reason, ChooseZoneReason::IceSword);
         }
@@ -2155,7 +2159,7 @@ fn t1_weapons_11_ice_sword_prevents_damage_suppresses_hurt_and_discards_two_sequ
         } => {
             assert_eq!(hand_slots.len(), 1);
             assert_eq!(equips.len(), 1);
-            assert_eq!(equips[0].id, lion);
+            assert_eq!(equips[0].card.id, lion);
             assert_eq!(*reason, ChooseZoneReason::IceSword);
         }
         other => panic!("expected ChooseZoneCard(IceSword #2), got {other:?}"),

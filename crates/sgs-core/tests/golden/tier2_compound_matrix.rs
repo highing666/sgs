@@ -542,7 +542,7 @@ fn t2_compound_02_jie_caocao_jianxiong_wusheng_spear_converted_vs_rende_pure_vir
         } => {
             options
                 .iter()
-                .find(|o| o.key == "slash")
+                .find(|o| o.key == sgs_core::PromptOptionKey::Slash)
                 .expect("Rende virtual slash option")
                 .index
         }
@@ -738,7 +738,7 @@ fn t2_compound_03_iron_chain_silver_lion_vine_armor_multi_masochist_linkage() {
                 !allow_judge && judge_zone.is_empty(),
                 "Fankui must NEVER expose JudgeZone cards"
             );
-            assert!(equips.iter().any(|c| c.id == seat0_horse));
+            assert!(equips.iter().any(|c| c.card.id == seat0_horse));
         }
         other => panic!("expected Fankui ChooseZoneCard, got {other:?}"),
     }

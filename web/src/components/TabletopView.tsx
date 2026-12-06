@@ -19,8 +19,10 @@ import {
   CHOOSE_OPTION_REASON_NAMES,
   CHOOSE_ZONE_REASON_NAMES,
   RESPOND_KIND_META,
+  RESPOND_REASON_NAMES,
   SELECT_CARDS_REASON_NAMES,
   SELECT_TARGETS_REASON_NAMES,
+  formatRespondSkillInstruction,
 } from "../i18n/prompts";
 import { SKILL_DICT } from "../i18n/skills";
 import { useRoomStore } from "../store/useRoomStore";
@@ -31,10 +33,8 @@ import {
   getDimengRequiredCardCount,
   getEligibleTargetsForPlaySkill,
   getPlaySkillSpec,
-  getRespondConversionCandidates,
   getViewerEquipCards,
   isCardEligibleForPlaySkill,
-  isCardEligibleForRespondConversion,
 } from "../table/skillSpecs";
 import { GovernanceDrawer } from "./GovernanceDrawer";
 import { PromptPanel } from "./PromptPanel";
@@ -63,7 +63,8 @@ function describePromptBanner(prompt: Prompt): string {
         const n = prompt.kind.nullify_ctx;
         return `无懈可击窗口：【${CARD_KIND_NAMES[n.trick_kind]}】（第 ${n.depth} 层，当前${n.currently_effective ? "生效" : "已被抵消"}）`;
       }
-      return `请${verb} ${prompt.kind.min_count}~${prompt.kind.max_count} 张 ${cardsText || "牌"}`;
+      const reasonLabel = RESPOND_REASON_NAMES[prompt.kind.reason];
+      return `${reasonLabel}：请${verb} ${prompt.kind.min_count}~${prompt.kind.max_count} 张 ${cardsText || "牌"}`;
     }
     case "SelectCards":
       return `${SELECT_CARDS_REASON_NAMES[prompt.kind.reason]}（选 ${prompt.kind.min_count}~${prompt.kind.max_count} 张${prompt.kind.allow_pass ? "，可放弃" : ""}）`;
@@ -156,20 +157,18 @@ export function TabletopView() {
       ? (playHints.find((h) => h.card_id === selectedCardIds[0]) ?? null)
       : null;
 
-  // RespondCard conversion candidates (Equipment Spear + General conversions)
+  // Authoritative RespondCard conversion hints from `sgs-core`
   const respondConversions =
-    myPrompt?.kind.type === "RespondCard"
-      ? getRespondConversionCandidates(view, viewerSeat, myPrompt.kind)
-      : [];
+    myPrompt?.kind.type === "RespondCard" ? myPrompt.kind.usable_skills : [];
   const equipmentRespondConversions = respondConversions.filter(
-    (c) => c.source === "Equipment" && c.equipSlot !== null,
+    (c) => c.source === "Equipment" && c.equip_slot !== null,
   );
   const generalRespondConversions = respondConversions.filter(
     (c) => c.source === "General",
   );
   const activeRespondConversion =
     myPrompt?.kind.type === "RespondCard" && activeSkillId !== null
-      ? (respondConversions.find((c) => c.skillId === activeSkillId) ?? null)
+      ? (respondConversions.find((c) => c.skill_id === activeSkillId) ?? null)
       : null;
 
   const usableEquipSkills: EquipSlotSkillBinding[] =
@@ -189,13 +188,13 @@ export function TabletopView() {
         ? equipmentRespondConversions
             .filter(
               (c) =>
-                c.equipSlot !== null &&
-                (activeSkillId === null || activeSkillId === c.skillId),
+                c.equip_slot !== null &&
+                (activeSkillId === null || activeSkillId === c.skill_id),
             )
             .map((c) => ({
-              slot: c.equipSlot!,
-              skillId: c.skillId,
-              active: activeSkillId === c.skillId,
+              slot: c.equip_slot!,
+              skillId: c.skill_id,
+              active: activeSkillId === c.skill_id,
             }))
         : [];
 
@@ -228,13 +227,7 @@ export function TabletopView() {
     activeRespondConversion !== null
   ) {
     for (const eqCard of getViewerEquipCards(view, viewerSeat)) {
-      if (
-        isCardEligibleForRespondConversion(
-          activeRespondConversion,
-          eqCard,
-          false,
-        )
-      ) {
+      if (activeRespondConversion.eligible_cards.includes(eqCard.id)) {
         selectableEquipCardIds.add(eqCard.id);
       }
     }
@@ -343,21 +336,9 @@ export function TabletopView() {
     }
     if (myPrompt.kind.type === "RespondCard") {
       if (activeRespondConversion !== null) {
-        return isCardEligibleForRespondConversion(
-          activeRespondConversion,
-          card,
-          true,
-        );
+        return activeRespondConversion.eligible_cards.includes(card.id);
       }
-      if (
-        myPrompt.kind.dying_ctx &&
-        !myPrompt.kind.dying_ctx.allow_alcohol &&
-        card.kind === "Alcohol"
-      ) {
-        return false;
-      }
-      if (myPrompt.kind.required_cards.length === 0) return true;
-      return myPrompt.kind.required_cards.includes(card.kind);
+      return myPrompt.kind.selectable_cards.includes(card.id);
     }
     if (myPrompt.kind.type === "SelectCards") {
       return myPrompt.kind.selectable_cards.includes(card.id);
@@ -378,7 +359,7 @@ export function TabletopView() {
     }
     if (myPrompt.kind.type === "RespondCard") {
       if (activeRespondConversion !== null) {
-        return activeRespondConversion.cardCount;
+        return activeRespondConversion.card_count;
       }
       return myPrompt.kind.max_count;
     }
@@ -497,7 +478,7 @@ export function TabletopView() {
   const canConfirmRespond =
     myPrompt?.kind.type === "RespondCard" &&
     (activeRespondConversion !== null
-      ? selectedCardIds.length === activeRespondConversion.cardCount
+      ? selectedCardIds.length === activeRespondConversion.card_count
       : selectedCardIds.length >= myPrompt.kind.min_count &&
         selectedCardIds.length <= myPrompt.kind.max_count);
 
@@ -507,8 +488,8 @@ export function TabletopView() {
       submitAction(myPrompt.id, {
         type: "SubmitResponse",
         cards: selectedCardIds,
-        as_card: activeRespondConversion.outputKind,
-        skill_id: activeRespondConversion.skillId,
+        as_card: activeRespondConversion.output_kind,
+        skill_id: activeRespondConversion.skill_id,
       });
       return;
     }
@@ -630,7 +611,7 @@ export function TabletopView() {
                           ? `缔盟：已选 ${selectedTargets[0] + 1}号位 与 ${selectedTargets[1] + 1}号位，需弃置 ${getDimengRequiredCardCount(view, selectedTargets) ?? 0} 张牌（已选 ${selectedCardIds.length} 张）`
                           : activePlaySkillSpec.instruction
                         : activeRespondConversion
-                          ? activeRespondConversion.instruction
+                          ? formatRespondSkillInstruction(activeRespondConversion)
                           : isCollateralTwoStep
                             ? selectedTargets.length === 0
                               ? "借刀杀人（第 1 步）：请点击一名装备武器的角色"
@@ -868,15 +849,15 @@ export function TabletopView() {
                           className="flex flex-wrap items-center gap-1.5 border-r border-stone-700 pr-2"
                         >
                           {generalRespondConversions.map((cand) => {
-                            const info = SKILL_DICT[cand.skillId];
-                            const active = activeSkillId === cand.skillId;
+                            const info = SKILL_DICT[cand.skill_id];
+                            const active = activeSkillId === cand.skill_id;
                             return (
                               <button
-                                key={cand.skillId}
-                                data-testid={`general-skill-${cand.skillId}`}
+                                key={cand.skill_id}
+                                data-testid={`general-skill-${cand.skill_id}`}
                                 type="button"
                                 title={`【${info.name}】${info.desc}`}
-                                onClick={() => toggleActiveSkill(cand.skillId)}
+                                onClick={() => toggleActiveSkill(cand.skill_id)}
                                 className={`rounded-lg border px-2.5 py-1 font-semibold transition ${
                                   active
                                     ? "border-amber-300 bg-amber-400 text-stone-950"
@@ -897,7 +878,7 @@ export function TabletopView() {
                         className="rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-stone-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         {activeRespondConversion
-                          ? `发动【${SKILL_DICT[activeRespondConversion.skillId].name}】`
+                          ? `发动【${SKILL_DICT[activeRespondConversion.skill_id].name}】`
                           : `确认${RESPOND_KIND_META[myPrompt.kind.respond_kind].verb}`}
                       </button>
                       {(selectedCardIds.length > 0 ||

@@ -58,6 +58,8 @@ export type ProcessingCardView = { card: CardView, virtual_as: CardKind | null, 
 
 export type JudgeCardView = { card: CardView, virtual_as: CardKind, };
 
+export type EquipZoneCardView = { slot: EquipSlot, card: CardView, };
+
 export type EquipSlotsView = { weapon: CardView | null, armor: CardView | null, offensive_horse: CardView | null, defensive_horse: CardView | null, };
 
 export type SpecialPileView = { kind: SpecialPileKind, count: number, 
@@ -72,7 +74,11 @@ export type SeatPublicView = { seat: Seat, general: GeneralId | null, kingdom: K
 /**
  * Count only — NEVER carries another seat's hidden `CardId`s.
  */
-hand_count: number, equips: EquipSlotsView, judge_zone: Array<JudgeCardView>, special_piles: Array<SpecialPileView>, chained: boolean, turned_over: boolean, drunk: boolean, skills_sealed: boolean, 
+hand_count: number, equips: EquipSlotsView, judge_zone: Array<JudgeCardView>, special_piles: Array<SpecialPileView>, chained: boolean, turned_over: boolean, drunk: boolean, skills_sealed: boolean, hand_cards_banned: boolean, 
+/**
+ * Computed discard-phase `Hand` limit (`0` while general is hidden during `Drafting`).
+ */
+max_hand_size: number, 
 /**
  * `Some` ONLY for Lord, self, dead seats, or after `MatchStatus::Finished`.
  */
@@ -100,7 +106,7 @@ my_hand: Array<CardView>,
  */
 my_prompt: Prompt | null, };
 
-export type SeatGodView = { seat: Seat, role: Role, general: GeneralId, kingdom: Kingdom, gender: Gender, hp: number, max_hp: number, alive: boolean, hand: Array<CardView>, equips: EquipSlotsView, judge_zone: Array<JudgeCardView>, special_piles: Array<SpecialPileView>, chained: boolean, turned_over: boolean, drunk: boolean, skills_sealed: boolean, };
+export type SeatGodView = { seat: Seat, role: Role, general: GeneralId, kingdom: Kingdom, gender: Gender, hp: number, max_hp: number, alive: boolean, hand: Array<CardView>, equips: EquipSlotsView, judge_zone: Array<JudgeCardView>, special_piles: Array<SpecialPileView>, chained: boolean, turned_over: boolean, drunk: boolean, skills_sealed: boolean, hand_cards_banned: boolean, max_hand_size: number, };
 
 export type GodView = { match_id: number, frame_seq: number, state_hash: number, turn_count: number, round: number, status: MatchStatus, result: MatchResult | null, active_turn_seat: Seat, active_phase: Phase | null, draw_pile: Array<CardView>, discard_pile: Array<CardView>, processing_zone: Array<ProcessingCardView>, active_decision: ActiveDecisionView | null, seats: [SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView], };
 
@@ -118,6 +124,10 @@ export type UsableSkillHint = { skill_id: SkillId, source: SkillSource, equip_sl
 
 export type RespondKind = "Use" | "Respond" | "Discard";
 
+export type RespondReason = "Slash" | "Duel" | "SavageAssault" | "ArcheryAttack" | "Collateral" | "Blade" | "Luanwu" | "Nullification" | "Dying" | "Hujia" | "Jijiang";
+
+export type RespondSkillHint = { skill_id: SkillId, source: SkillSource, equip_slot: EquipSlot | null, output_kind: CardKind, card_count: number, eligible_cards: Array<CardId>, };
+
 export type NullifyContext = { trick_kind: CardKind, target_seat: Seat | null, depth: number, currently_effective: boolean, };
 
 export type DyingContext = { dying_seat: Seat, peaches_needed: number, allow_alcohol: boolean, };
@@ -132,9 +142,11 @@ export type ChooseOptionReason = "DoubleSwordsChoice" | "FanjianChoice" | "Rende
 
 export type TriggerSkillOption = { skill_id: SkillId, source: SkillSource, equip_slot: EquipSlot | null, };
 
-export type PromptOption = { index: number, key: string, };
+export type PromptOptionKey = "DiscardHandCard" | "AttackerDrawCard" | "ShowAndDiscardSuit" | "LoseHp" | "Slash" | "FireSlash" | "ThunderSlash" | "Peach" | "Alcohol" | "Pass" | "HealTarget" | "Decline" | "Discard" | "KeepOnTop";
 
-export type PromptKind = { "type": "DraftLord", candidates: Array<GeneralId>, } | { "type": "DraftOther", candidates: Array<GeneralId>, lord_general: GeneralId, } | { "type": "PlayPhase", playable_cards: Array<PlayableCardHint>, usable_skills: Array<UsableSkillHint>, } | { "type": "RespondCard", respond_kind: RespondKind, required_cards: Array<CardKind>, min_count: number, max_count: number, allow_pass: boolean, nullify_ctx: NullifyContext | null, dying_ctx: DyingContext | null, source_seat: Seat | null, target_seat: Seat | null, } | { "type": "ChooseZoneCard", target: Seat, hand_slots: Array<HiddenHandSlot>, equips: Array<CardView>, judge_zone: Array<JudgeCardView>, allow_hand: boolean, allow_equip: boolean, allow_judge: boolean, reason: ChooseZoneReason, } | { "type": "GuanxingArrange", cards: Array<CardView>, } | { "type": "DistributeCards", cards: Array<CardView>, eligible_targets: Array<Seat>, max_targets: number, min_assign: number, max_assign: number, } | { "type": "SelectCards", min_count: number, max_count: number, allow_pass: boolean, selectable_cards: Array<CardId>, reason: SelectCardsReason, is_combinatorial: boolean, } | { "type": "SelectTargets", min_count: number, max_count: number, allow_pass: boolean, eligible_targets: Array<Seat>, reason: SelectTargetsReason, } | { "type": "ChooseTriggerSkill", timing: Timing, options: Array<TriggerSkillOption>, } | { "type": "ChooseOption", reason: ChooseOptionReason, options: Array<PromptOption>, };
+export type PromptOption = { index: number, key: PromptOptionKey, };
+
+export type PromptKind = { "type": "DraftLord", candidates: Array<GeneralId>, } | { "type": "DraftOther", candidates: Array<GeneralId>, lord_general: GeneralId, } | { "type": "PlayPhase", playable_cards: Array<PlayableCardHint>, usable_skills: Array<UsableSkillHint>, } | { "type": "RespondCard", respond_kind: RespondKind, reason: RespondReason, required_cards: Array<CardKind>, selectable_cards: Array<CardId>, usable_skills: Array<RespondSkillHint>, min_count: number, max_count: number, allow_pass: boolean, nullify_ctx: NullifyContext | null, dying_ctx: DyingContext | null, source_seat: Seat | null, target_seat: Seat | null, } | { "type": "ChooseZoneCard", target: Seat, hand_slots: Array<HiddenHandSlot>, equips: Array<EquipZoneCardView>, judge_zone: Array<JudgeCardView>, allow_hand: boolean, allow_equip: boolean, allow_judge: boolean, reason: ChooseZoneReason, } | { "type": "GuanxingArrange", cards: Array<CardView>, } | { "type": "DistributeCards", cards: Array<CardView>, eligible_targets: Array<Seat>, max_targets: number, min_assign: number, max_assign: number, } | { "type": "SelectCards", min_count: number, max_count: number, allow_pass: boolean, selectable_cards: Array<CardId>, reason: SelectCardsReason, is_combinatorial: boolean, } | { "type": "SelectTargets", min_count: number, max_count: number, allow_pass: boolean, eligible_targets: Array<Seat>, reason: SelectTargetsReason, } | { "type": "ChooseTriggerSkill", timing: Timing, options: Array<TriggerSkillOption>, } | { "type": "ChooseOption", reason: ChooseOptionReason, options: Array<PromptOption>, };
 
 export type Prompt = { id: PromptId, seat: Seat, kind: PromptKind, };
 

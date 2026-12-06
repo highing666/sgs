@@ -10,13 +10,14 @@ use crate::deck::card_def;
 use crate::engine::{card_play, request_card, skills, triggers};
 use crate::protocol::{
     Action, ActionError, CardAssignment, CardView, ChooseOptionReason, ChooseZoneReason,
-    DyingContext, JudgeCardView, NullifyContext, Prompt, PromptKind, PromptOption, RespondKind,
-    ZoneCardPick,
+    DyingContext, EquipZoneCardView, JudgeCardView, NullifyContext, Prompt, PromptKind,
+    PromptOption, PromptOptionKey, RespondKind, RespondReason, ZoneCardPick,
 };
 use crate::skills::{SkillId, Timing};
 use crate::state::{
     AxeStage, BladeStage, ChooseZoneStage, DoubleSwordsStage, DraftStage, Frame, GameState,
-    LordChainStage, SingleTrickStage, TriggerStage,
+    LordChainStage, QunSkillState, RequestCardFrame, RequestCardKind, SingleTrickStage,
+    SkillActionState, TriggerStage,
 };
 use crate::types::{
     CARD_COUNT, CardColor, CardId, CardKind, CardMask, EquipSlot, EquipSlotMask, FixedVec,
@@ -270,7 +271,7 @@ impl CardPool {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StaticOption {
     pub index: u8,
-    pub key: &'static str,
+    pub key: PromptOptionKey,
 }
 
 /// Stack-only `Copy` mirror of `NullifyContext` for `Decision::RespondCard`.
@@ -328,6 +329,7 @@ pub(crate) enum Decision {
     PlayPhase,
     RespondCard {
         respond_kind: RespondKind,
+        reason: RespondReason,
         required_cards: &'static [CardKind],
         min_count: u8,
         max_count: u8,
@@ -408,10 +410,12 @@ impl Decision {
     #[inline]
     pub(crate) const fn respond_card(
         respond_kind: RespondKind,
+        reason: RespondReason,
         required_cards: &'static [CardKind],
     ) -> Self {
         Self::RespondCard {
             respond_kind,
+            reason,
             required_cards,
             min_count: 1,
             max_count: 1,
@@ -675,8 +679,8 @@ impl Decision {
     #[inline]
     pub(crate) fn choose_binary_option(
         reason: ChooseOptionReason,
-        key0: &'static str,
-        key1: &'static str,
+        key0: PromptOptionKey,
+        key1: PromptOptionKey,
     ) -> Self {
         let mut options = FixedVec::new();
         options.push(StaticOption {
@@ -731,6 +735,7 @@ impl Decision {
             },
             Self::RespondCard {
                 respond_kind,
+                reason,
                 required_cards,
                 min_count,
                 max_count,
@@ -741,7 +746,20 @@ impl Decision {
                 target_seat,
             } => PromptKind::RespondCard {
                 respond_kind,
+                reason,
                 required_cards: required_cards.to_vec(),
+                selectable_cards: compute_respond_selectable_cards(
+                    state,
+                    seat,
+                    required_cards,
+                    dying_ctx,
+                ),
+                usable_skills: card_play::compute_respond_usable_skills(
+                    state,
+                    seat,
+                    respond_kind,
+                    required_cards,
+                ),
                 min_count,
                 max_count,
                 allow_pass,
@@ -780,7 +798,13 @@ impl Decision {
                         .iter()
                         .filter(|&&slot| equip_slot_mask.contains(slot))
                         .filter_map(|&slot| {
-                            state.zones.equip(target, slot).map(CardView::from_card_id)
+                            state
+                                .zones
+                                .equip(target, slot)
+                                .map(|card_id| EquipZoneCardView {
+                                    slot,
+                                    card: CardView::from_card_id(card_id),
+                                })
                         })
                         .collect()
                 } else {
@@ -865,7 +889,7 @@ impl Decision {
                     .iter()
                     .map(|opt| PromptOption {
                         index: opt.index,
-                        key: opt.key.to_owned(),
+                        key: opt.key,
                     })
                     .collect(),
             },
@@ -1244,21 +1268,10 @@ impl Decision {
                 dying_ctx,
                 ..
             } => {
-                if min_count == 1
-                    && max_count == 1
-                    && !state.players[seat.index()].hand_cards_banned_until_turn_end
-                {
-                    for &card_id in state.zones.hand(seat) {
-                        let kind = card_def(card_id).kind;
-                        if !required_cards.contains(&kind) {
-                            continue;
-                        }
-                        if let Some(dying) = dying_ctx
-                            && kind == CardKind::Alcohol
-                            && !dying.allow_alcohol
-                        {
-                            continue;
-                        }
+                if min_count == 1 && max_count == 1 {
+                    for card_id in
+                        compute_respond_selectable_cards(state, seat, required_cards, dying_ctx)
+                    {
                         out.push(Action::SubmitResponse {
                             cards: vec![card_id],
                             as_card: None,
@@ -1605,17 +1618,21 @@ fn frame_decision(state: &GameState, seat: Seat, frame: &Frame) -> Option<Decisi
                 &[CardKind::Peach]
             };
             Some(
-                Decision::respond_card(RespondKind::Use, required_cards)
+                Decision::respond_card(RespondKind::Use, RespondReason::Dying, required_cards)
                     .with_dying(f.dying_seat, peaches_needed, allow_alcohol)
                     .with_source(f.damage_source)
                     .with_target(Some(f.dying_seat)),
             )
         }
         Frame::Nullify(f) => Some(
-            Decision::respond_card(RespondKind::Use, &[CardKind::Nullification])
-                .with_nullify(f.trick_kind, f.target_seat, f.depth, f.currently_effective)
-                .with_source(f.source_seat)
-                .with_target(f.target_seat),
+            Decision::respond_card(
+                RespondKind::Use,
+                RespondReason::Nullification,
+                &[CardKind::Nullification],
+            )
+            .with_nullify(f.trick_kind, f.target_seat, f.depth, f.currently_effective)
+            .with_source(f.source_seat)
+            .with_target(f.target_seat),
         ),
         Frame::Retrial(f) => {
             let allow_hand = !state.players[f.retrier.index()].hand_cards_banned_until_turn_end;
@@ -1676,6 +1693,7 @@ fn frame_decision(state: &GameState, seat: Seat, frame: &Frame) -> Option<Decisi
         Frame::RequestCard(f) => Some(
             Decision::respond_card(
                 f.respond_kind,
+                derive_request_card_reason(state, f),
                 request_card::required_cards_slice(f.card_kind),
             )
             .with_source(f.source_seat)
@@ -1688,8 +1706,8 @@ fn frame_decision(state: &GameState, seat: Seat, frame: &Frame) -> Option<Decisi
         Frame::DoubleSwords(f) => Some(match f.stage {
             DoubleSwordsStage::ChooseOption => Decision::choose_binary_option(
                 ChooseOptionReason::DoubleSwordsChoice,
-                "discard_hand_card",
-                "attacker_draw_card",
+                PromptOptionKey::DiscardHandCard,
+                PromptOptionKey::AttackerDrawCard,
             ),
             DoubleSwordsStage::SelectDiscard => Decision::select_cards(
                 CardPool::hand(f.target),
@@ -1725,6 +1743,81 @@ fn frame_decision(state: &GameState, seat: Seat, frame: &Frame) -> Option<Decisi
 // =============================================================================
 // Internal Helpers
 // =============================================================================
+
+fn compute_respond_selectable_cards(
+    state: &GameState,
+    seat: Seat,
+    required_cards: &[CardKind],
+    dying_ctx: Option<DyingDecisionCtx>,
+) -> Vec<CardId> {
+    if state.players[seat.index()].hand_cards_banned_until_turn_end {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &card_id in state.zones.hand(seat) {
+        let kind = card_def(card_id).kind;
+        if !required_cards.contains(&kind) {
+            continue;
+        }
+        if let Some(dying) = dying_ctx
+            && kind == CardKind::Alcohol
+            && !dying.allow_alcohol
+        {
+            continue;
+        }
+        out.push(card_id);
+    }
+    out
+}
+
+/// Derive `RespondReason` from the immediate non-interrupted parent frame below `RequestCard`
+/// on `state.stack` so `RequestCardFrame` and `GameState::state_hash()` stay 100% replay-compatible.
+fn derive_request_card_reason(state: &GameState, req: &RequestCardFrame) -> RespondReason {
+    let stack = state.stack.as_slice();
+    if let Some(parent) = stack.iter().rev().skip(1).find(|entry| !entry.interrupted) {
+        match &parent.frame {
+            Frame::Slash(_) => return RespondReason::Slash,
+            Frame::SingleTrick(st) => {
+                return if st.card_play.kind == CardKind::Collateral {
+                    RespondReason::Collateral
+                } else {
+                    RespondReason::Duel
+                };
+            }
+            Frame::MultiTrick(mt) => {
+                return if mt.card_play.kind == CardKind::ArcheryAttack {
+                    RespondReason::ArcheryAttack
+                } else {
+                    RespondReason::SavageAssault
+                };
+            }
+            Frame::Blade(_) => return RespondReason::Blade,
+            Frame::LordChain(lc) => {
+                return if lc.skill_id == SkillId::Hujia {
+                    RespondReason::Hujia
+                } else {
+                    RespondReason::Jijiang
+                };
+            }
+            Frame::SkillAction(sa)
+                if matches!(
+                    sa.state,
+                    SkillActionState::Qun(QunSkillState::LuanwuAwaitSlash { .. })
+                ) =>
+            {
+                return RespondReason::Luanwu;
+            }
+            _ => {}
+        }
+    }
+    match req.card_kind {
+        RequestCardKind::Jink => RespondReason::Slash,
+        RequestCardKind::Slash => match req.respond_kind {
+            RespondKind::Use => RespondReason::Collateral,
+            RespondKind::Respond | RespondKind::Discard => RespondReason::Duel,
+        },
+    }
+}
 
 fn validate_draft_pick(
     action: &Action,

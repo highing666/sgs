@@ -54,6 +54,14 @@ pub struct JudgeCardView {
     pub virtual_as: CardKind,
 }
 
+/// Public card entry in a seat's `Equipment Zone` inside `PromptKind::ChooseZoneCard`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct EquipZoneCardView {
+    pub slot: EquipSlot,
+    pub card: CardView,
+}
+
 /// Public view of a seat's four `Equipment Zone` slots.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
@@ -104,6 +112,9 @@ pub struct SeatPublicView {
     pub turned_over: bool,
     pub drunk: bool,
     pub skills_sealed: bool,
+    pub hand_cards_banned: bool,
+    /// Computed discard-phase `Hand` limit (`0` while general is hidden during `Drafting`).
+    pub max_hand_size: u16,
     /// `Some` ONLY for Lord, self, dead seats, or after `MatchStatus::Finished`.
     pub role: Option<Role>,
     /// Precomputed by `sgs-core` pure uncached distance query for the viewer.
@@ -161,6 +172,8 @@ pub struct SeatGodView {
     pub turned_over: bool,
     pub drunk: bool,
     pub skills_sealed: bool,
+    pub hand_cards_banned: bool,
+    pub max_hand_size: u16,
 }
 
 /// Unredacted full-state view for post-game replay inspection only.
@@ -234,6 +247,35 @@ pub enum RespondKind {
     Use,
     Respond,
     Discard,
+}
+
+/// Structured cause of a `PromptKind::RespondCard` window.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum RespondReason {
+    Slash,
+    Duel,
+    SavageAssault,
+    ArcheryAttack,
+    Collateral,
+    Blade,
+    Luanwu,
+    Nullification,
+    Dying,
+    Hujia,
+    Jijiang,
+}
+
+/// `Virtual Card` conversion skill available inside `PromptKind::RespondCard`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct RespondSkillHint {
+    pub skill_id: SkillId,
+    pub source: SkillSource,
+    pub equip_slot: Option<EquipSlot>,
+    pub output_kind: CardKind,
+    pub card_count: u8,
+    pub eligible_cards: Vec<CardId>,
 }
 
 /// Extra context for nested Nullification windows.
@@ -327,11 +369,32 @@ pub struct TriggerSkillOption {
     pub equip_slot: Option<EquipSlot>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Strongly typed key for a discrete `PromptKind::ChooseOption` choice.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum PromptOptionKey {
+    DiscardHandCard,
+    AttackerDrawCard,
+    ShowAndDiscardSuit,
+    LoseHp,
+    Slash,
+    FireSlash,
+    ThunderSlash,
+    Peach,
+    Alcohol,
+    #[default]
+    Pass,
+    HealTarget,
+    Decline,
+    Discard,
+    KeepOnTop,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 pub struct PromptOption {
     pub index: u8,
-    pub key: String,
+    pub key: PromptOptionKey,
 }
 
 /// Single authoritative `Prompt` issued to the unique active decision seat.
@@ -381,7 +444,10 @@ pub enum PromptKind {
     /// 4. Card response window (`Use` / `Respond` / `Discard`, including Nullification & Dying).
     RespondCard {
         respond_kind: RespondKind,
+        reason: RespondReason,
         required_cards: Vec<CardKind>,
+        selectable_cards: Vec<CardId>,
+        usable_skills: Vec<RespondSkillHint>,
         min_count: u8,
         max_count: u8,
         allow_pass: bool,
@@ -394,7 +460,7 @@ pub enum PromptKind {
     ChooseZoneCard {
         target: Seat,
         hand_slots: Vec<HiddenHandSlot>,
-        equips: Vec<CardView>,
+        equips: Vec<EquipZoneCardView>,
         judge_zone: Vec<JudgeCardView>,
         allow_hand: bool,
         allow_equip: bool,
@@ -573,6 +639,7 @@ pub fn ts_declarations() -> Vec<String> {
         CardView::decl(),
         ProcessingCardView::decl(),
         JudgeCardView::decl(),
+        EquipZoneCardView::decl(),
         EquipSlotsView::decl(),
         SpecialPileView::decl(),
         ActiveDecisionView::decl(),
@@ -585,6 +652,8 @@ pub fn ts_declarations() -> Vec<String> {
         PlayableCardHint::decl(),
         UsableSkillHint::decl(),
         RespondKind::decl(),
+        RespondReason::decl(),
+        RespondSkillHint::decl(),
         NullifyContext::decl(),
         DyingContext::decl(),
         ChooseZoneReason::decl(),
@@ -592,6 +661,7 @@ pub fn ts_declarations() -> Vec<String> {
         SelectTargetsReason::decl(),
         ChooseOptionReason::decl(),
         TriggerSkillOption::decl(),
+        PromptOptionKey::decl(),
         PromptOption::decl(),
         PromptKind::decl(),
         Prompt::decl(),
