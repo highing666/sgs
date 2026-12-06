@@ -6,6 +6,7 @@
 //! - 界马超 (`Mashu` [passive], `Tieqi`)
 
 use crate::deck::card_def;
+use crate::engine::decision::{CardPool, Decision, StaticOption};
 use crate::engine::judge::push_judge;
 use crate::engine::movement::{
     push_move_cards, push_move_cards_to_draw_top, reshuffle_discard_into_draw_pile,
@@ -17,8 +18,8 @@ use crate::engine::skills::{
 use crate::engine::{FrameReturn, combat, equip, request_card};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, ChooseOptionReason, PromptKind, PromptOption, RespondKind,
-    SelectCardsReason, SelectTargetsReason, SkillSource, UsableSkillHint,
+    Action, ActionError, ChooseOptionReason, RespondKind, SelectCardsReason, SelectTargetsReason,
+    SkillSource, UsableSkillHint,
 };
 use crate::queries::{
     ZoneFilter, alive_seats_in_order, can_use_slash_in_play_phase, in_attack_range,
@@ -323,67 +324,58 @@ pub(crate) fn step_skill_action(
     }
 }
 
-pub(crate) fn skill_action_prompt(
+pub(crate) fn skill_action_decision(
     state: &GameState,
     owner: Seat,
     skill_state: &ShuCombatSkillState,
-) -> Option<PromptKind> {
+) -> Option<Decision> {
     match skill_state {
-        ShuCombatSkillState::RendeChooseBasic => Some(rende_prompt_choose_basic(state, owner)),
+        ShuCombatSkillState::RendeChooseBasic => Some(rende_decision_choose_basic(state, owner)),
         ShuCombatSkillState::RendeSelectSlashTarget { slash_kind } => {
-            Some(rende_prompt_select_slash_target(state, owner, *slash_kind))
+            let play = CardPlay::from_virtual(*slash_kind, &[], Some(SkillId::Rende));
+            let eligible = rende_slash_eligible_targets(state, owner, *slash_kind);
+            let max_count =
+                (equip::slash_max_targets(state, owner, &play) as u8).min(eligible.len() as u8);
+            Some(
+                Decision::select_targets(eligible, 1, max_count, SelectTargetsReason::SkillTarget)
+                    .allow_pass(true),
+            )
         }
-        ShuCombatSkillState::YijueAwaitShow { target } => {
-            Some(yijue_prompt_await_show(state, *target))
-        }
-        ShuCombatSkillState::YijueCheckHeal { .. } => Some(yijue_prompt_check_heal()),
-        ShuCombatSkillState::YajiaoSameGive { .. } => Some(yajiao_prompt_same_give(state, owner)),
-        ShuCombatSkillState::YajiaoDiffChoice { .. } => Some(yajiao_prompt_diff_choice()),
+        ShuCombatSkillState::YijueAwaitShow { target } => Some(Decision::select_cards(
+            CardPool::hand(*target),
+            1,
+            1,
+            SelectCardsReason::YijueShow,
+        )),
+        ShuCombatSkillState::YijueCheckHeal { .. } => Some(Decision::choose_binary_option(
+            ChooseOptionReason::YijueHeal,
+            "heal_target",
+            "decline",
+        )),
+        ShuCombatSkillState::YajiaoSameGive { .. } => Some(
+            Decision::select_targets(
+                yajiao_eligible_targets(state, owner),
+                1,
+                1,
+                SelectTargetsReason::YajiaoGive,
+            )
+            .allow_pass(true),
+        ),
+        ShuCombatSkillState::YajiaoDiffChoice { .. } => Some(Decision::choose_binary_option(
+            ChooseOptionReason::YajiaoDiscard,
+            "discard",
+            "keep_on_top",
+        )),
         ShuCombatSkillState::TieqiAwaitDiscard { target, suit, .. } => {
-            Some(tieqi_prompt(state, *target, *suit))
+            let pool = CardPool::hand_or_equip_matching(state, *target, true, true, |c| {
+                card_def(c).suit == *suit
+            });
+            Some(
+                Decision::select_cards(pool, 1, 1, SelectCardsReason::TieqiDiscard)
+                    .allow_pass(true),
+            )
         }
         ShuCombatSkillState::TieqiAwaitJudge { .. } | ShuCombatSkillState::TieqiDone => None,
-    }
-}
-
-pub(crate) fn skill_action_prompt_label(skill_state: &ShuCombatSkillState) -> Option<&'static str> {
-    match skill_state {
-        ShuCombatSkillState::RendeChooseBasic
-        | ShuCombatSkillState::YijueCheckHeal { .. }
-        | ShuCombatSkillState::YajiaoDiffChoice { .. } => Some("ChooseOption"),
-        ShuCombatSkillState::RendeSelectSlashTarget { .. }
-        | ShuCombatSkillState::YajiaoSameGive { .. } => Some("SelectTargets"),
-        ShuCombatSkillState::YijueAwaitShow { .. }
-        | ShuCombatSkillState::TieqiAwaitDiscard { .. } => Some("SelectCards"),
-        ShuCombatSkillState::TieqiAwaitJudge { .. } | ShuCombatSkillState::TieqiDone => None,
-    }
-}
-
-pub(crate) fn validate_skill_action(
-    state: &GameState,
-    owner: Seat,
-    skill_state: &ShuCombatSkillState,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match skill_state {
-        ShuCombatSkillState::RendeChooseBasic => rende_validate_choose_basic(state, owner, action),
-        ShuCombatSkillState::RendeSelectSlashTarget { slash_kind } => {
-            rende_validate_select_slash_target(state, owner, *slash_kind, action)
-        }
-        ShuCombatSkillState::YijueAwaitShow { target } => {
-            yijue_validate_await_show(state, *target, action)
-        }
-        ShuCombatSkillState::YijueCheckHeal { .. } => yijue_validate_check_heal(action),
-        ShuCombatSkillState::YajiaoSameGive { .. } => {
-            yajiao_validate_same_give(state, owner, action)
-        }
-        ShuCombatSkillState::YajiaoDiffChoice { .. } => yajiao_validate_diff_choice(action),
-        ShuCombatSkillState::TieqiAwaitDiscard { target, suit, .. } => {
-            tieqi_validate(state, *target, *suit, action)
-        }
-        ShuCombatSkillState::TieqiAwaitJudge { .. } | ShuCombatSkillState::TieqiDone => {
-            Err(ActionError::NoActivePrompt)
-        }
     }
 }
 
@@ -735,74 +727,21 @@ fn rende_step_select_slash_target(
     true
 }
 
-fn rende_prompt_choose_basic(state: &GameState, owner: Seat) -> PromptKind {
-    let mut options = Vec::with_capacity(6);
+fn rende_decision_choose_basic(state: &GameState, owner: Seat) -> Decision {
+    let mut options = FixedVec::<StaticOption, 8>::new();
     for opt in RendeBasicOption::ALL_PLAYABLE {
         if rende_option_is_legal(state, owner, opt) {
-            options.push(PromptOption {
+            let _ = options.try_push(StaticOption {
                 index: opt.option_index(),
-                key: opt.key().to_owned(),
+                key: opt.key(),
             });
         }
     }
-    options.push(PromptOption {
+    let _ = options.try_push(StaticOption {
         index: RendeBasicOption::Pass.option_index(),
-        key: RendeBasicOption::Pass.key().to_owned(),
+        key: RendeBasicOption::Pass.key(),
     });
-    PromptKind::ChooseOption {
-        reason: ChooseOptionReason::RendeVirtualBasic,
-        options,
-    }
-}
-
-fn rende_prompt_select_slash_target(
-    state: &GameState,
-    owner: Seat,
-    slash_kind: CardKind,
-) -> PromptKind {
-    let play = CardPlay::from_virtual(slash_kind, &[], Some(SkillId::Rende));
-    let eligible = rende_slash_eligible_targets(state, owner, slash_kind);
-    let max_count = (equip::slash_max_targets(state, owner, &play) as u8).min(eligible.len() as u8);
-    PromptKind::SelectTargets {
-        min_count: 1,
-        max_count,
-        allow_pass: true,
-        eligible_targets: eligible.as_slice().to_vec(),
-        reason: SelectTargetsReason::SkillTarget,
-    }
-}
-
-fn rende_validate_choose_basic(
-    state: &GameState,
-    owner: Seat,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match action {
-        Action::SelectOption { option_index } => {
-            if let Some(opt) = RendeBasicOption::from_option_index(*option_index)
-                && rende_option_is_legal(state, owner, opt)
-            {
-                Ok(())
-            } else {
-                Err(ActionError::InvalidOptionIndex(*option_index))
-            }
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
-}
-
-fn rende_validate_select_slash_target(
-    state: &GameState,
-    owner: Seat,
-    slash_kind: CardKind,
-    action: &Action,
-) -> Result<(), ActionError> {
-    let play = CardPlay::from_virtual(slash_kind, &[], Some(SkillId::Rende));
-    match action {
-        Action::Pass => Ok(()),
-        Action::ConfirmTargets { targets } => validate_slash_targets(state, owner, &play, targets),
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
+    Decision::choose_option(ChooseOptionReason::RendeVirtualBasic, options)
 }
 
 fn rende_apply_choose_basic<S: EventSink>(
@@ -1017,69 +956,6 @@ fn yijue_step_check_heal(state: &mut GameState, owner: Seat, target: Seat) -> bo
     true
 }
 
-fn yijue_prompt_await_show(state: &GameState, target: Seat) -> PromptKind {
-    PromptKind::SelectCards {
-        min_count: 1,
-        max_count: 1,
-        allow_pass: false,
-        selectable_cards: state.zones.hand(target).to_vec(),
-        reason: SelectCardsReason::YijueShow,
-        is_combinatorial: false,
-    }
-}
-
-fn yijue_prompt_check_heal() -> PromptKind {
-    PromptKind::ChooseOption {
-        reason: ChooseOptionReason::YijueHeal,
-        options: vec![
-            PromptOption {
-                index: 0,
-                key: "heal_target".to_owned(),
-            },
-            PromptOption {
-                index: 1,
-                key: "decline".to_owned(),
-            },
-        ],
-    }
-}
-
-fn yijue_validate_await_show(
-    state: &GameState,
-    target: Seat,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match action {
-        Action::Pass => Err(ActionError::PassNotAllowed),
-        Action::ConfirmCards { cards } => {
-            if cards.len() != 1 {
-                return Err(ActionError::CardCountOutOfRange {
-                    min: 1,
-                    max: 1,
-                    actual: cards.len() as u8,
-                });
-            }
-            if state.zones.zone_of(cards[0]) != Zone::Hand(target) {
-                return Err(ActionError::InvalidCardSelection(format!(
-                    "Yijue show requires a card in {target:?}'s hand"
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
-}
-
-fn yijue_validate_check_heal(action: &Action) -> Result<(), ActionError> {
-    match action {
-        Action::SelectOption { option_index } if *option_index < 2 => Ok(()),
-        Action::SelectOption { option_index } => {
-            Err(ActionError::InvalidOptionIndex(*option_index))
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
-}
-
 fn yijue_apply_await_show<S: EventSink>(
     state: &mut GameState,
     owner: Seat,
@@ -1264,67 +1140,6 @@ fn yajiao_step_diff_choice(state: &mut GameState, owner: Seat, card_id: CardId) 
     true
 }
 
-fn yajiao_prompt_same_give(state: &GameState, owner: Seat) -> PromptKind {
-    PromptKind::SelectTargets {
-        min_count: 1,
-        max_count: 1,
-        allow_pass: true,
-        eligible_targets: yajiao_eligible_targets(state, owner).as_slice().to_vec(),
-        reason: SelectTargetsReason::YajiaoGive,
-    }
-}
-
-fn yajiao_prompt_diff_choice() -> PromptKind {
-    PromptKind::ChooseOption {
-        reason: ChooseOptionReason::YajiaoDiscard,
-        options: vec![
-            PromptOption {
-                index: 0,
-                key: "discard".to_owned(),
-            },
-            PromptOption {
-                index: 1,
-                key: "keep_on_top".to_owned(),
-            },
-        ],
-    }
-}
-
-fn yajiao_validate_same_give(
-    state: &GameState,
-    owner: Seat,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match action {
-        Action::Pass => Ok(()),
-        Action::ConfirmTargets { targets } => {
-            if targets.len() != 1 {
-                return Err(ActionError::InvalidTargetSelection(
-                    "Yajiao requires exactly 1 target in attack range".into(),
-                ));
-            }
-            let t = targets[0];
-            if !in_attack_range(state, owner, t) {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "{t:?} is not in {owner:?}'s attack range for Yajiao"
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
-}
-
-fn yajiao_validate_diff_choice(action: &Action) -> Result<(), ActionError> {
-    match action {
-        Action::SelectOption { option_index } if *option_index < 2 => Ok(()),
-        Action::SelectOption { option_index } => {
-            Err(ActionError::InvalidOptionIndex(*option_index))
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
-}
-
 fn yajiao_apply_same_give(state: &mut GameState, owner: Seat, card_id: CardId, action: Action) {
     match action {
         Action::ConfirmTargets { targets } => {
@@ -1367,16 +1182,6 @@ fn yajiao_apply_diff_choice(state: &mut GameState, owner: Seat, card_id: CardId,
 // 界马超: 【铁骑】(`Tieqi`)
 // =============================================================================
 
-#[inline]
-fn is_tieqi_matching_card(state: &GameState, seat: Seat, suit: Suit, card_id: CardId) -> bool {
-    let in_zone = match state.zones.zone_of(card_id) {
-        Zone::Hand(s) => s == seat,
-        Zone::EquipmentZone(s, _) => s == seat,
-        _ => false,
-    };
-    in_zone && card_def(card_id).suit == suit
-}
-
 fn has_tieqi_matching_card(state: &GameState, seat: Seat, suit: Suit) -> bool {
     if state
         .zones
@@ -1392,24 +1197,6 @@ fn has_tieqi_matching_card(state: &GameState, seat: Seat, suit: Suit) -> bool {
             .equip(seat, slot)
             .is_some_and(|c| card_def(c).suit == suit)
     })
-}
-
-fn tieqi_matching_cards(state: &GameState, seat: Seat, suit: Suit) -> Vec<CardId> {
-    let mut out: Vec<CardId> = state
-        .zones
-        .hand(seat)
-        .iter()
-        .copied()
-        .filter(|&c| card_def(c).suit == suit)
-        .collect();
-    for slot in EquipSlot::ALL {
-        if let Some(c) = state.zones.equip(seat, slot)
-            && card_def(c).suit == suit
-        {
-            out.push(c);
-        }
-    }
-    out
 }
 
 fn tieqi_execute_trigger(state: &mut GameState, seat: Seat, subject_frame_idx: Option<u8>) {
@@ -1455,45 +1242,6 @@ fn tieqi_step_await_discard(
     }
     state.open_decision(target);
     true
-}
-
-fn tieqi_prompt(state: &GameState, target: Seat, suit: Suit) -> PromptKind {
-    PromptKind::SelectCards {
-        min_count: 1,
-        max_count: 1,
-        allow_pass: true,
-        selectable_cards: tieqi_matching_cards(state, target, suit),
-        reason: SelectCardsReason::TieqiDiscard,
-        is_combinatorial: false,
-    }
-}
-
-fn tieqi_validate(
-    state: &GameState,
-    target: Seat,
-    suit: Suit,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match action {
-        Action::Pass => Ok(()),
-        Action::ConfirmCards { cards } => {
-            if cards.len() != 1 {
-                return Err(ActionError::CardCountOutOfRange {
-                    min: 1,
-                    max: 1,
-                    actual: cards.len() as u8,
-                });
-            }
-            if !is_tieqi_matching_card(state, target, suit, cards[0]) {
-                return Err(ActionError::InvalidCardSelection(format!(
-                    "Tieqi discard requires a {:?} card in {target:?}'s hand or equip",
-                    suit
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
 }
 
 fn tieqi_apply(state: &mut GameState, target: Seat, slash_frame_idx: Option<u8>, action: Action) {

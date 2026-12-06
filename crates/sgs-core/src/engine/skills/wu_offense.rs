@@ -6,6 +6,7 @@
 //! - 界大乔: 【国色】(`Guose`), 【流离】(`Liuli`)
 
 use crate::deck::card_def;
+use crate::engine::decision::{CardPool, Decision};
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
     is_hand_or_equip, is_phase_once_used, mark_limited_skill_used, mark_phase_once_used,
@@ -16,8 +17,8 @@ use crate::engine::skills::{
 use crate::engine::{combat, judge};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, ChooseOptionReason, PromptKind, PromptOption, SelectCardsReason,
-    SelectTargetsReason, SkillSource, UsableSkillHint,
+    Action, ActionError, ChooseOptionReason, SelectCardsReason, SelectTargetsReason, SkillSource,
+    UsableSkillHint,
 };
 use crate::queries::{
     ZoneFilter, alive_seats_in_order, has_delayed_trick, in_attack_range, is_valid_card_target,
@@ -437,55 +438,39 @@ pub(crate) fn step_skill_action(
     }
 }
 
-pub(crate) fn skill_action_prompt(
-    state: &GameState,
+pub(crate) fn skill_action_decision(
     owner: Seat,
     skill_state: &WuOffenseSkillState,
-) -> Option<PromptKind> {
+) -> Option<Decision> {
     match skill_state {
         WuOffenseSkillState::FenweiSelectTargets {
             max_count,
             eligible,
             ..
-        } => Some(fenwei_prompt(*max_count, eligible)),
-        WuOffenseSkillState::FanjianChoice { .. } => Some(fanjian_prompt()),
-        WuOffenseSkillState::LiuliSelectTarget { eligible, .. } => {
-            Some(liuli_prompt_select_target(eligible))
-        }
-        WuOffenseSkillState::LiuliSelectDiscard { .. } => {
-            Some(liuli_prompt_select_discard(state, owner))
-        }
-    }
-}
-
-pub(crate) fn skill_action_prompt_label(skill_state: &WuOffenseSkillState) -> Option<&'static str> {
-    match skill_state {
-        WuOffenseSkillState::FenweiSelectTargets { .. }
-        | WuOffenseSkillState::LiuliSelectTarget { .. } => Some("SelectTargets"),
-        WuOffenseSkillState::FanjianChoice { .. } => Some("ChooseOption"),
-        WuOffenseSkillState::LiuliSelectDiscard { .. } => Some("SelectCards"),
-    }
-}
-
-pub(crate) fn validate_skill_action(
-    state: &GameState,
-    owner: Seat,
-    skill_state: &WuOffenseSkillState,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match skill_state {
-        WuOffenseSkillState::FenweiSelectTargets {
-            max_count,
-            eligible,
-            ..
-        } => fenwei_validate(*max_count, eligible, action),
-        WuOffenseSkillState::FanjianChoice { .. } => fanjian_validate(action),
-        WuOffenseSkillState::LiuliSelectTarget { eligible, .. } => {
-            liuli_validate_target(eligible, action)
-        }
-        WuOffenseSkillState::LiuliSelectDiscard { .. } => {
-            liuli_validate_discard(state, owner, action)
-        }
+        } => Some(Decision::select_targets(
+            *eligible,
+            1,
+            *max_count,
+            SelectTargetsReason::CancelTarget,
+        )),
+        WuOffenseSkillState::FanjianChoice { .. } => Some(Decision::choose_binary_option(
+            ChooseOptionReason::FanjianChoice,
+            "show_and_discard_suit",
+            "lose_hp",
+        )),
+        WuOffenseSkillState::LiuliSelectTarget { eligible, .. } => Some(
+            Decision::select_targets(*eligible, 1, 1, SelectTargetsReason::TransferTarget)
+                .allow_pass(true),
+        ),
+        WuOffenseSkillState::LiuliSelectDiscard { .. } => Some(
+            Decision::select_cards(
+                CardPool::hand_and_equip(owner),
+                1,
+                1,
+                SelectCardsReason::LiuliDiscard,
+            )
+            .allow_pass(true),
+        ),
     }
 }
 
@@ -555,44 +540,6 @@ fn fenwei_step(
     }
     state.open_decision(owner);
     true
-}
-
-fn fenwei_prompt(max_count: u8, eligible: &FixedVec<Seat, 8>) -> PromptKind {
-    PromptKind::SelectTargets {
-        min_count: 1,
-        max_count,
-        allow_pass: false,
-        eligible_targets: eligible.as_slice().to_vec(),
-        reason: SelectTargetsReason::CancelTarget,
-    }
-}
-
-fn fenwei_validate(
-    max_count: u8,
-    eligible: &FixedVec<Seat, 8>,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match action {
-        Action::Pass => Err(ActionError::PassNotAllowed),
-        Action::ConfirmTargets { targets } => {
-            let len = targets.len();
-            let max = usize::from(max_count);
-            if len < 1 || len > max {
-                return Err(ActionError::InvalidTargetSelection(
-                    "Fenwei target count out of range".into(),
-                ));
-            }
-            for (i, &t) in targets.iter().enumerate() {
-                if targets[..i].contains(&t) || !eligible.contains(&t) {
-                    return Err(ActionError::InvalidTargetSelection(format!(
-                        "invalid Fenwei target {t:?}"
-                    )));
-                }
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
 }
 
 fn fenwei_apply(state: &mut GameState, trick_frame_idx: Option<u8>, action: Action) {
@@ -733,32 +680,6 @@ fn fanjian_step(state: &mut GameState, target: Seat) -> bool {
     }
     state.open_decision(target);
     true
-}
-
-fn fanjian_prompt() -> PromptKind {
-    PromptKind::ChooseOption {
-        reason: ChooseOptionReason::FanjianChoice,
-        options: vec![
-            PromptOption {
-                index: 0,
-                key: "show_and_discard_suit".into(),
-            },
-            PromptOption {
-                index: 1,
-                key: "lose_hp".into(),
-            },
-        ],
-    }
-}
-
-fn fanjian_validate(action: &Action) -> Result<(), ActionError> {
-    match action {
-        Action::SelectOption { option_index } if *option_index < 2 => Ok(()),
-        Action::SelectOption { option_index } => {
-            Err(ActionError::InvalidOptionIndex(*option_index))
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
 }
 
 fn fanjian_apply<S: EventSink>(
@@ -1130,81 +1051,6 @@ fn liuli_step_select_discard(state: &mut GameState, owner: Seat) -> bool {
     }
     state.open_decision(owner);
     true
-}
-
-fn liuli_prompt_select_target(eligible: &FixedVec<Seat, 8>) -> PromptKind {
-    PromptKind::SelectTargets {
-        min_count: 1,
-        max_count: 1,
-        allow_pass: true,
-        eligible_targets: eligible.as_slice().to_vec(),
-        reason: SelectTargetsReason::TransferTarget,
-    }
-}
-
-fn liuli_prompt_select_discard(state: &GameState, owner: Seat) -> PromptKind {
-    let mut selectable_cards = state.zones.hand(owner).to_vec();
-    for slot in EquipSlot::ALL {
-        if let Some(c) = state.zones.equip(owner, slot) {
-            selectable_cards.push(c);
-        }
-    }
-    PromptKind::SelectCards {
-        min_count: 1,
-        max_count: 1,
-        allow_pass: true,
-        selectable_cards,
-        reason: SelectCardsReason::LiuliDiscard,
-        is_combinatorial: false,
-    }
-}
-
-fn liuli_validate_target(eligible: &FixedVec<Seat, 8>, action: &Action) -> Result<(), ActionError> {
-    match action {
-        Action::Pass => Ok(()),
-        Action::ConfirmTargets { targets } => {
-            if targets.len() != 1 {
-                return Err(ActionError::InvalidTargetSelection(
-                    "Liuli requires exactly 1 target".into(),
-                ));
-            }
-            if !eligible.contains(&targets[0]) {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "invalid Liuli target {:?}",
-                    targets[0]
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
-}
-
-fn liuli_validate_discard(
-    state: &GameState,
-    owner: Seat,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match action {
-        Action::Pass => Ok(()),
-        Action::ConfirmCards { cards } => {
-            if cards.len() != 1 {
-                return Err(ActionError::CardCountOutOfRange {
-                    min: 1,
-                    max: 1,
-                    actual: cards.len() as u8,
-                });
-            }
-            if !is_hand_or_equip(state, owner, cards[0]) {
-                return Err(ActionError::InvalidCardSelection(format!(
-                    "Liuli discard card {:?} must be in {owner:?}'s Hand or EquipmentZone",
-                    cards[0]
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
 }
 
 fn liuli_apply_target(

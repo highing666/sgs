@@ -476,35 +476,12 @@ fn step_choose_zone_card<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
 
 /// Zero-allocation static prompt label derived directly from the active top continuation `Frame`.
 pub(crate) fn active_prompt_label(state: &GameState) -> Option<&'static str> {
-    if let Some(active) = decision::inspect(state) {
-        return Some(active.prompt_label);
-    }
-    if !state.pending.is_active() {
-        return None;
-    }
-    match &state.stack.last()?.frame {
-        Frame::SkillAction(f) => skills::skill_action_prompt_label(f),
-        _ => None,
-    }
+    decision::inspect(state).map(|active| active.prompt_label)
 }
 
 /// Build the active `Prompt` DTO directly from the owning top continuation `Frame`.
 pub(crate) fn build_active_prompt(state: &GameState) -> Option<Prompt> {
-    if let Some(active) = decision::inspect(state) {
-        return Some(active.materialize_prompt(state));
-    }
-    if !state.pending.is_active() {
-        return None;
-    }
-    let seat = state.pending.seat;
-    match &state.stack.last()?.frame {
-        Frame::SkillAction(f) => Some(Prompt {
-            id: state.pending.prompt_id,
-            seat,
-            kind: skills::skill_action_prompt(state, f)?,
-        }),
-        _ => None,
-    }
+    decision::inspect(state).map(|active| active.materialize_prompt(state))
 }
 
 /// Panic-free LIFO `Cleanup` executed when unwinding interrupted frames (ADR-0004).
@@ -902,8 +879,8 @@ pub fn validate_action(
     if !state.pending.is_active() || state.pending.prompt_id != prompt.id {
         return Err(ActionError::NoActivePrompt);
     }
-    // Route live migrated frames directly through the unified zero-allocation `Decision` seam
-    // while keeping `Frame::SkillAction` (#48) and M1 synthetic-prompt tests (#49) bridged below.
+    // Route live frames directly through the unified zero-allocation `Decision` seam
+    // while keeping M1 synthetic-prompt tests bridged below until #49 contracts them.
     if let Some(active) = decision::inspect(state)
         && active.seat == prompt.seat
         && active.prompt_label == prompt.label()
@@ -1630,7 +1607,7 @@ pub fn apply_action<S: EventSink>(
             request_card::apply_lord_chain_choice(state, Some(skill_id), sink);
         }
         (Frame::SkillAction(_), action) => {
-            skills::apply_skill_action(state, actor, action, sink);
+            skills::apply_skill_action(state, actor, action, validated_pick, sink);
         }
         _ => return Err(ActionError::WrongActionForPrompt),
     }

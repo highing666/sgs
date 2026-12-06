@@ -820,3 +820,142 @@ fn decision_validate_and_choose_zone_pick_are_zero_alloc() {
         "validate_action(Phase::Discard) must allocate 0 times, observed {val_allocs}"
     );
 }
+
+#[test]
+fn skill_action_qiaobian_validated_pick_and_decision_validation_are_zero_alloc() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Public-seam TDD guardrail for #48 (`Frame::SkillAction` migrated onto `Decision` + `ValidatedPick`):
+    // Seat(0) = Zhang He (`Qiaobian`) with Indulgence already in Seat(0)'s JudgeZone;
+    // Seat(1) has [0: Indulgence (unmovable!), 1: SupplyShortage (movable to Seat(0)!)] + Chitu equip.
+    // Seats 2..8 are dead so ONLY Seat(0) can receive cards moved from Seat(1).
+    let mut b = ScenarioBuilder::new(2026_0548)
+        .seat_general(Seat(0), GeneralId(7)) // 张郃 (Qiaobian)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_judge(Seat(0), CardSpec::kind(CardKind::Indulgence), None)
+        .seat_judge(Seat(1), CardSpec::kind(CardKind::Indulgence), None)
+        .seat_judge(Seat(1), CardSpec::kind(CardKind::SupplyShortage), None)
+        .seat_equip(Seat(1), CardSpec::kind(CardKind::Chitu));
+    for s in 2..8 {
+        b = b.seat_dead(Seat(s));
+    }
+    let runner = b.start_at(Seat(0), Phase::Play).build();
+    let mut state = *runner.state();
+    let ss_on_1 = state.zones.judge_zone(Seat(1))[1].card_id;
+    let slash_on_0 = find_hand_card(&state, Seat(0), CardKind::Slash);
+
+    // 1. Trigger Qiaobian -> discard 1 hand card -> select Seat(1) as move source -> QiaobianMovePickCard.
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut state,
+        Action::TriggerSkill {
+            skill_id: SkillId::Qiaobian,
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut state,
+        Action::ConfirmCards {
+            cards: vec![slash_on_0],
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut state,
+        Action::ConfirmTargets {
+            targets: vec![Seat(1)],
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+
+    let StepOutcome::NeedDecision(pick_prompt) = step_until_decision(&mut state, &mut NoopSink)
+    else {
+        panic!("expected QiaobianMovePickCard prompt");
+    };
+    assert!(matches!(
+        pick_prompt.kind,
+        PromptKind::ChooseZoneCard { .. }
+    ));
+
+    // 2. Live-state truth check: once `Frame::SkillAction` routes through `Decision`,
+    //    `validate_action` validates strictly against live `GameState` (not a detached/altered Prompt DTO).
+    let mut altered_prompt = pick_prompt.clone();
+    if let PromptKind::ChooseZoneCard { judge_zone, .. } = &mut altered_prompt.kind {
+        judge_zone.clear();
+    }
+    let pick_judge_0 = Action::PickZoneCard {
+        pick: ZoneCardPick::Judge { index: 0 },
+    };
+    assert!(
+        validate_action(&state, &altered_prompt, &pick_judge_0).is_ok(),
+        "Frame::SkillAction validate_action must validate against live Decision truth"
+    );
+
+    // 3. Zero-allocation check on both filtered Judge pick (index 0 -> SupplyShortage) and Equip pick.
+    for pick in [
+        ZoneCardPick::Judge { index: 0 },
+        ZoneCardPick::Equip {
+            slot: EquipSlot::OffensiveHorse,
+        },
+    ] {
+        let mut branch = state;
+        let action = Action::PickZoneCard { pick };
+        let (val_res, val_allocs) =
+            measure_allocs(|| validate_action(&branch, &pick_prompt, &action));
+        val_res.unwrap_or_else(|e| panic!("expected valid Qiaobian pick {pick:?}: {e:?}"));
+        assert_eq!(
+            val_allocs, 0,
+            "validate_action(QiaobianMovePickCard {pick:?}) must allocate 0 times, observed {val_allocs}"
+        );
+        let (apply_res, apply_allocs) =
+            measure_allocs(|| apply_action(&mut branch, action, &mut NoopSink));
+        apply_res.unwrap_or_else(|e| panic!("expected apply_action ok for {pick:?}: {e:?}"));
+        assert_eq!(
+            apply_allocs, 0,
+            "apply_action(QiaobianMovePickCard {pick:?}) must allocate 0 times, observed {apply_allocs}"
+        );
+    }
+
+    // 4. Applying filtered Judge index 0 moves SupplyShortage (NOT unmovable Indulgence) to Seat(0).
+    apply_action(&mut state, pick_judge_0, &mut NoopSink).unwrap();
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut state,
+        Action::ConfirmTargets {
+            targets: vec![Seat(0)],
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+    let _ = step_until_decision(&mut state, &mut NoopSink);
+    assert!(
+        state
+            .zones
+            .judge_zone(Seat(0))
+            .iter()
+            .any(|jc| jc.card_id == ss_on_1),
+        "filtered Judge index 0 must resolve via ValidatedPick to SupplyShortage and move it to Seat(0)"
+    );
+}

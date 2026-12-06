@@ -8,6 +8,7 @@
 
 use crate::deck::card_def;
 use crate::engine::combat::{push_damage, push_lose_hp, push_slash};
+use crate::engine::decision::Decision;
 use crate::engine::judge::{
     can_seat_retrial, has_eligible_retrial_card, push_judge, push_retrial_select,
 };
@@ -22,8 +23,8 @@ use crate::engine::skills::{
 use crate::engine::{ChooseZoneRequest, FrameReturn, push_choose_zone_card};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, ChooseZoneReason, PromptKind, RespondKind, SelectTargetsReason,
-    SkillSource, UsableSkillHint,
+    Action, ActionError, ChooseZoneReason, RespondKind, SelectTargetsReason, SkillSource,
+    UsableSkillHint,
 };
 use crate::queries::{
     ZoneFilter, alive_seats_in_order, distance, is_valid_card_target, seat_has_pickable_card,
@@ -289,62 +290,39 @@ pub(crate) fn step_skill_action<S: EventSink>(
     }
 }
 
-pub(crate) fn skill_action_prompt(
+pub(crate) fn skill_action_decision(
     state: &GameState,
     owner: Seat,
     skill_state: &QunSkillState,
-) -> Option<PromptKind> {
+) -> Option<Decision> {
     match skill_state {
-        QunSkillState::LiyuSelectDuelTarget { injured } => {
-            Some(liyu_prompt(state, owner, *injured))
-        }
-        QunSkillState::LeijiSelectTarget => Some(leiji_prompt(state, owner)),
-        QunSkillState::LuanwuSelectTarget { responder, .. } => {
-            Some(luanwu_prompt(state, *responder))
-        }
+        QunSkillState::LiyuSelectDuelTarget { injured } => Some(Decision::select_targets(
+            liyu_duel_eligible_targets(state, owner, *injured),
+            1,
+            1,
+            SelectTargetsReason::LiyuDuel,
+        )),
+        QunSkillState::LeijiSelectTarget => Some(Decision::select_targets(
+            alive_seats_in_order(state, owner),
+            1,
+            1,
+            SelectTargetsReason::Leiji,
+        )),
+        QunSkillState::LuanwuSelectTarget { responder, .. } => Some(
+            Decision::select_targets(
+                luanwu_nearest_legal_targets(state, *responder),
+                1,
+                1,
+                SelectTargetsReason::LuanwuSlash,
+            )
+            .allow_pass(true),
+        ),
         QunSkillState::LiyuPickCard { .. }
         | QunSkillState::LiyuAfterPick { .. }
         | QunSkillState::LijianStartDuel { .. }
         | QunSkillState::LeijiAfterJudge { .. }
         | QunSkillState::LuanwuNextSeat { .. }
         | QunSkillState::LuanwuAwaitSlash { .. } => None,
-    }
-}
-
-pub(crate) fn skill_action_prompt_label(skill_state: &QunSkillState) -> Option<&'static str> {
-    match skill_state {
-        QunSkillState::LiyuSelectDuelTarget { .. }
-        | QunSkillState::LeijiSelectTarget
-        | QunSkillState::LuanwuSelectTarget { .. } => Some("SelectTargets"),
-        QunSkillState::LiyuPickCard { .. }
-        | QunSkillState::LiyuAfterPick { .. }
-        | QunSkillState::LijianStartDuel { .. }
-        | QunSkillState::LeijiAfterJudge { .. }
-        | QunSkillState::LuanwuNextSeat { .. }
-        | QunSkillState::LuanwuAwaitSlash { .. } => None,
-    }
-}
-
-pub(crate) fn validate_skill_action(
-    state: &GameState,
-    owner: Seat,
-    skill_state: &QunSkillState,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match skill_state {
-        QunSkillState::LiyuSelectDuelTarget { injured } => {
-            liyu_validate(state, owner, *injured, action)
-        }
-        QunSkillState::LeijiSelectTarget => leiji_validate(state, action),
-        QunSkillState::LuanwuSelectTarget { responder, .. } => {
-            luanwu_validate(state, *responder, action)
-        }
-        QunSkillState::LiyuPickCard { .. }
-        | QunSkillState::LiyuAfterPick { .. }
-        | QunSkillState::LijianStartDuel { .. }
-        | QunSkillState::LeijiAfterJudge { .. }
-        | QunSkillState::LuanwuNextSeat { .. }
-        | QunSkillState::LuanwuAwaitSlash { .. } => Err(ActionError::NoActivePrompt),
     }
 }
 
@@ -668,44 +646,6 @@ fn liyu_step_select_duel_target(state: &mut GameState, owner: Seat, injured: Sea
     true
 }
 
-fn liyu_prompt(state: &GameState, owner: Seat, injured: Seat) -> PromptKind {
-    let eligible = liyu_duel_eligible_targets(state, owner, injured);
-    PromptKind::SelectTargets {
-        min_count: 1,
-        max_count: 1,
-        allow_pass: false,
-        eligible_targets: eligible.as_slice().to_vec(),
-        reason: SelectTargetsReason::LiyuDuel,
-    }
-}
-
-fn liyu_validate(
-    state: &GameState,
-    owner: Seat,
-    injured: Seat,
-    action: &Action,
-) -> Result<(), ActionError> {
-    let eligible = liyu_duel_eligible_targets(state, owner, injured);
-    match action {
-        Action::Pass => Err(ActionError::PassNotAllowed),
-        Action::ConfirmTargets { targets } => {
-            if targets.len() != 1 {
-                return Err(ActionError::InvalidTargetSelection(
-                    "Liyu requires exactly 1 third-party Duel target".into(),
-                ));
-            }
-            if !eligible.contains(&targets[0]) {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "{:?} is not a legal Liyu Duel target",
-                    targets[0]
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
-}
-
 fn liyu_apply<S: EventSink>(state: &mut GameState, owner: Seat, action: Action, sink: &mut S) {
     state.stack.pop();
     if let Action::ConfirmTargets { targets } = action
@@ -923,37 +863,6 @@ fn leiji_step_after_judge(
         );
     }
     false
-}
-
-fn leiji_prompt(state: &GameState, owner: Seat) -> PromptKind {
-    PromptKind::SelectTargets {
-        min_count: 1,
-        max_count: 1,
-        allow_pass: false,
-        eligible_targets: alive_seats_in_order(state, owner).as_slice().to_vec(),
-        reason: SelectTargetsReason::Leiji,
-    }
-}
-
-fn leiji_validate(state: &GameState, action: &Action) -> Result<(), ActionError> {
-    match action {
-        Action::Pass => Err(ActionError::PassNotAllowed),
-        Action::ConfirmTargets { targets } => {
-            if targets.len() != 1 {
-                return Err(ActionError::InvalidTargetSelection(
-                    "Leiji requires exactly 1 alive target".into(),
-                ));
-            }
-            if !state.players[targets[0].index()].alive {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "{:?} is not alive for Leiji",
-                    targets[0]
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
 }
 
 fn leiji_apply(state: &mut GameState, owner: Seat, action: Action) {
@@ -1263,39 +1172,6 @@ fn luanwu_step_select_target(
     }
     state.open_decision(responder);
     true
-}
-
-fn luanwu_prompt(state: &GameState, responder: Seat) -> PromptKind {
-    let eligible = luanwu_nearest_legal_targets(state, responder);
-    PromptKind::SelectTargets {
-        min_count: 1,
-        max_count: 1,
-        allow_pass: true,
-        eligible_targets: eligible.as_slice().to_vec(),
-        reason: SelectTargetsReason::LuanwuSlash,
-    }
-}
-
-fn luanwu_validate(state: &GameState, responder: Seat, action: &Action) -> Result<(), ActionError> {
-    let eligible = luanwu_nearest_legal_targets(state, responder);
-    match action {
-        Action::Pass => Ok(()),
-        Action::ConfirmTargets { targets } => {
-            if targets.len() != 1 {
-                return Err(ActionError::InvalidTargetSelection(
-                    "Luanwu requires 1 nearest Slash target".into(),
-                ));
-            }
-            if !eligible.contains(&targets[0]) {
-                return Err(ActionError::InvalidTargetSelection(format!(
-                    "{:?} is not a nearest legal Luanwu Slash target",
-                    targets[0]
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
 }
 
 fn luanwu_apply(
