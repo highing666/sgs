@@ -36,7 +36,7 @@ pub fn resolve_blind_hand_slot(state: &GameState, slot: HiddenHandSlot) -> Optio
 
 /// Reconstruct the current active `Prompt` DTO from the top continuation `Frame` on `state.stack`.
 pub fn current_prompt(state: &GameState) -> Option<Prompt> {
-    crate::engine::build_active_prompt(state)
+    crate::engine::decision::inspect(state).map(|active| active.materialize_prompt(state))
 }
 
 fn project_equips(state: &GameState, seat: Seat) -> EquipSlotsView {
@@ -108,12 +108,12 @@ pub fn project_view(state: &GameState, viewer: ViewerScope) -> PlayerView {
     let viewer_seat = visibility::viewer_seat(viewer);
     let viewer_is_alive = viewer_seat.is_some_and(|s| state.players[s.index()].alive);
 
-    let active_decision =
-        crate::engine::active_prompt_label(state).map(|label| ActiveDecisionView {
-            seat: state.pending.seat,
-            prompt_id: state.pending.prompt_id,
-            prompt_label: label.to_owned(),
-        });
+    let inspected = crate::engine::decision::inspect(state);
+    let active_decision = inspected.map(|active| ActiveDecisionView {
+        seat: active.seat,
+        prompt_id: active.prompt_id,
+        prompt_label: active.prompt_label.to_owned(),
+    });
 
     let seats = core::array::from_fn(|idx| {
         let target = Seat(idx as u8);
@@ -163,13 +163,9 @@ pub fn project_view(state: &GameState, viewer: ViewerScope) -> PlayerView {
             .collect(),
         _ => Vec::new(),
     };
-    let my_prompt = match viewer_seat {
-        Some(vs)
-            if state.pending.is_active()
-                && state.pending.seat == vs
-                && state.players[vs.index()].alive =>
-        {
-            current_prompt(state)
+    let my_prompt = match (viewer_seat, inspected) {
+        (Some(vs), Some(active)) if active.seat == vs && state.players[vs.index()].alive => {
+            Some(active.materialize_prompt(state))
         }
         _ => None,
     };
@@ -178,7 +174,7 @@ pub fn project_view(state: &GameState, viewer: ViewerScope) -> PlayerView {
         debug_assert_eq!(
             ad.prompt_label,
             p.label(),
-            "active_prompt_label must stay in lockstep with Prompt::label()"
+            "Decision::label() must stay in lockstep with Prompt::label()"
         );
     }
 
@@ -226,10 +222,10 @@ pub fn project_view(state: &GameState, viewer: ViewerScope) -> PlayerView {
 /// Unredacted full-state projection for post-game replay inspection only.
 pub fn project_god_view(state: &GameState) -> GodView {
     let active_decision =
-        crate::engine::active_prompt_label(state).map(|label| ActiveDecisionView {
-            seat: state.pending.seat,
-            prompt_id: state.pending.prompt_id,
-            prompt_label: label.to_owned(),
+        crate::engine::decision::inspect(state).map(|active| ActiveDecisionView {
+            seat: active.seat,
+            prompt_id: active.prompt_id,
+            prompt_label: active.prompt_label.to_owned(),
         });
 
     let seats = core::array::from_fn(|idx| {

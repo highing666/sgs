@@ -3,8 +3,8 @@
 //! legal-action enumeration.
 //!
 //! All 11 frozen `PromptKind` semantics live here as a single source of truth so
-//! `active_prompt_label`, `build_active_prompt`, `apply_action` validation, and
-//! `enumerate_legal` cannot drift apart.
+//! `current_prompt`, `project_view`, `project_god_view`, `validate_action`,
+//! `legal_actions`, and `apply_action` cannot drift apart.
 
 use crate::deck::card_def;
 use crate::engine::{card_play, request_card, skills, triggers};
