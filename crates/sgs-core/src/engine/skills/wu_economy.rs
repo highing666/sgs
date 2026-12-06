@@ -7,8 +7,8 @@
 use crate::engine::FrameReturn;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
-    is_phase_once_used, mark_phase_once_used, push_skill_action, seat_has_active_skill,
-    subject_frame, subject_phase_frame, subject_phase_frame_mut,
+    is_phase_once_used, mark_phase_once_used, push_skill_action, replace_top_skill_action,
+    seat_has_active_skill, subject_frame, subject_phase_frame, subject_phase_frame_mut,
 };
 use crate::engine::tricks_single::{can_pindian, push_pindian};
 use crate::events::{EventSink, GameEvent};
@@ -17,7 +17,10 @@ use crate::protocol::{
 };
 use crate::queries::alive_seats_in_order;
 use crate::skills::{SkillId, Timing};
-use crate::state::{Frame, GameState, PhaseFrame, SkillActionFrame, TianyiState};
+use crate::state::{
+    Frame, GameState, PhaseFrame, SkillActionFrame, SkillActionState, TianyiState,
+    WuEconomySkillState,
+};
 use crate::types::{
     CARD_COUNT, CardId, CardKind, CardMask, EquipSlot, FixedVec, Gender, MoveReason, Phase,
     SEAT_COUNT, Seat, SpecialPileKind, Zone,
@@ -168,19 +171,31 @@ pub(crate) fn enumerate_active_skill_actions(state: &GameState, seat: Seat, out:
     tianyi_enumerate_actions(state, seat, out);
 }
 
-pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, sink: &mut S) -> bool {
-    let Some(&top) = state.stack.last() else {
-        return false;
-    };
-    let Frame::SkillAction(frame) = top.frame else {
-        return false;
-    };
-    match frame.skill_id {
-        SkillId::Lianying => lianying_step(state, frame, sink),
-        SkillId::Jieyin => jieyin_step(state, frame, sink),
-        SkillId::Haoshi => haoshi_step(state, frame, sink),
-        SkillId::Dimeng => dimeng_step(state, frame),
-        _ => {
+pub(crate) fn step_skill_action<S: EventSink>(
+    state: &mut GameState,
+    owner: Seat,
+    skill_state: WuEconomySkillState,
+    sink: &mut S,
+) -> bool {
+    match skill_state {
+        WuEconomySkillState::LianyingSelectTargets { max_targets } => {
+            lianying_step_select_targets(state, owner, max_targets)
+        }
+        WuEconomySkillState::LianyingDrawNext { targets, cursor } => {
+            lianying_step_draw_next(state, owner, targets, cursor, sink)
+        }
+        WuEconomySkillState::JieyinHeal { target } => jieyin_step(state, owner, target, sink),
+        WuEconomySkillState::HaoshiDraw { draw_count } => {
+            haoshi_step_draw(state, owner, draw_count, sink)
+        }
+        WuEconomySkillState::HaoshiCheckDistribute => haoshi_step_check_distribute(state, owner),
+        WuEconomySkillState::HaoshiAwaitDistribute { .. } => {
+            haoshi_step_await_distribute(state, owner)
+        }
+        WuEconomySkillState::DimengSwapHands { first, second } => {
+            dimeng_step(state, owner, first, second)
+        }
+        WuEconomySkillState::TianyiAwaitPindian => {
             state.stack.pop();
             false
         }
@@ -189,70 +204,92 @@ pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, sink: &mut 
 
 pub(crate) fn skill_action_prompt(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    skill_state: &WuEconomySkillState,
 ) -> Option<PromptKind> {
-    match frame.skill_id {
-        SkillId::Lianying => lianying_prompt(state, frame),
-        SkillId::Haoshi => haoshi_prompt(state, frame),
-        _ => None,
+    match skill_state {
+        WuEconomySkillState::LianyingSelectTargets { max_targets } => {
+            Some(lianying_prompt(state, owner, *max_targets))
+        }
+        WuEconomySkillState::HaoshiAwaitDistribute {
+            eligible,
+            assign_count,
+        } => Some(haoshi_prompt(state, owner, eligible, *assign_count)),
+        WuEconomySkillState::LianyingDrawNext { .. }
+        | WuEconomySkillState::JieyinHeal { .. }
+        | WuEconomySkillState::HaoshiDraw { .. }
+        | WuEconomySkillState::HaoshiCheckDistribute
+        | WuEconomySkillState::DimengSwapHands { .. }
+        | WuEconomySkillState::TianyiAwaitPindian => None,
     }
 }
 
-pub(crate) fn skill_action_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match frame.skill_id {
-        SkillId::Lianying if frame.stage == LIANYING_STAGE_AWAIT_TARGETS => Some("SelectTargets"),
-        SkillId::Haoshi if frame.stage == HAOSHI_STAGE_AWAIT_DISTRIBUTE => Some("DistributeCards"),
-        _ => None,
+pub(crate) fn skill_action_prompt_label(skill_state: &WuEconomySkillState) -> Option<&'static str> {
+    match skill_state {
+        WuEconomySkillState::LianyingSelectTargets { .. } => Some("SelectTargets"),
+        WuEconomySkillState::HaoshiAwaitDistribute { .. } => Some("DistributeCards"),
+        WuEconomySkillState::LianyingDrawNext { .. }
+        | WuEconomySkillState::JieyinHeal { .. }
+        | WuEconomySkillState::HaoshiDraw { .. }
+        | WuEconomySkillState::HaoshiCheckDistribute
+        | WuEconomySkillState::DimengSwapHands { .. }
+        | WuEconomySkillState::TianyiAwaitPindian => None,
     }
 }
 
 pub(crate) fn validate_skill_action(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    skill_state: &WuEconomySkillState,
     action: &Action,
 ) -> Result<(), ActionError> {
-    match frame.skill_id {
-        SkillId::Lianying => lianying_validate(state, frame, action),
-        SkillId::Haoshi => haoshi_validate(state, frame, action),
-        _ => Err(ActionError::NoActivePrompt),
+    match skill_state {
+        WuEconomySkillState::LianyingSelectTargets { max_targets } => {
+            lianying_validate(state, owner, *max_targets, action)
+        }
+        WuEconomySkillState::HaoshiAwaitDistribute {
+            eligible,
+            assign_count,
+        } => haoshi_validate(state, owner, eligible, *assign_count, action),
+        WuEconomySkillState::LianyingDrawNext { .. }
+        | WuEconomySkillState::JieyinHeal { .. }
+        | WuEconomySkillState::HaoshiDraw { .. }
+        | WuEconomySkillState::HaoshiCheckDistribute
+        | WuEconomySkillState::DimengSwapHands { .. }
+        | WuEconomySkillState::TianyiAwaitPindian => Err(ActionError::NoActivePrompt),
     }
 }
 
-pub(crate) fn apply_skill_action<S: EventSink>(
+pub(crate) fn apply_skill_action(
     state: &mut GameState,
-    _actor: Seat,
+    owner: Seat,
+    skill_state: WuEconomySkillState,
     action: Action,
-    _sink: &mut S,
 ) {
-    let Some(&top) = state.stack.last() else {
-        return;
-    };
-    let Frame::SkillAction(frame) = top.frame else {
-        return;
-    };
-    match frame.skill_id {
-        SkillId::Lianying => lianying_apply(state, frame, action),
-        SkillId::Haoshi => haoshi_apply(state, frame, action),
-        _ => {
+    match skill_state {
+        WuEconomySkillState::LianyingSelectTargets { .. } => lianying_apply(state, owner, action),
+        WuEconomySkillState::HaoshiAwaitDistribute { .. } => haoshi_apply(state, owner, action),
+        WuEconomySkillState::LianyingDrawNext { .. }
+        | WuEconomySkillState::JieyinHeal { .. }
+        | WuEconomySkillState::HaoshiDraw { .. }
+        | WuEconomySkillState::HaoshiCheckDistribute
+        | WuEconomySkillState::DimengSwapHands { .. }
+        | WuEconomySkillState::TianyiAwaitPindian => {
             state.stack.pop();
         }
     }
 }
 
-pub(crate) fn on_skill_action_return<S: EventSink>(
+pub(crate) fn on_skill_action_return(
     state: &mut GameState,
-    parent_idx: usize,
+    owner: Seat,
+    skill_state: WuEconomySkillState,
     ret: FrameReturn,
-    _sink: &mut S,
 ) {
-    let Some(Frame::SkillAction(frame)) = state.stack.as_slice().get(parent_idx).map(|e| e.frame)
-    else {
-        return;
-    };
-    if frame.skill_id == SkillId::Tianyi
+    if matches!(skill_state, WuEconomySkillState::TianyiAwaitPindian)
         && let FrameReturn::Pindian(outcome) = ret
     {
-        state.players[frame.owner.index()].tianyi_state = if outcome.initiator_won {
+        state.players[owner.index()].tianyi_state = if outcome.initiator_won {
             TianyiState::Won
         } else {
             TianyiState::Lost
@@ -281,9 +318,6 @@ fn qianxun_condition_met(state: &GameState, seat: Seat, subject_frame_idx: Optio
         _ => false,
     }
 }
-
-const LIANYING_STAGE_AWAIT_TARGETS: u8 = 0;
-const LIANYING_STAGE_DRAW_NEXT: u8 = 1;
 
 /// Count how many `Hand(seat)` cards were lost in `move_batch_idx` IF AND ONLY IF `seat` lost its
 /// last hand card in that atomic move batch (including simultaneous bidirectional swaps such as
@@ -319,85 +353,80 @@ fn lianying_execute_trigger(state: &mut GameState, seat: Seat, move_batch_idx: O
     if max_targets > 0 {
         push_skill_action(
             state,
-            SkillActionFrame {
-                skill_id: SkillId::Lianying,
-                owner: seat,
-                stage: LIANYING_STAGE_AWAIT_TARGETS,
-                aux: [max_targets, 0, 0, 0],
-                ..SkillActionFrame::default()
-            },
+            SkillActionFrame::new(
+                seat,
+                SkillActionState::WuEconomy(WuEconomySkillState::LianyingSelectTargets {
+                    max_targets,
+                }),
+            ),
         );
     }
 }
 
-fn lianying_step<S: EventSink>(
-    state: &mut GameState,
-    mut frame: SkillActionFrame,
-    sink: &mut S,
-) -> bool {
-    match frame.stage {
-        LIANYING_STAGE_AWAIT_TARGETS => {
-            let alive = alive_seats_in_order(state, frame.owner);
-            let max_targets = frame.aux[0].min(alive.len() as u8);
-            if !state.players[frame.owner.index()].alive || max_targets == 0 {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        LIANYING_STAGE_DRAW_NEXT => {
-            let mut cursor = usize::from(frame.aux[1]);
-            while cursor < frame.targets.len() {
-                let target = frame.targets.as_slice()[cursor];
-                cursor += 1;
-                if state.players[target.index()].alive {
-                    frame.aux[1] = cursor as u8;
-                    if let Some(slot) = state.stack.last_mut() {
-                        slot.frame = Frame::SkillAction(frame);
-                    }
-                    push_draw_cards(state, target, 1, sink);
-                    return false;
-                }
-            }
-            state.stack.pop();
-            false
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
+fn lianying_step_select_targets(state: &mut GameState, owner: Seat, max_targets: u8) -> bool {
+    let alive = alive_seats_in_order(state, owner);
+    let max_targets = max_targets.min(alive.len() as u8);
+    if !state.players[owner.index()].alive || max_targets == 0 {
+        state.stack.pop();
+        return false;
     }
+    state.open_decision(owner);
+    true
 }
 
-fn lianying_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    if frame.stage != LIANYING_STAGE_AWAIT_TARGETS {
-        return None;
+fn lianying_step_draw_next<S: EventSink>(
+    state: &mut GameState,
+    owner: Seat,
+    targets: FixedVec<Seat, 8>,
+    cursor: u8,
+    sink: &mut S,
+) -> bool {
+    let mut idx = usize::from(cursor);
+    while idx < targets.len() {
+        let target = targets.as_slice()[idx];
+        idx += 1;
+        if state.players[target.index()].alive {
+            replace_top_skill_action(
+                state,
+                SkillActionFrame::new(
+                    owner,
+                    SkillActionState::WuEconomy(WuEconomySkillState::LianyingDrawNext {
+                        targets,
+                        cursor: idx as u8,
+                    }),
+                ),
+            );
+            push_draw_cards(state, target, 1, sink);
+            return false;
+        }
     }
-    let eligible_targets = alive_seats_in_order(state, frame.owner);
-    let max_count = frame.aux[0].min(eligible_targets.len() as u8);
-    Some(PromptKind::SelectTargets {
+    state.stack.pop();
+    false
+}
+
+fn lianying_prompt(state: &GameState, owner: Seat, max_targets: u8) -> PromptKind {
+    let eligible_targets = alive_seats_in_order(state, owner);
+    let max_count = max_targets.min(eligible_targets.len() as u8);
+    PromptKind::SelectTargets {
         min_count: 1,
         max_count,
         allow_pass: true,
         eligible_targets: eligible_targets.as_slice().to_vec(),
         reason: SelectTargetsReason::Lianying,
-    })
+    }
 }
 
 fn lianying_validate(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    max_targets: u8,
     action: &Action,
 ) -> Result<(), ActionError> {
-    if frame.stage != LIANYING_STAGE_AWAIT_TARGETS {
-        return Err(ActionError::NoActivePrompt);
-    }
     match action {
         Action::Pass => Ok(()),
         Action::ConfirmTargets { targets } => {
-            let alive_count = alive_seats_in_order(state, frame.owner).len();
-            let max_count = usize::from(frame.aux[0]).min(alive_count);
+            let alive_count = alive_seats_in_order(state, owner).len();
+            let max_count = usize::from(max_targets).min(alive_count);
             if targets.is_empty() || targets.len() > max_count {
                 return Err(ActionError::InvalidTargetSelection(
                     "count out of range".into(),
@@ -416,11 +445,7 @@ fn lianying_validate(
     }
 }
 
-fn lianying_apply(state: &mut GameState, mut frame: SkillActionFrame, action: Action) {
-    if frame.stage != LIANYING_STAGE_AWAIT_TARGETS {
-        state.stack.pop();
-        return;
-    }
+fn lianying_apply(state: &mut GameState, owner: Seat, action: Action) {
     match action {
         Action::Pass => {
             state.stack.pop();
@@ -432,12 +457,16 @@ fn lianying_apply(state: &mut GameState, mut frame: SkillActionFrame, action: Ac
                     let _ = ordered.try_push(seat);
                 }
             }
-            frame.targets = ordered;
-            frame.stage = LIANYING_STAGE_DRAW_NEXT;
-            frame.aux[1] = 0;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
+            replace_top_skill_action(
+                state,
+                SkillActionFrame::new(
+                    owner,
+                    SkillActionState::WuEconomy(WuEconomySkillState::LianyingDrawNext {
+                        targets: ordered,
+                        cursor: 0,
+                    }),
+                ),
+            );
         }
         _ => {
             state.stack.pop();
@@ -530,16 +559,15 @@ fn jieyin_apply_active<S: EventSink>(
         timing: Timing::PhasePlayStart,
     });
     // LIFO stack: push heal continuation first (runs second), then discard 2 hand cards (runs first).
-    push_skill_action(
-        state,
-        SkillActionFrame {
-            skill_id: SkillId::Jieyin,
-            owner: actor,
-            target: targets.first().copied(),
-            stage: 0,
-            ..SkillActionFrame::default()
-        },
-    );
+    if let Some(&target) = targets.first() {
+        push_skill_action(
+            state,
+            SkillActionFrame::new(
+                actor,
+                SkillActionState::WuEconomy(WuEconomySkillState::JieyinHeal { target }),
+            ),
+        );
+    }
     push_move_cards(
         state,
         &[
@@ -579,9 +607,13 @@ fn jieyin_enumerate_actions(state: &GameState, seat: Seat, out: &mut Vec<Action>
     }
 }
 
-fn jieyin_step<S: EventSink>(state: &mut GameState, frame: SkillActionFrame, sink: &mut S) -> bool {
+fn jieyin_step<S: EventSink>(
+    state: &mut GameState,
+    owner: Seat,
+    target: Seat,
+    sink: &mut S,
+) -> bool {
     state.stack.pop();
-    let owner = frame.owner;
     if state.players[owner.index()].alive
         && state.players[owner.index()].hp < state.players[owner.index()].max_hp
     {
@@ -591,8 +623,7 @@ fn jieyin_step<S: EventSink>(state: &mut GameState, frame: SkillActionFrame, sin
             amount: 1,
         });
     }
-    if let Some(target) = frame.target
-        && state.players[target.index()].alive
+    if state.players[target.index()].alive
         && state.players[target.index()].hp < state.players[target.index()].max_hp
     {
         state.players[target.index()].hp += 1;
@@ -607,10 +638,6 @@ fn jieyin_step<S: EventSink>(state: &mut GameState, frame: SkillActionFrame, sin
 // =============================================================================
 // 鲁肃: 【好施】(`Haoshi`) & 【缔盟】(`Dimeng`)
 // =============================================================================
-
-const HAOSHI_STAGE_DRAW: u8 = 0;
-const HAOSHI_STAGE_CHECK_DISTRIBUTE: u8 = 1;
-const HAOSHI_STAGE_AWAIT_DISTRIBUTE: u8 = 2;
 
 #[inline]
 fn subject_draw_phase_frame(
@@ -638,119 +665,118 @@ fn haoshi_execute_trigger(state: &mut GameState, seat: Seat, subject_frame_idx: 
         pf.draw_count = 0;
         push_skill_action(
             state,
-            SkillActionFrame {
-                skill_id: SkillId::Haoshi,
-                owner: seat,
-                stage: HAOSHI_STAGE_DRAW,
-                aux: [total_draw, 0, 0, 0],
-                ..SkillActionFrame::default()
-            },
+            SkillActionFrame::new(
+                seat,
+                SkillActionState::WuEconomy(WuEconomySkillState::HaoshiDraw {
+                    draw_count: total_draw,
+                }),
+            ),
         );
     }
 }
 
-fn haoshi_step<S: EventSink>(
+fn haoshi_step_draw<S: EventSink>(
     state: &mut GameState,
-    mut frame: SkillActionFrame,
+    owner: Seat,
+    draw_count: u8,
     sink: &mut S,
 ) -> bool {
-    match frame.stage {
-        HAOSHI_STAGE_DRAW => {
-            let draw_count = frame.aux[0];
-            frame.stage = HAOSHI_STAGE_CHECK_DISTRIBUTE;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
-            push_draw_cards(state, frame.owner, draw_count, sink);
-            false
-        }
-        HAOSHI_STAGE_CHECK_DISTRIBUTE => {
-            let owner = frame.owner;
-            let hand_len = state.zones.hand(owner).len();
-            if !state.players[owner.index()].alive || hand_len <= 5 {
-                state.stack.pop();
-                return false;
-            }
-            let mut min_hand: Option<usize> = None;
-            for &seat in alive_seats_in_order(state, owner.next()).iter() {
-                if seat == owner {
-                    continue;
-                }
-                let len = state.zones.hand(seat).len();
-                min_hand = Some(min_hand.map_or(len, |m| m.min(len)));
-            }
-            let Some(min_len) = min_hand else {
-                state.stack.pop();
-                return false;
-            };
-            let mut eligible = FixedVec::<Seat, 8>::new();
-            for &seat in alive_seats_in_order(state, owner.next()).iter() {
-                if seat != owner && state.zones.hand(seat).len() == min_len {
-                    let _ = eligible.try_push(seat);
-                }
-            }
-            if eligible.is_empty() {
-                state.stack.pop();
-                return false;
-            }
-            frame.targets = eligible;
-            frame.aux[0] = (hand_len / 2) as u8;
-            frame.stage = HAOSHI_STAGE_AWAIT_DISTRIBUTE;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
-            state.open_decision(owner);
-            true
-        }
-        HAOSHI_STAGE_AWAIT_DISTRIBUTE => {
-            if !state.players[frame.owner.index()].alive {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
-    }
+    replace_top_skill_action(
+        state,
+        SkillActionFrame::new(
+            owner,
+            SkillActionState::WuEconomy(WuEconomySkillState::HaoshiCheckDistribute),
+        ),
+    );
+    push_draw_cards(state, owner, draw_count, sink);
+    false
 }
 
-fn haoshi_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    if frame.stage != HAOSHI_STAGE_AWAIT_DISTRIBUTE {
-        return None;
+fn haoshi_step_check_distribute(state: &mut GameState, owner: Seat) -> bool {
+    let hand_len = state.zones.hand(owner).len();
+    if !state.players[owner.index()].alive || hand_len <= 5 {
+        state.stack.pop();
+        return false;
     }
-    Some(PromptKind::DistributeCards {
+    let mut min_hand: Option<usize> = None;
+    for &seat in alive_seats_in_order(state, owner.next()).iter() {
+        if seat == owner {
+            continue;
+        }
+        let len = state.zones.hand(seat).len();
+        min_hand = Some(min_hand.map_or(len, |m| m.min(len)));
+    }
+    let Some(min_len) = min_hand else {
+        state.stack.pop();
+        return false;
+    };
+    let mut eligible = FixedVec::<Seat, 8>::new();
+    for &seat in alive_seats_in_order(state, owner.next()).iter() {
+        if seat != owner && state.zones.hand(seat).len() == min_len {
+            let _ = eligible.try_push(seat);
+        }
+    }
+    if eligible.is_empty() {
+        state.stack.pop();
+        return false;
+    }
+    replace_top_skill_action(
+        state,
+        SkillActionFrame::new(
+            owner,
+            SkillActionState::WuEconomy(WuEconomySkillState::HaoshiAwaitDistribute {
+                eligible,
+                assign_count: (hand_len / 2) as u8,
+            }),
+        ),
+    );
+    state.open_decision(owner);
+    true
+}
+
+fn haoshi_step_await_distribute(state: &mut GameState, owner: Seat) -> bool {
+    if !state.players[owner.index()].alive {
+        state.stack.pop();
+        return false;
+    }
+    state.open_decision(owner);
+    true
+}
+
+fn haoshi_prompt(
+    state: &GameState,
+    owner: Seat,
+    eligible: &FixedVec<Seat, 8>,
+    assign_count: u8,
+) -> PromptKind {
+    PromptKind::DistributeCards {
         cards: state
             .zones
-            .hand(frame.owner)
+            .hand(owner)
             .iter()
             .copied()
             .map(CardView::from_card_id)
             .collect(),
-        eligible_targets: frame.targets.as_slice().to_vec(),
+        eligible_targets: eligible.as_slice().to_vec(),
         max_targets: 1,
-        min_assign: frame.aux[0],
-        max_assign: frame.aux[0],
-    })
+        min_assign: assign_count,
+        max_assign: assign_count,
+    }
 }
 
 fn haoshi_validate(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    eligible: &FixedVec<Seat, 8>,
+    assign_count: u8,
     action: &Action,
 ) -> Result<(), ActionError> {
-    if frame.stage != HAOSHI_STAGE_AWAIT_DISTRIBUTE {
-        return Err(ActionError::NoActivePrompt);
-    }
     match action {
         Action::SubmitDistribution { assignments } => {
-            let need = frame.aux[0];
-            if assignments.len() != usize::from(need) {
+            if assignments.len() != usize::from(assign_count) {
                 return Err(ActionError::CardCountOutOfRange {
-                    min: need,
-                    max: need,
+                    min: assign_count,
+                    max: assign_count,
                     actual: assignments.len() as u8,
                 });
             }
@@ -760,14 +786,14 @@ fn haoshi_validate(
                 if seen.contains(a.card_id) {
                     return Err(ActionError::DuplicateCard(a.card_id));
                 }
-                if state.zones.zone_of(a.card_id) != Zone::Hand(frame.owner) {
+                if state.zones.zone_of(a.card_id) != Zone::Hand(owner) {
                     return Err(ActionError::InvalidCardSelection(format!(
-                        "card {:?} is not in {:?}'s hand",
-                        a.card_id, frame.owner
+                        "card {:?} is not in {owner:?}'s hand",
+                        a.card_id
                     )));
                 }
                 seen.insert(a.card_id);
-                if !frame.targets.contains(&a.target) || !state.players[a.target.index()].alive {
+                if !eligible.contains(&a.target) || !state.players[a.target.index()].alive {
                     return Err(ActionError::InvalidTargetSelection(format!(
                         "{:?} is not an eligible Haoshi target",
                         a.target
@@ -786,17 +812,15 @@ fn haoshi_validate(
     }
 }
 
-fn haoshi_apply(state: &mut GameState, frame: SkillActionFrame, action: Action) {
+fn haoshi_apply(state: &mut GameState, owner: Seat, action: Action) {
     state.stack.pop();
-    if frame.stage == HAOSHI_STAGE_AWAIT_DISTRIBUTE
-        && let Action::SubmitDistribution { assignments } = action
-    {
+    if let Action::SubmitDistribution { assignments } = action {
         let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), CARD_COUNT> = FixedVec::new();
         for a in assignments {
             moves.push((a.card_id, Zone::Hand(a.target), None));
         }
         if !moves.is_empty() {
-            push_move_cards(state, moves.as_slice(), MoveReason::Rule, Some(frame.owner));
+            push_move_cards(state, moves.as_slice(), MoveReason::Rule, Some(owner));
         }
     }
 }
@@ -919,17 +943,15 @@ fn dimeng_apply_active<S: EventSink>(
         timing: Timing::PhasePlayStart,
     });
     // LIFO stack: push atomic swap continuation first (runs second), then optional discards (runs first).
-    push_skill_action(
-        state,
-        SkillActionFrame {
-            skill_id: SkillId::Dimeng,
-            owner: actor,
-            target: targets.first().copied(),
-            target2: targets.get(1).copied(),
-            stage: 0,
-            ..SkillActionFrame::default()
-        },
-    );
+    if let (Some(&first), Some(&second)) = (targets.first(), targets.get(1)) {
+        push_skill_action(
+            state,
+            SkillActionFrame::new(
+                actor,
+                SkillActionState::WuEconomy(WuEconomySkillState::DimengSwapHands { first, second }),
+            ),
+        );
+    }
     if !cards.is_empty() {
         let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), CARD_COUNT> = FixedVec::new();
         for &c in cards {
@@ -994,21 +1016,18 @@ fn dimeng_enumerate_actions(state: &GameState, seat: Seat, out: &mut Vec<Action>
     }
 }
 
-fn dimeng_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
+fn dimeng_step(state: &mut GameState, owner: Seat, first: Seat, second: Seat) -> bool {
     state.stack.pop();
-    if let (Some(t1), Some(t2)) = (frame.target, frame.target2)
-        && state.players[t1.index()].alive
-        && state.players[t2.index()].alive
-    {
+    if state.players[first.index()].alive && state.players[second.index()].alive {
         let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), CARD_COUNT> = FixedVec::new();
-        for &c in state.zones.hand(t1) {
-            moves.push((c, Zone::Hand(t2), None));
+        for &c in state.zones.hand(first) {
+            moves.push((c, Zone::Hand(second), None));
         }
-        for &c in state.zones.hand(t2) {
-            moves.push((c, Zone::Hand(t1), None));
+        for &c in state.zones.hand(second) {
+            moves.push((c, Zone::Hand(first), None));
         }
         if !moves.is_empty() {
-            push_move_cards(state, moves.as_slice(), MoveReason::Rule, Some(frame.owner));
+            push_move_cards(state, moves.as_slice(), MoveReason::Rule, Some(owner));
         }
     }
     false
@@ -1069,13 +1088,10 @@ fn tianyi_apply_active<S: EventSink>(
     if let Some(&target) = targets.first() {
         push_skill_action(
             state,
-            SkillActionFrame {
-                skill_id: SkillId::Tianyi,
-                owner: actor,
-                target: Some(target),
-                stage: 0,
-                ..SkillActionFrame::default()
-            },
+            SkillActionFrame::new(
+                actor,
+                SkillActionState::WuEconomy(WuEconomySkillState::TianyiAwaitPindian),
+            ),
         );
         let _ = push_pindian(state, actor, target);
     }

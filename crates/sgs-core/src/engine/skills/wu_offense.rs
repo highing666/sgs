@@ -9,9 +9,9 @@ use crate::deck::card_def;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
     is_hand_or_equip, is_phase_once_used, mark_limited_skill_used, mark_phase_once_used,
-    push_skill_action, seat_has_active_skill, subject_lose_hp_frame, subject_multi_trick_frame,
-    subject_multi_trick_frame_mut, subject_phase_frame, subject_phase_frame_mut,
-    subject_slash_frame, subject_slash_frame_mut,
+    push_skill_action, replace_top_skill_action, seat_has_active_skill, subject_lose_hp_frame,
+    subject_multi_trick_frame, subject_multi_trick_frame_mut, subject_phase_frame,
+    subject_phase_frame_mut, subject_slash_frame, subject_slash_frame_mut,
 };
 use crate::engine::{combat, judge};
 use crate::events::{EventSink, GameEvent};
@@ -26,7 +26,7 @@ use crate::queries::{
 use crate::skills::{SkillId, Timing};
 use crate::state::{
     BasicEffectFrame, BasicEffectKind, Frame, GameState, MOVE_BATCH_MAX_CARDS, SkillActionFrame,
-    SlashFrame, StackEntry,
+    SkillActionState, SlashFrame, StackEntry, WuOffenseSkillState,
 };
 use crate::types::{
     CardId, CardKind, CardPlay, EquipSlot, FixedVec, MoveReason, Phase, Seat, Suit, Zone,
@@ -418,77 +418,98 @@ pub(crate) fn enumerate_active_skill_actions(state: &GameState, seat: Seat, out:
     guose_enumerate_actions(state, seat, out);
 }
 
-pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, _sink: &mut S) -> bool {
-    let Some(&top) = state.stack.last() else {
-        return false;
-    };
-    let Frame::SkillAction(frame) = top.frame else {
-        return false;
-    };
-    match frame.skill_id {
-        SkillId::Fenwei => fenwei_step(state, frame),
-        SkillId::Fanjian => fanjian_step(state, frame),
-        SkillId::Liuli => liuli_step(state, frame),
-        _ => {
-            state.stack.pop();
-            false
+pub(crate) fn step_skill_action(
+    state: &mut GameState,
+    owner: Seat,
+    skill_state: WuOffenseSkillState,
+) -> bool {
+    match skill_state {
+        WuOffenseSkillState::FenweiSelectTargets {
+            max_count,
+            eligible,
+            ..
+        } => fenwei_step(state, owner, max_count, &eligible),
+        WuOffenseSkillState::FanjianChoice { target, .. } => fanjian_step(state, target),
+        WuOffenseSkillState::LiuliSelectTarget { eligible, .. } => {
+            liuli_step_select_target(state, owner, &eligible)
         }
+        WuOffenseSkillState::LiuliSelectDiscard { .. } => liuli_step_select_discard(state, owner),
     }
 }
 
 pub(crate) fn skill_action_prompt(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    skill_state: &WuOffenseSkillState,
 ) -> Option<PromptKind> {
-    match frame.skill_id {
-        SkillId::Fenwei => fenwei_prompt(frame),
-        SkillId::Fanjian => fanjian_prompt(),
-        SkillId::Liuli => liuli_prompt(state, frame),
-        _ => None,
+    match skill_state {
+        WuOffenseSkillState::FenweiSelectTargets {
+            max_count,
+            eligible,
+            ..
+        } => Some(fenwei_prompt(*max_count, eligible)),
+        WuOffenseSkillState::FanjianChoice { .. } => Some(fanjian_prompt()),
+        WuOffenseSkillState::LiuliSelectTarget { eligible, .. } => {
+            Some(liuli_prompt_select_target(eligible))
+        }
+        WuOffenseSkillState::LiuliSelectDiscard { .. } => {
+            Some(liuli_prompt_select_discard(state, owner))
+        }
     }
 }
 
-pub(crate) fn skill_action_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match frame.skill_id {
-        SkillId::Fenwei => Some("SelectTargets"),
-        SkillId::Fanjian => Some("ChooseOption"),
-        SkillId::Liuli => liuli_prompt_label(frame),
-        _ => None,
+pub(crate) fn skill_action_prompt_label(skill_state: &WuOffenseSkillState) -> Option<&'static str> {
+    match skill_state {
+        WuOffenseSkillState::FenweiSelectTargets { .. }
+        | WuOffenseSkillState::LiuliSelectTarget { .. } => Some("SelectTargets"),
+        WuOffenseSkillState::FanjianChoice { .. } => Some("ChooseOption"),
+        WuOffenseSkillState::LiuliSelectDiscard { .. } => Some("SelectCards"),
     }
 }
 
 pub(crate) fn validate_skill_action(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    skill_state: &WuOffenseSkillState,
     action: &Action,
 ) -> Result<(), ActionError> {
-    match frame.skill_id {
-        SkillId::Fenwei => fenwei_validate(frame, action),
-        SkillId::Fanjian => fanjian_validate(action),
-        SkillId::Liuli => liuli_validate(state, frame, action),
-        _ => Err(ActionError::NoActivePrompt),
+    match skill_state {
+        WuOffenseSkillState::FenweiSelectTargets {
+            max_count,
+            eligible,
+            ..
+        } => fenwei_validate(*max_count, eligible, action),
+        WuOffenseSkillState::FanjianChoice { .. } => fanjian_validate(action),
+        WuOffenseSkillState::LiuliSelectTarget { eligible, .. } => {
+            liuli_validate_target(eligible, action)
+        }
+        WuOffenseSkillState::LiuliSelectDiscard { .. } => {
+            liuli_validate_discard(state, owner, action)
+        }
     }
 }
 
 pub(crate) fn apply_skill_action<S: EventSink>(
     state: &mut GameState,
-    _actor: Seat,
+    owner: Seat,
+    skill_state: WuOffenseSkillState,
     action: Action,
     sink: &mut S,
 ) {
-    let Some(&top) = state.stack.last() else {
-        return;
-    };
-    let Frame::SkillAction(frame) = top.frame else {
-        return;
-    };
-    match frame.skill_id {
-        SkillId::Fenwei => fenwei_apply(state, frame, action),
-        SkillId::Fanjian => fanjian_apply(state, frame, action, sink),
-        SkillId::Liuli => liuli_apply(state, frame, action),
-        _ => {
-            state.stack.pop();
+    match skill_state {
+        WuOffenseSkillState::FenweiSelectTargets {
+            trick_frame_idx, ..
+        } => fenwei_apply(state, trick_frame_idx, action),
+        WuOffenseSkillState::FanjianChoice { target, shown_card } => {
+            fanjian_apply(state, target, shown_card, action, sink)
         }
+        WuOffenseSkillState::LiuliSelectTarget {
+            slash_frame_idx, ..
+        } => liuli_apply_target(state, owner, slash_frame_idx, action),
+        WuOffenseSkillState::LiuliSelectDiscard {
+            slash_frame_idx,
+            new_target,
+        } => liuli_apply_discard(state, owner, slash_frame_idx, new_target, action),
     }
 }
 
@@ -510,51 +531,59 @@ fn fenwei_execute_trigger(state: &mut GameState, seat: Seat, subject_frame_idx: 
         mark_limited_skill_used(state, seat, SkillId::Fenwei);
         push_skill_action(
             state,
-            SkillActionFrame {
-                skill_id: SkillId::Fenwei,
-                owner: seat,
-                stage: 0,
-                subject_frame_idx,
-                aux: [max_count, 0, 0, 0],
-                targets: eligible,
-                ..Default::default()
-            },
+            SkillActionFrame::new(
+                seat,
+                SkillActionState::WuOffense(WuOffenseSkillState::FenweiSelectTargets {
+                    trick_frame_idx: subject_frame_idx,
+                    max_count,
+                    eligible,
+                }),
+            ),
         );
     }
 }
 
-fn fenwei_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    if !state.players[frame.owner.index()].alive || frame.targets.is_empty() || frame.aux[0] == 0 {
+fn fenwei_step(
+    state: &mut GameState,
+    owner: Seat,
+    max_count: u8,
+    eligible: &FixedVec<Seat, 8>,
+) -> bool {
+    if !state.players[owner.index()].alive || eligible.is_empty() || max_count == 0 {
         state.stack.pop();
         return false;
     }
-    state.open_decision(frame.owner);
+    state.open_decision(owner);
     true
 }
 
-fn fenwei_prompt(frame: &SkillActionFrame) -> Option<PromptKind> {
-    Some(PromptKind::SelectTargets {
+fn fenwei_prompt(max_count: u8, eligible: &FixedVec<Seat, 8>) -> PromptKind {
+    PromptKind::SelectTargets {
         min_count: 1,
-        max_count: frame.aux[0],
+        max_count,
         allow_pass: false,
-        eligible_targets: frame.targets.as_slice().to_vec(),
+        eligible_targets: eligible.as_slice().to_vec(),
         reason: SelectTargetsReason::CancelTarget,
-    })
+    }
 }
 
-fn fenwei_validate(frame: &SkillActionFrame, action: &Action) -> Result<(), ActionError> {
+fn fenwei_validate(
+    max_count: u8,
+    eligible: &FixedVec<Seat, 8>,
+    action: &Action,
+) -> Result<(), ActionError> {
     match action {
         Action::Pass => Err(ActionError::PassNotAllowed),
         Action::ConfirmTargets { targets } => {
             let len = targets.len();
-            let max = usize::from(frame.aux[0]);
+            let max = usize::from(max_count);
             if len < 1 || len > max {
                 return Err(ActionError::InvalidTargetSelection(
                     "Fenwei target count out of range".into(),
                 ));
             }
             for (i, &t) in targets.iter().enumerate() {
-                if targets[..i].contains(&t) || !frame.targets.contains(&t) {
+                if targets[..i].contains(&t) || !eligible.contains(&t) {
                     return Err(ActionError::InvalidTargetSelection(format!(
                         "invalid Fenwei target {t:?}"
                     )));
@@ -566,10 +595,10 @@ fn fenwei_validate(frame: &SkillActionFrame, action: &Action) -> Result<(), Acti
     }
 }
 
-fn fenwei_apply(state: &mut GameState, frame: SkillActionFrame, action: Action) {
+fn fenwei_apply(state: &mut GameState, trick_frame_idx: Option<u8>, action: Action) {
     state.stack.pop();
     if let Action::ConfirmTargets { targets: canceled } = action
-        && let Some(mt) = subject_multi_trick_frame_mut(state, frame.subject_frame_idx)
+        && let Some(mt) = subject_multi_trick_frame_mut(state, trick_frame_idx)
     {
         let mut remaining = FixedVec::<Seat, 8>::new();
         for &t in mt.targets.iter() {
@@ -654,14 +683,13 @@ fn fanjian_apply_active<S: EventSink>(
     // then push Give move on top (runs first).
     push_skill_action(
         state,
-        SkillActionFrame {
-            skill_id: SkillId::Fanjian,
-            owner: actor,
-            stage: 0,
-            target: Some(target),
-            card: Some(shown),
-            ..Default::default()
-        },
+        SkillActionFrame::new(
+            actor,
+            SkillActionState::WuOffense(WuOffenseSkillState::FanjianChoice {
+                target,
+                shown_card: shown,
+            }),
+        ),
     );
     push_move_cards(
         state,
@@ -698,11 +726,7 @@ fn fanjian_enumerate_actions(state: &GameState, seat: Seat, out: &mut Vec<Action
     }
 }
 
-fn fanjian_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    let Some(target) = frame.target else {
-        state.stack.pop();
-        return false;
-    };
+fn fanjian_step(state: &mut GameState, target: Seat) -> bool {
     if !state.players[target.index()].alive {
         state.stack.pop();
         return false;
@@ -711,8 +735,8 @@ fn fanjian_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
     true
 }
 
-fn fanjian_prompt() -> Option<PromptKind> {
-    Some(PromptKind::ChooseOption {
+fn fanjian_prompt() -> PromptKind {
+    PromptKind::ChooseOption {
         reason: ChooseOptionReason::FanjianChoice,
         options: vec![
             PromptOption {
@@ -724,7 +748,7 @@ fn fanjian_prompt() -> Option<PromptKind> {
                 key: "lose_hp".into(),
             },
         ],
-    })
+    }
 }
 
 fn fanjian_validate(action: &Action) -> Result<(), ActionError> {
@@ -739,22 +763,17 @@ fn fanjian_validate(action: &Action) -> Result<(), ActionError> {
 
 fn fanjian_apply<S: EventSink>(
     state: &mut GameState,
-    frame: SkillActionFrame,
+    target: Seat,
+    shown_card: CardId,
     action: Action,
     sink: &mut S,
 ) {
     state.stack.pop();
-    let Some(target) = frame.target else {
-        return;
-    };
     if !state.players[target.index()].alive {
         return;
     }
     if let Action::SelectOption { option_index } = action {
         if option_index == 0 {
-            let Some(shown_card) = frame.card else {
-                return;
-            };
             let suit = card_def(shown_card).suit;
             // Show ALL hand cards of target (CardShown), then batch-discard all cards
             // of matching suit from Hand and EquipmentZone (NEVER JudgeZone).
@@ -1068,177 +1087,172 @@ fn liuli_execute_trigger(state: &mut GameState, seat: Seat, subject_frame_idx: O
         if !eligible.is_empty() {
             push_skill_action(
                 state,
-                SkillActionFrame {
-                    skill_id: SkillId::Liuli,
-                    owner: seat,
-                    stage: 0,
-                    subject_frame_idx,
-                    targets: eligible,
-                    ..Default::default()
-                },
+                SkillActionFrame::new(
+                    seat,
+                    SkillActionState::WuOffense(WuOffenseSkillState::LiuliSelectTarget {
+                        slash_frame_idx: subject_frame_idx,
+                        eligible,
+                    }),
+                ),
             );
         }
     }
 }
 
-fn liuli_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    if !state.players[frame.owner.index()].alive
-        || !seat_has_pickable_card(
+fn liuli_can_continue(state: &GameState, owner: Seat) -> bool {
+    state.players[owner.index()].alive
+        && seat_has_pickable_card(
             state,
-            frame.owner,
-            frame.owner,
+            owner,
+            owner,
             ZoneFilter::HAND_AND_EQUIP,
             MoveReason::Discard,
         )
-    {
+}
+
+fn liuli_step_select_target(
+    state: &mut GameState,
+    owner: Seat,
+    eligible: &FixedVec<Seat, 8>,
+) -> bool {
+    if !liuli_can_continue(state, owner) || eligible.is_empty() {
         state.stack.pop();
         return false;
     }
-    match frame.stage {
-        0 => {
-            if frame.targets.is_empty() {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        1 => {
-            if frame.target.is_none() {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
+    state.open_decision(owner);
+    true
+}
+
+fn liuli_step_select_discard(state: &mut GameState, owner: Seat) -> bool {
+    if !liuli_can_continue(state, owner) {
+        state.stack.pop();
+        return false;
+    }
+    state.open_decision(owner);
+    true
+}
+
+fn liuli_prompt_select_target(eligible: &FixedVec<Seat, 8>) -> PromptKind {
+    PromptKind::SelectTargets {
+        min_count: 1,
+        max_count: 1,
+        allow_pass: true,
+        eligible_targets: eligible.as_slice().to_vec(),
+        reason: SelectTargetsReason::TransferTarget,
     }
 }
 
-fn liuli_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    match frame.stage {
-        0 => Some(PromptKind::SelectTargets {
-            min_count: 1,
-            max_count: 1,
-            allow_pass: true,
-            eligible_targets: frame.targets.as_slice().to_vec(),
-            reason: SelectTargetsReason::TransferTarget,
-        }),
-        1 => {
-            let mut selectable_cards = state.zones.hand(frame.owner).to_vec();
-            for slot in EquipSlot::ALL {
-                if let Some(c) = state.zones.equip(frame.owner, slot) {
-                    selectable_cards.push(c);
-                }
-            }
-            Some(PromptKind::SelectCards {
-                min_count: 1,
-                max_count: 1,
-                allow_pass: true,
-                selectable_cards,
-                reason: SelectCardsReason::LiuliDiscard,
-                is_combinatorial: false,
-            })
+fn liuli_prompt_select_discard(state: &GameState, owner: Seat) -> PromptKind {
+    let mut selectable_cards = state.zones.hand(owner).to_vec();
+    for slot in EquipSlot::ALL {
+        if let Some(c) = state.zones.equip(owner, slot) {
+            selectable_cards.push(c);
         }
-        _ => None,
+    }
+    PromptKind::SelectCards {
+        min_count: 1,
+        max_count: 1,
+        allow_pass: true,
+        selectable_cards,
+        reason: SelectCardsReason::LiuliDiscard,
+        is_combinatorial: false,
     }
 }
 
-fn liuli_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match frame.stage {
-        0 => Some("SelectTargets"),
-        1 => Some("SelectCards"),
-        _ => None,
+fn liuli_validate_target(eligible: &FixedVec<Seat, 8>, action: &Action) -> Result<(), ActionError> {
+    match action {
+        Action::Pass => Ok(()),
+        Action::ConfirmTargets { targets } => {
+            if targets.len() != 1 {
+                return Err(ActionError::InvalidTargetSelection(
+                    "Liuli requires exactly 1 target".into(),
+                ));
+            }
+            if !eligible.contains(&targets[0]) {
+                return Err(ActionError::InvalidTargetSelection(format!(
+                    "invalid Liuli target {:?}",
+                    targets[0]
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(ActionError::WrongActionForPrompt),
     }
 }
 
-fn liuli_validate(
+fn liuli_validate_discard(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
     action: &Action,
 ) -> Result<(), ActionError> {
-    match frame.stage {
-        0 => match action {
-            Action::Pass => Ok(()),
-            Action::ConfirmTargets { targets } => {
-                if targets.len() != 1 {
-                    return Err(ActionError::InvalidTargetSelection(
-                        "Liuli requires exactly 1 target".into(),
-                    ));
-                }
-                if !frame.targets.contains(&targets[0]) {
-                    return Err(ActionError::InvalidTargetSelection(format!(
-                        "invalid Liuli target {:?}",
-                        targets[0]
-                    )));
-                }
-                Ok(())
+    match action {
+        Action::Pass => Ok(()),
+        Action::ConfirmCards { cards } => {
+            if cards.len() != 1 {
+                return Err(ActionError::CardCountOutOfRange {
+                    min: 1,
+                    max: 1,
+                    actual: cards.len() as u8,
+                });
             }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
-        1 => match action {
-            Action::Pass => Ok(()),
-            Action::ConfirmCards { cards } => {
-                if cards.len() != 1 {
-                    return Err(ActionError::CardCountOutOfRange {
-                        min: 1,
-                        max: 1,
-                        actual: cards.len() as u8,
-                    });
-                }
-                if !is_hand_or_equip(state, frame.owner, cards[0]) {
-                    return Err(ActionError::InvalidCardSelection(format!(
-                        "Liuli discard card {:?} must be in {:?}'s Hand or EquipmentZone",
-                        cards[0], frame.owner
-                    )));
-                }
-                Ok(())
+            if !is_hand_or_equip(state, owner, cards[0]) {
+                return Err(ActionError::InvalidCardSelection(format!(
+                    "Liuli discard card {:?} must be in {owner:?}'s Hand or EquipmentZone",
+                    cards[0]
+                )));
             }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
-        _ => Err(ActionError::NoActivePrompt),
+            Ok(())
+        }
+        _ => Err(ActionError::WrongActionForPrompt),
     }
 }
 
-fn liuli_apply(state: &mut GameState, mut frame: SkillActionFrame, action: Action) {
-    match frame.stage {
-        0 => match action {
-            Action::ConfirmTargets { targets } => {
-                frame.target = Some(targets[0]);
-                frame.stage = 1;
-                if let Some(slot) = state.stack.last_mut() {
-                    slot.frame = Frame::SkillAction(frame);
-                }
-            }
-            _ => {
-                state.stack.pop();
-            }
-        },
-        1 => {
-            state.stack.pop();
-            if let Action::ConfirmCards { cards } = action
-                && let Some(new_target) = frame.target
-            {
-                if let Some(slash) = subject_slash_frame_mut(state, frame.subject_frame_idx) {
-                    let idx = usize::from(slash.target_idx);
-                    if idx < slash.targets.len() {
-                        slash.targets.as_mut_slice()[idx] = new_target;
-                        slash.target_transferred = true;
-                    }
-                }
-                push_move_cards(
-                    state,
-                    &[(cards[0], Zone::DiscardPile, None)],
-                    MoveReason::Discard,
-                    Some(frame.owner),
-                );
-            }
+fn liuli_apply_target(
+    state: &mut GameState,
+    owner: Seat,
+    slash_frame_idx: Option<u8>,
+    action: Action,
+) {
+    match action {
+        Action::ConfirmTargets { targets } => {
+            replace_top_skill_action(
+                state,
+                SkillActionFrame::new(
+                    owner,
+                    SkillActionState::WuOffense(WuOffenseSkillState::LiuliSelectDiscard {
+                        slash_frame_idx,
+                        new_target: targets[0],
+                    }),
+                ),
+            );
         }
         _ => {
             state.stack.pop();
         }
+    }
+}
+
+fn liuli_apply_discard(
+    state: &mut GameState,
+    owner: Seat,
+    slash_frame_idx: Option<u8>,
+    new_target: Seat,
+    action: Action,
+) {
+    state.stack.pop();
+    if let Action::ConfirmCards { cards } = action {
+        if let Some(slash) = subject_slash_frame_mut(state, slash_frame_idx) {
+            let idx = usize::from(slash.target_idx);
+            if idx < slash.targets.len() {
+                slash.targets.as_mut_slice()[idx] = new_target;
+                slash.target_transferred = true;
+            }
+        }
+        push_move_cards(
+            state,
+            &[(cards[0], Zone::DiscardPile, None)],
+            MoveReason::Discard,
+            Some(owner),
+        );
     }
 }

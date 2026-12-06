@@ -26,7 +26,8 @@ use crate::queries::{
 };
 use crate::skills::{SkillId, Timing};
 use crate::state::{
-    Frame, GameState, MOVE_BATCH_MAX_CARDS, RequestCardFrame, RequestCardKind, SkillActionFrame,
+    Frame, GameState, MOVE_BATCH_MAX_CARDS, RequestCardFrame, RequestCardKind, ShuCombatSkillState,
+    SkillActionFrame, SkillActionState,
 };
 use crate::types::{
     CardCategory, CardColor, CardId, CardKind, CardPlay, EquipSlot, FixedVec, Kingdom, MoveReason,
@@ -290,19 +291,32 @@ pub(crate) fn enumerate_active_skill_actions(state: &GameState, seat: Seat, out:
     yijue_enumerate_actions(state, seat, out);
 }
 
-pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, _sink: &mut S) -> bool {
-    let Some(&top) = state.stack.last() else {
-        return false;
-    };
-    let Frame::SkillAction(frame) = top.frame else {
-        return false;
-    };
-    match frame.skill_id {
-        SkillId::Tieqi => tieqi_step(state, frame),
-        SkillId::Yijue => yijue_step(state, frame),
-        SkillId::Yajiao => yajiao_step(state, frame),
-        SkillId::Rende => rende_step(state, frame),
-        _ => {
+pub(crate) fn step_skill_action(
+    state: &mut GameState,
+    owner: Seat,
+    skill_state: ShuCombatSkillState,
+) -> bool {
+    match skill_state {
+        ShuCombatSkillState::RendeChooseBasic => rende_step_choose_basic(state, owner),
+        ShuCombatSkillState::RendeSelectSlashTarget { slash_kind } => {
+            rende_step_select_slash_target(state, owner, slash_kind)
+        }
+        ShuCombatSkillState::YijueAwaitShow { target } => {
+            yijue_step_await_show(state, owner, target)
+        }
+        ShuCombatSkillState::YijueCheckHeal { target } => {
+            yijue_step_check_heal(state, owner, target)
+        }
+        ShuCombatSkillState::YajiaoSameGive { card } => yajiao_step_same_give(state, owner, card),
+        ShuCombatSkillState::YajiaoDiffChoice { card } => {
+            yajiao_step_diff_choice(state, owner, card)
+        }
+        ShuCombatSkillState::TieqiAwaitDiscard {
+            target,
+            suit,
+            slash_frame_idx,
+        } => tieqi_step_await_discard(state, target, suit, slash_frame_idx),
+        ShuCombatSkillState::TieqiAwaitJudge { .. } | ShuCombatSkillState::TieqiDone => {
             state.stack.pop();
             false
         }
@@ -311,90 +325,141 @@ pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, _sink: &mut
 
 pub(crate) fn skill_action_prompt(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    skill_state: &ShuCombatSkillState,
 ) -> Option<PromptKind> {
-    match frame.skill_id {
-        SkillId::Tieqi => tieqi_prompt(state, frame),
-        SkillId::Yijue => yijue_prompt(state, frame),
-        SkillId::Yajiao => yajiao_prompt(state, frame),
-        SkillId::Rende => rende_prompt(state, frame),
-        _ => None,
+    match skill_state {
+        ShuCombatSkillState::RendeChooseBasic => Some(rende_prompt_choose_basic(state, owner)),
+        ShuCombatSkillState::RendeSelectSlashTarget { slash_kind } => {
+            Some(rende_prompt_select_slash_target(state, owner, *slash_kind))
+        }
+        ShuCombatSkillState::YijueAwaitShow { target } => {
+            Some(yijue_prompt_await_show(state, *target))
+        }
+        ShuCombatSkillState::YijueCheckHeal { .. } => Some(yijue_prompt_check_heal()),
+        ShuCombatSkillState::YajiaoSameGive { .. } => Some(yajiao_prompt_same_give(state, owner)),
+        ShuCombatSkillState::YajiaoDiffChoice { .. } => Some(yajiao_prompt_diff_choice()),
+        ShuCombatSkillState::TieqiAwaitDiscard { target, suit, .. } => {
+            Some(tieqi_prompt(state, *target, *suit))
+        }
+        ShuCombatSkillState::TieqiAwaitJudge { .. } | ShuCombatSkillState::TieqiDone => None,
     }
 }
 
-pub(crate) fn skill_action_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match frame.skill_id {
-        SkillId::Tieqi => tieqi_prompt_label(frame),
-        SkillId::Yijue => yijue_prompt_label(frame),
-        SkillId::Yajiao => yajiao_prompt_label(frame),
-        SkillId::Rende => rende_prompt_label(frame),
-        _ => None,
+pub(crate) fn skill_action_prompt_label(skill_state: &ShuCombatSkillState) -> Option<&'static str> {
+    match skill_state {
+        ShuCombatSkillState::RendeChooseBasic
+        | ShuCombatSkillState::YijueCheckHeal { .. }
+        | ShuCombatSkillState::YajiaoDiffChoice { .. } => Some("ChooseOption"),
+        ShuCombatSkillState::RendeSelectSlashTarget { .. }
+        | ShuCombatSkillState::YajiaoSameGive { .. } => Some("SelectTargets"),
+        ShuCombatSkillState::YijueAwaitShow { .. }
+        | ShuCombatSkillState::TieqiAwaitDiscard { .. } => Some("SelectCards"),
+        ShuCombatSkillState::TieqiAwaitJudge { .. } | ShuCombatSkillState::TieqiDone => None,
     }
 }
 
 pub(crate) fn validate_skill_action(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    skill_state: &ShuCombatSkillState,
     action: &Action,
 ) -> Result<(), ActionError> {
-    match frame.skill_id {
-        SkillId::Tieqi => tieqi_validate(state, frame, action),
-        SkillId::Yijue => yijue_validate(state, frame, action),
-        SkillId::Yajiao => yajiao_validate(state, frame, action),
-        SkillId::Rende => rende_validate(state, frame, action),
-        _ => Err(ActionError::NoActivePrompt),
+    match skill_state {
+        ShuCombatSkillState::RendeChooseBasic => rende_validate_choose_basic(state, owner, action),
+        ShuCombatSkillState::RendeSelectSlashTarget { slash_kind } => {
+            rende_validate_select_slash_target(state, owner, *slash_kind, action)
+        }
+        ShuCombatSkillState::YijueAwaitShow { target } => {
+            yijue_validate_await_show(state, *target, action)
+        }
+        ShuCombatSkillState::YijueCheckHeal { .. } => yijue_validate_check_heal(action),
+        ShuCombatSkillState::YajiaoSameGive { .. } => {
+            yajiao_validate_same_give(state, owner, action)
+        }
+        ShuCombatSkillState::YajiaoDiffChoice { .. } => yajiao_validate_diff_choice(action),
+        ShuCombatSkillState::TieqiAwaitDiscard { target, suit, .. } => {
+            tieqi_validate(state, *target, *suit, action)
+        }
+        ShuCombatSkillState::TieqiAwaitJudge { .. } | ShuCombatSkillState::TieqiDone => {
+            Err(ActionError::NoActivePrompt)
+        }
     }
 }
 
 pub(crate) fn apply_skill_action<S: EventSink>(
     state: &mut GameState,
-    _actor: Seat,
+    owner: Seat,
+    skill_state: ShuCombatSkillState,
     action: Action,
     sink: &mut S,
 ) {
-    let Some(entry) = state.stack.pop() else {
-        return;
-    };
-    let Frame::SkillAction(frame) = entry.frame else {
-        return;
-    };
-    match frame.skill_id {
-        SkillId::Tieqi => tieqi_apply(state, frame, action),
-        SkillId::Yijue => yijue_apply(state, frame, action, sink),
-        SkillId::Yajiao => yajiao_apply(state, frame, action),
-        SkillId::Rende => rende_apply(state, frame, action, sink),
-        _ => {}
+    state.stack.pop();
+    match skill_state {
+        ShuCombatSkillState::RendeChooseBasic => {
+            rende_apply_choose_basic(state, owner, action, sink)
+        }
+        ShuCombatSkillState::RendeSelectSlashTarget { slash_kind } => {
+            rende_apply_select_slash_target(state, owner, slash_kind, action, sink)
+        }
+        ShuCombatSkillState::YijueAwaitShow { target } => {
+            yijue_apply_await_show(state, owner, target, action, sink)
+        }
+        ShuCombatSkillState::YijueCheckHeal { target } => {
+            yijue_apply_check_heal(state, target, action, sink)
+        }
+        ShuCombatSkillState::YajiaoSameGive { card } => {
+            yajiao_apply_same_give(state, owner, card, action)
+        }
+        ShuCombatSkillState::YajiaoDiffChoice { card } => {
+            yajiao_apply_diff_choice(state, owner, card, action)
+        }
+        ShuCombatSkillState::TieqiAwaitDiscard {
+            target,
+            slash_frame_idx,
+            ..
+        } => tieqi_apply(state, target, slash_frame_idx, action),
+        ShuCombatSkillState::TieqiAwaitJudge { .. } | ShuCombatSkillState::TieqiDone => {}
     }
 }
 
-pub(crate) fn on_skill_action_return<S: EventSink>(
+pub(crate) fn on_skill_action_return(
     state: &mut GameState,
     parent_idx: usize,
+    owner: Seat,
+    skill_state: ShuCombatSkillState,
     ret: FrameReturn,
-    _sink: &mut S,
 ) {
-    let Some(Frame::SkillAction(frame)) = state
-        .stack
-        .as_mut_slice()
-        .get_mut(parent_idx)
-        .map(|e| &mut e.frame)
-    else {
-        return;
-    };
-    if frame.skill_id == SkillId::Tieqi {
-        tieqi_on_return(frame, ret);
+    if let ShuCombatSkillState::TieqiAwaitJudge {
+        target,
+        slash_frame_idx,
+    } = skill_state
+        && let FrameReturn::Judge(judge_res) = ret
+    {
+        let next_state = match judge_res {
+            Some(res) => ShuCombatSkillState::TieqiAwaitDiscard {
+                target,
+                suit: res.suit,
+                slash_frame_idx,
+            },
+            None => ShuCombatSkillState::TieqiDone,
+        };
+        state.stack.as_mut_slice()[parent_idx].frame = Frame::SkillAction(SkillActionFrame::new(
+            owner,
+            SkillActionState::ShuCombat(next_state),
+        ));
     }
 }
 
 pub(crate) fn cleanup_skill_action<S: EventSink>(
     state: &mut GameState,
-    frame: SkillActionFrame,
+    skill_state: ShuCombatSkillState,
     sink: &mut S,
 ) {
-    if frame.skill_id == SkillId::Yajiao
-        && let Some(card_id) = frame.card
+    if let ShuCombatSkillState::YajiaoSameGive { card }
+    | ShuCombatSkillState::YajiaoDiffChoice { card } = skill_state
     {
-        combat::cleanup_processing_cards_raw(state, &[card_id], sink);
+        combat::cleanup_processing_cards_raw(state, &[card], sink);
     }
 }
 
@@ -402,55 +467,88 @@ pub(crate) fn cleanup_skill_action<S: EventSink>(
 // 界刘备: 【仁德】(`Rende`)
 // =============================================================================
 
-const RENDE_CHOOSE_BASIC: u8 = 0;
-const RENDE_SELECT_SLASH_TARGET: u8 = 1;
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RendeBasicOption {
+    Slash,
+    FireSlash,
+    ThunderSlash,
+    Peach,
+    Alcohol,
+    Pass,
+}
 
-const RENDE_OPT_SLASH: u8 = 0;
-const RENDE_OPT_FIRE_SLASH: u8 = 1;
-const RENDE_OPT_THUNDER_SLASH: u8 = 2;
-const RENDE_OPT_PEACH: u8 = 3;
-const RENDE_OPT_ALCOHOL: u8 = 4;
-const RENDE_OPT_PASS: u8 = 5;
+impl RendeBasicOption {
+    const ALL_PLAYABLE: [Self; 5] = [
+        Self::Slash,
+        Self::FireSlash,
+        Self::ThunderSlash,
+        Self::Peach,
+        Self::Alcohol,
+    ];
 
-#[inline]
-const fn rende_option_to_slash_kind(option: u8) -> Option<CardKind> {
-    match option {
-        RENDE_OPT_SLASH => Some(CardKind::Slash),
-        RENDE_OPT_FIRE_SLASH => Some(CardKind::FireSlash),
-        RENDE_OPT_THUNDER_SLASH => Some(CardKind::ThunderSlash),
-        _ => None,
+    const fn from_option_index(index: u8) -> Option<Self> {
+        match index {
+            0 => Some(Self::Slash),
+            1 => Some(Self::FireSlash),
+            2 => Some(Self::ThunderSlash),
+            3 => Some(Self::Peach),
+            4 => Some(Self::Alcohol),
+            5 => Some(Self::Pass),
+            _ => None,
+        }
+    }
+
+    const fn option_index(self) -> u8 {
+        match self {
+            Self::Slash => 0,
+            Self::FireSlash => 1,
+            Self::ThunderSlash => 2,
+            Self::Peach => 3,
+            Self::Alcohol => 4,
+            Self::Pass => 5,
+        }
+    }
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Slash => "slash",
+            Self::FireSlash => "fire_slash",
+            Self::ThunderSlash => "thunder_slash",
+            Self::Peach => "peach",
+            Self::Alcohol => "alcohol",
+            Self::Pass => "pass",
+        }
     }
 }
 
-fn rende_legal_basic_mask(state: &GameState, seat: Seat) -> u8 {
+fn rende_option_is_legal(state: &GameState, seat: Seat, option: RendeBasicOption) -> bool {
     let p = &state.players[seat.index()];
     if !p.alive {
-        return 0;
+        return false;
     }
-    let mut mask = 0u8;
-    if can_use_slash_in_play_phase(state, seat) {
-        let alive = alive_seats_in_order(state, seat);
-        for (opt, kind) in [
-            (RENDE_OPT_SLASH, CardKind::Slash),
-            (RENDE_OPT_FIRE_SLASH, CardKind::FireSlash),
-            (RENDE_OPT_THUNDER_SLASH, CardKind::ThunderSlash),
-        ] {
-            let play = CardPlay::from_virtual(kind, &[], Some(SkillId::Rende));
-            if alive
-                .iter()
-                .any(|&t| is_valid_card_target(state, seat, &play, t))
-            {
-                mask |= 1u8 << opt;
-            }
+    match option {
+        RendeBasicOption::Slash => {
+            can_use_slash_in_play_phase(state, seat)
+                && !rende_slash_eligible_targets(state, seat, CardKind::Slash).is_empty()
         }
+        RendeBasicOption::FireSlash => {
+            can_use_slash_in_play_phase(state, seat)
+                && !rende_slash_eligible_targets(state, seat, CardKind::FireSlash).is_empty()
+        }
+        RendeBasicOption::ThunderSlash => {
+            can_use_slash_in_play_phase(state, seat)
+                && !rende_slash_eligible_targets(state, seat, CardKind::ThunderSlash).is_empty()
+        }
+        RendeBasicOption::Peach => p.hp < p.max_hp,
+        RendeBasicOption::Alcohol => p.alcohol_used_in_play < 1 && !p.drunk,
+        RendeBasicOption::Pass => true,
     }
-    if p.hp < p.max_hp {
-        mask |= 1u8 << RENDE_OPT_PEACH;
-    }
-    if p.alcohol_used_in_play < 1 && !p.drunk {
-        mask |= 1u8 << RENDE_OPT_ALCOHOL;
-    }
-    mask
+}
+
+fn rende_has_any_legal_basic(state: &GameState, seat: Seat) -> bool {
+    RendeBasicOption::ALL_PLAYABLE
+        .iter()
+        .any(|&opt| rende_option_is_legal(state, seat, opt))
 }
 
 fn rende_slash_eligible_targets(
@@ -539,12 +637,10 @@ fn rende_apply_active<S: EventSink>(
     if should_offer_virtual {
         push_skill_action(
             state,
-            SkillActionFrame {
-                skill_id: SkillId::Rende,
-                owner: actor,
-                stage: RENDE_CHOOSE_BASIC,
-                ..SkillActionFrame::default()
-            },
+            SkillActionFrame::new(
+                actor,
+                SkillActionState::ShuCombat(ShuCombatSkillState::RendeChooseBasic),
+            ),
         );
     }
     // Push card moves in chunks of at most MOVE_BATCH_MAX_CARDS (reverse chunk order for LIFO).
@@ -611,188 +707,186 @@ fn rende_enumerate_actions(state: &GameState, seat: Seat, out: &mut Vec<Action>)
     }
 }
 
-fn rende_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    match frame.stage {
-        RENDE_CHOOSE_BASIC => {
-            let p = &state.players[frame.owner.index()];
-            if !p.alive || p.rende_virtual_used || rende_legal_basic_mask(state, frame.owner) == 0 {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        RENDE_SELECT_SLASH_TARGET => {
-            let p = &state.players[frame.owner.index()];
-            let Some(kind) = rende_option_to_slash_kind(frame.aux[0]) else {
-                state.stack.pop();
-                return false;
-            };
-            if !p.alive
-                || p.rende_virtual_used
-                || !can_use_slash_in_play_phase(state, frame.owner)
-                || rende_slash_eligible_targets(state, frame.owner, kind).is_empty()
-            {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
+fn rende_step_choose_basic(state: &mut GameState, owner: Seat) -> bool {
+    let p = &state.players[owner.index()];
+    if !p.alive || p.rende_virtual_used || !rende_has_any_legal_basic(state, owner) {
+        state.stack.pop();
+        return false;
     }
+    state.open_decision(owner);
+    true
 }
 
-fn rende_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    match frame.stage {
-        RENDE_CHOOSE_BASIC => {
-            let mask = rende_legal_basic_mask(state, frame.owner);
-            let mut options = Vec::with_capacity(6);
-            for (idx, key) in [
-                (RENDE_OPT_SLASH, "slash"),
-                (RENDE_OPT_FIRE_SLASH, "fire_slash"),
-                (RENDE_OPT_THUNDER_SLASH, "thunder_slash"),
-                (RENDE_OPT_PEACH, "peach"),
-                (RENDE_OPT_ALCOHOL, "alcohol"),
-            ] {
-                if (mask & (1u8 << idx)) != 0 {
-                    options.push(PromptOption {
-                        index: idx,
-                        key: key.to_owned(),
-                    });
-                }
-            }
+fn rende_step_select_slash_target(
+    state: &mut GameState,
+    owner: Seat,
+    slash_kind: CardKind,
+) -> bool {
+    let p = &state.players[owner.index()];
+    if !p.alive
+        || p.rende_virtual_used
+        || !can_use_slash_in_play_phase(state, owner)
+        || rende_slash_eligible_targets(state, owner, slash_kind).is_empty()
+    {
+        state.stack.pop();
+        return false;
+    }
+    state.open_decision(owner);
+    true
+}
+
+fn rende_prompt_choose_basic(state: &GameState, owner: Seat) -> PromptKind {
+    let mut options = Vec::with_capacity(6);
+    for opt in RendeBasicOption::ALL_PLAYABLE {
+        if rende_option_is_legal(state, owner, opt) {
             options.push(PromptOption {
-                index: RENDE_OPT_PASS,
-                key: "pass".to_owned(),
+                index: opt.option_index(),
+                key: opt.key().to_owned(),
             });
-            Some(PromptKind::ChooseOption {
-                reason: ChooseOptionReason::RendeVirtualBasic,
-                options,
-            })
         }
-        RENDE_SELECT_SLASH_TARGET => {
-            let kind = rende_option_to_slash_kind(frame.aux[0])?;
-            let play = CardPlay::from_virtual(kind, &[], Some(SkillId::Rende));
-            let eligible = rende_slash_eligible_targets(state, frame.owner, kind);
-            let max_count = (equip::slash_max_targets(state, frame.owner, &play) as u8)
-                .min(eligible.len() as u8);
-            Some(PromptKind::SelectTargets {
-                min_count: 1,
-                max_count,
-                allow_pass: true,
-                eligible_targets: eligible.as_slice().to_vec(),
-                reason: SelectTargetsReason::SkillTarget,
-            })
-        }
-        _ => None,
+    }
+    options.push(PromptOption {
+        index: RendeBasicOption::Pass.option_index(),
+        key: RendeBasicOption::Pass.key().to_owned(),
+    });
+    PromptKind::ChooseOption {
+        reason: ChooseOptionReason::RendeVirtualBasic,
+        options,
     }
 }
 
-fn rende_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match frame.stage {
-        RENDE_CHOOSE_BASIC => Some("ChooseOption"),
-        RENDE_SELECT_SLASH_TARGET => Some("SelectTargets"),
-        _ => None,
-    }
-}
-
-fn rende_validate(
+fn rende_prompt_select_slash_target(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    slash_kind: CardKind,
+) -> PromptKind {
+    let play = CardPlay::from_virtual(slash_kind, &[], Some(SkillId::Rende));
+    let eligible = rende_slash_eligible_targets(state, owner, slash_kind);
+    let max_count = (equip::slash_max_targets(state, owner, &play) as u8).min(eligible.len() as u8);
+    PromptKind::SelectTargets {
+        min_count: 1,
+        max_count,
+        allow_pass: true,
+        eligible_targets: eligible.as_slice().to_vec(),
+        reason: SelectTargetsReason::SkillTarget,
+    }
+}
+
+fn rende_validate_choose_basic(
+    state: &GameState,
+    owner: Seat,
     action: &Action,
 ) -> Result<(), ActionError> {
-    match frame.stage {
-        RENDE_CHOOSE_BASIC => match action {
-            Action::SelectOption { option_index } => {
-                let mask = rende_legal_basic_mask(state, frame.owner);
-                if *option_index == RENDE_OPT_PASS
-                    || (*option_index < RENDE_OPT_PASS && (mask & (1u8 << *option_index)) != 0)
-                {
-                    Ok(())
-                } else {
-                    Err(ActionError::InvalidOptionIndex(*option_index))
-                }
-            }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
-        RENDE_SELECT_SLASH_TARGET => {
-            let Some(kind) = rende_option_to_slash_kind(frame.aux[0]) else {
-                return Err(ActionError::NoActivePrompt);
-            };
-            let play = CardPlay::from_virtual(kind, &[], Some(SkillId::Rende));
-            match action {
-                Action::Pass => Ok(()),
-                Action::ConfirmTargets { targets } => {
-                    validate_slash_targets(state, frame.owner, &play, targets)
-                }
-                _ => Err(ActionError::WrongActionForPrompt),
+    match action {
+        Action::SelectOption { option_index } => {
+            if let Some(opt) = RendeBasicOption::from_option_index(*option_index)
+                && rende_option_is_legal(state, owner, opt)
+            {
+                Ok(())
+            } else {
+                Err(ActionError::InvalidOptionIndex(*option_index))
             }
         }
-        _ => Err(ActionError::NoActivePrompt),
+        _ => Err(ActionError::WrongActionForPrompt),
     }
 }
 
-fn rende_apply<S: EventSink>(
+fn rende_validate_select_slash_target(
+    state: &GameState,
+    owner: Seat,
+    slash_kind: CardKind,
+    action: &Action,
+) -> Result<(), ActionError> {
+    let play = CardPlay::from_virtual(slash_kind, &[], Some(SkillId::Rende));
+    match action {
+        Action::Pass => Ok(()),
+        Action::ConfirmTargets { targets } => validate_slash_targets(state, owner, &play, targets),
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+fn rende_apply_choose_basic<S: EventSink>(
     state: &mut GameState,
-    mut frame: SkillActionFrame,
+    owner: Seat,
     action: Action,
     sink: &mut S,
 ) {
-    match frame.stage {
-        RENDE_CHOOSE_BASIC => {
-            if let Action::SelectOption { option_index } = action {
-                match option_index {
-                    RENDE_OPT_SLASH | RENDE_OPT_FIRE_SLASH | RENDE_OPT_THUNDER_SLASH => {
-                        frame.stage = RENDE_SELECT_SLASH_TARGET;
-                        frame.aux[0] = option_index;
-                        push_skill_action(state, frame);
-                    }
-                    RENDE_OPT_PEACH => {
-                        state.players[frame.owner.index()].rende_virtual_used = true;
-                        let play =
-                            CardPlay::from_virtual(CardKind::Peach, &[], Some(SkillId::Rende));
-                        combat::apply_play_phase_basic_self_card(state, frame.owner, play, sink);
-                    }
-                    RENDE_OPT_ALCOHOL => {
-                        state.players[frame.owner.index()].rende_virtual_used = true;
-                        let play =
-                            CardPlay::from_virtual(CardKind::Alcohol, &[], Some(SkillId::Rende));
-                        combat::apply_play_phase_basic_self_card(state, frame.owner, play, sink);
-                    }
-                    _ => {
-                        // Declined -> keep `rende_virtual_used = false` so a subsequent Rende can still trigger.
-                    }
-                }
+    if let Action::SelectOption { option_index } = action
+        && let Some(opt) = RendeBasicOption::from_option_index(option_index)
+    {
+        match opt {
+            RendeBasicOption::Slash => {
+                push_skill_action(
+                    state,
+                    SkillActionFrame::new(
+                        owner,
+                        SkillActionState::ShuCombat(ShuCombatSkillState::RendeSelectSlashTarget {
+                            slash_kind: CardKind::Slash,
+                        }),
+                    ),
+                );
+            }
+            RendeBasicOption::FireSlash => {
+                push_skill_action(
+                    state,
+                    SkillActionFrame::new(
+                        owner,
+                        SkillActionState::ShuCombat(ShuCombatSkillState::RendeSelectSlashTarget {
+                            slash_kind: CardKind::FireSlash,
+                        }),
+                    ),
+                );
+            }
+            RendeBasicOption::ThunderSlash => {
+                push_skill_action(
+                    state,
+                    SkillActionFrame::new(
+                        owner,
+                        SkillActionState::ShuCombat(ShuCombatSkillState::RendeSelectSlashTarget {
+                            slash_kind: CardKind::ThunderSlash,
+                        }),
+                    ),
+                );
+            }
+            RendeBasicOption::Peach => {
+                state.players[owner.index()].rende_virtual_used = true;
+                let play = CardPlay::from_virtual(CardKind::Peach, &[], Some(SkillId::Rende));
+                combat::apply_play_phase_basic_self_card(state, owner, play, sink);
+            }
+            RendeBasicOption::Alcohol => {
+                state.players[owner.index()].rende_virtual_used = true;
+                let play = CardPlay::from_virtual(CardKind::Alcohol, &[], Some(SkillId::Rende));
+                combat::apply_play_phase_basic_self_card(state, owner, play, sink);
+            }
+            RendeBasicOption::Pass => {
+                // Declined -> keep `rende_virtual_used = false` so a subsequent Rende can still trigger.
             }
         }
-        RENDE_SELECT_SLASH_TARGET => {
-            if let (Some(kind), Action::ConfirmTargets { targets }) =
-                (rende_option_to_slash_kind(frame.aux[0]), action)
-                && !targets.is_empty()
-            {
-                state.players[frame.owner.index()].rende_virtual_used = true;
-                state.players[frame.owner.index()].slash_used_in_play = state.players
-                    [frame.owner.index()]
-                .slash_used_in_play
-                .saturating_add(1);
-                let play = CardPlay::from_virtual(kind, &[], Some(SkillId::Rende));
-                combat::push_slash(state, frame.owner, play, &targets, false, false, 1, sink);
-            }
-        }
-        _ => {}
+    }
+}
+
+fn rende_apply_select_slash_target<S: EventSink>(
+    state: &mut GameState,
+    owner: Seat,
+    slash_kind: CardKind,
+    action: Action,
+    sink: &mut S,
+) {
+    if let Action::ConfirmTargets { targets } = action
+        && !targets.is_empty()
+    {
+        state.players[owner.index()].rende_virtual_used = true;
+        state.players[owner.index()].slash_used_in_play = state.players[owner.index()]
+            .slash_used_in_play
+            .saturating_add(1);
+        let play = CardPlay::from_virtual(slash_kind, &[], Some(SkillId::Rende));
+        combat::push_slash(state, owner, play, &targets, false, false, 1, sink);
     }
 }
 
 // =============================================================================
 // 界关羽: 【义绝】(`Yijue`)
 // =============================================================================
-
-const YIJUE_AWAIT_SHOW: u8 = 0;
-const YIJUE_CHECK_HEAL: u8 = 1;
 
 fn yijue_validate_active(
     state: &GameState,
@@ -855,13 +949,10 @@ fn yijue_apply_active<S: EventSink>(
     });
     push_skill_action(
         state,
-        SkillActionFrame {
-            skill_id: SkillId::Yijue,
-            owner: actor,
-            stage: YIJUE_AWAIT_SHOW,
-            target: Some(target),
-            ..SkillActionFrame::default()
-        },
+        SkillActionFrame::new(
+            actor,
+            SkillActionState::ShuCombat(ShuCombatSkillState::YijueAwaitShow { target }),
+        ),
     );
     push_move_cards(
         state,
@@ -904,185 +995,156 @@ fn yijue_enumerate_actions(state: &GameState, seat: Seat, out: &mut Vec<Action>)
     }
 }
 
-fn yijue_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    match frame.stage {
-        YIJUE_AWAIT_SHOW => {
-            let Some(target) = frame.target else {
-                state.stack.pop();
-                return false;
-            };
-            if !state.players[frame.owner.index()].alive
-                || !state.players[target.index()].alive
-                || state.zones.hand(target).is_empty()
-            {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(target);
-            true
-        }
-        YIJUE_CHECK_HEAL => {
-            let Some(target) = frame.target else {
-                state.stack.pop();
-                return false;
-            };
-            let tp = &state.players[target.index()];
-            if !state.players[frame.owner.index()].alive || !tp.alive || tp.hp >= tp.max_hp {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
+fn yijue_step_await_show(state: &mut GameState, owner: Seat, target: Seat) -> bool {
+    if !state.players[owner.index()].alive
+        || !state.players[target.index()].alive
+        || state.zones.hand(target).is_empty()
+    {
+        state.stack.pop();
+        return false;
+    }
+    state.open_decision(target);
+    true
+}
+
+fn yijue_step_check_heal(state: &mut GameState, owner: Seat, target: Seat) -> bool {
+    let tp = &state.players[target.index()];
+    if !state.players[owner.index()].alive || !tp.alive || tp.hp >= tp.max_hp {
+        state.stack.pop();
+        return false;
+    }
+    state.open_decision(owner);
+    true
+}
+
+fn yijue_prompt_await_show(state: &GameState, target: Seat) -> PromptKind {
+    PromptKind::SelectCards {
+        min_count: 1,
+        max_count: 1,
+        allow_pass: false,
+        selectable_cards: state.zones.hand(target).to_vec(),
+        reason: SelectCardsReason::YijueShow,
+        is_combinatorial: false,
     }
 }
 
-fn yijue_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    match frame.stage {
-        YIJUE_AWAIT_SHOW => {
-            let target = frame.target?;
-            Some(PromptKind::SelectCards {
-                min_count: 1,
-                max_count: 1,
-                allow_pass: false,
-                selectable_cards: state.zones.hand(target).to_vec(),
-                reason: SelectCardsReason::YijueShow,
-                is_combinatorial: false,
-            })
-        }
-        YIJUE_CHECK_HEAL => Some(PromptKind::ChooseOption {
-            reason: ChooseOptionReason::YijueHeal,
-            options: vec![
-                PromptOption {
-                    index: 0,
-                    key: "heal_target".to_owned(),
-                },
-                PromptOption {
-                    index: 1,
-                    key: "decline".to_owned(),
-                },
-            ],
-        }),
-        _ => None,
+fn yijue_prompt_check_heal() -> PromptKind {
+    PromptKind::ChooseOption {
+        reason: ChooseOptionReason::YijueHeal,
+        options: vec![
+            PromptOption {
+                index: 0,
+                key: "heal_target".to_owned(),
+            },
+            PromptOption {
+                index: 1,
+                key: "decline".to_owned(),
+            },
+        ],
     }
 }
 
-fn yijue_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match frame.stage {
-        YIJUE_AWAIT_SHOW => Some("SelectCards"),
-        YIJUE_CHECK_HEAL => Some("ChooseOption"),
-        _ => None,
-    }
-}
-
-fn yijue_validate(
+fn yijue_validate_await_show(
     state: &GameState,
-    frame: &SkillActionFrame,
+    target: Seat,
     action: &Action,
 ) -> Result<(), ActionError> {
-    match frame.stage {
-        YIJUE_AWAIT_SHOW => {
-            let Some(target) = frame.target else {
-                return Err(ActionError::NoActivePrompt);
-            };
-            match action {
-                Action::Pass => Err(ActionError::PassNotAllowed),
-                Action::ConfirmCards { cards } => {
-                    if cards.len() != 1 {
-                        return Err(ActionError::CardCountOutOfRange {
-                            min: 1,
-                            max: 1,
-                            actual: cards.len() as u8,
-                        });
-                    }
-                    if state.zones.zone_of(cards[0]) != Zone::Hand(target) {
-                        return Err(ActionError::InvalidCardSelection(format!(
-                            "Yijue show requires a card in {target:?}'s hand"
-                        )));
-                    }
-                    Ok(())
-                }
-                _ => Err(ActionError::WrongActionForPrompt),
+    match action {
+        Action::Pass => Err(ActionError::PassNotAllowed),
+        Action::ConfirmCards { cards } => {
+            if cards.len() != 1 {
+                return Err(ActionError::CardCountOutOfRange {
+                    min: 1,
+                    max: 1,
+                    actual: cards.len() as u8,
+                });
             }
+            if state.zones.zone_of(cards[0]) != Zone::Hand(target) {
+                return Err(ActionError::InvalidCardSelection(format!(
+                    "Yijue show requires a card in {target:?}'s hand"
+                )));
+            }
+            Ok(())
         }
-        YIJUE_CHECK_HEAL => match action {
-            Action::SelectOption { option_index } if *option_index < 2 => Ok(()),
-            Action::SelectOption { option_index } => {
-                Err(ActionError::InvalidOptionIndex(*option_index))
-            }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
-        _ => Err(ActionError::NoActivePrompt),
+        _ => Err(ActionError::WrongActionForPrompt),
     }
 }
 
-fn yijue_apply<S: EventSink>(
+fn yijue_validate_check_heal(action: &Action) -> Result<(), ActionError> {
+    match action {
+        Action::SelectOption { option_index } if *option_index < 2 => Ok(()),
+        Action::SelectOption { option_index } => {
+            Err(ActionError::InvalidOptionIndex(*option_index))
+        }
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+fn yijue_apply_await_show<S: EventSink>(
     state: &mut GameState,
-    mut frame: SkillActionFrame,
+    owner: Seat,
+    target: Seat,
     action: Action,
     sink: &mut S,
 ) {
-    match frame.stage {
-        YIJUE_AWAIT_SHOW => {
-            if let (Some(target), Action::ConfirmCards { cards }) = (frame.target, action)
-                && let Some(&shown) = cards.first()
-            {
-                let def = card_def(shown);
-                sink.emit(GameEvent::CardShown {
-                    seat: target,
-                    card_id: shown,
-                    suit: def.suit,
-                    rank: def.rank,
-                });
-                match def.suit.color() {
-                    CardColor::Black => {
-                        let tp = &mut state.players[target.index()];
-                        tp.skills_sealed_until_turn_end = true;
-                        tp.hand_cards_banned_until_turn_end = true;
-                        tp.yijue_heart_slash_from_mask |= 1u8 << frame.owner.0;
-                    }
-                    CardColor::Red => {
-                        frame.stage = YIJUE_CHECK_HEAL;
-                        frame.card = Some(shown);
-                        push_skill_action(state, frame);
-                        push_move_cards(
-                            state,
-                            &[(shown, Zone::Hand(frame.owner), None)],
-                            MoveReason::Obtain,
-                            Some(frame.owner),
-                        );
-                    }
-                    CardColor::Colorless => {}
-                }
-            }
-        }
-        YIJUE_CHECK_HEAL => {
-            if let (Some(target), Action::SelectOption { option_index: 0 }) = (frame.target, action)
-            {
+    if let Action::ConfirmCards { cards } = action
+        && let Some(&shown) = cards.first()
+    {
+        let def = card_def(shown);
+        sink.emit(GameEvent::CardShown {
+            seat: target,
+            card_id: shown,
+            suit: def.suit,
+            rank: def.rank,
+        });
+        match def.suit.color() {
+            CardColor::Black => {
                 let tp = &mut state.players[target.index()];
-                if tp.alive && tp.hp < tp.max_hp {
-                    tp.hp += 1;
-                    sink.emit(GameEvent::HpRecovered {
-                        seat: target,
-                        amount: 1,
-                    });
-                }
+                tp.skills_sealed_until_turn_end = true;
+                tp.hand_cards_banned_until_turn_end = true;
+                tp.yijue_heart_slash_from_mask |= 1u8 << owner.0;
             }
+            CardColor::Red => {
+                push_skill_action(
+                    state,
+                    SkillActionFrame::new(
+                        owner,
+                        SkillActionState::ShuCombat(ShuCombatSkillState::YijueCheckHeal { target }),
+                    ),
+                );
+                push_move_cards(
+                    state,
+                    &[(shown, Zone::Hand(owner), None)],
+                    MoveReason::Obtain,
+                    Some(owner),
+                );
+            }
+            CardColor::Colorless => {}
         }
-        _ => {}
+    }
+}
+
+fn yijue_apply_check_heal<S: EventSink>(
+    state: &mut GameState,
+    target: Seat,
+    action: Action,
+    sink: &mut S,
+) {
+    if let Action::SelectOption { option_index: 0 } = action {
+        let tp = &mut state.players[target.index()];
+        if tp.alive && tp.hp < tp.max_hp {
+            tp.hp += 1;
+            sink.emit(GameEvent::HpRecovered {
+                seat: target,
+                amount: 1,
+            });
+        }
     }
 }
 
 // =============================================================================
 // 界赵云: 【涯角】(`Yajiao`)
 // =============================================================================
-
-const YAJIAO_SAME_GIVE: u8 = 0;
-const YAJIAO_DIFF_CHOICE: u8 = 1;
 
 #[inline]
 const fn yajiao_category_group(kind: CardKind) -> u8 {
@@ -1157,19 +1219,14 @@ fn yajiao_execute_trigger<S: EventSink>(
         rank: def.rank,
     });
     let same_category = yajiao_category_group(played_kind) == yajiao_category_group(def.kind);
+    let yajiao_state = if same_category {
+        ShuCombatSkillState::YajiaoSameGive { card: top_card }
+    } else {
+        ShuCombatSkillState::YajiaoDiffChoice { card: top_card }
+    };
     push_skill_action(
         state,
-        SkillActionFrame {
-            skill_id: SkillId::Yajiao,
-            owner: seat,
-            stage: if same_category {
-                YAJIAO_SAME_GIVE
-            } else {
-                YAJIAO_DIFF_CHOICE
-            },
-            card: Some(top_card),
-            ..SkillActionFrame::default()
-        },
+        SkillActionFrame::new(seat, SkillActionState::ShuCombat(yajiao_state)),
     );
     push_move_cards(
         state,
@@ -1179,182 +1236,136 @@ fn yajiao_execute_trigger<S: EventSink>(
     );
 }
 
-fn yajiao_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    let Some(card_id) = frame.card else {
-        state.stack.pop();
-        return false;
-    };
+fn yajiao_step_same_give(state: &mut GameState, owner: Seat, card_id: CardId) -> bool {
     if state.zones.zone_of(card_id) != Zone::ProcessingZone {
         state.stack.pop();
         return false;
     }
-    if !state.players[frame.owner.index()].alive {
+    if !state.players[owner.index()].alive || yajiao_eligible_targets(state, owner).is_empty() {
         state.stack.pop();
-        return_yajiao_card_to_draw_top(state, card_id, Some(frame.owner));
+        return_yajiao_card_to_draw_top(state, card_id, Some(owner));
         return false;
     }
-    match frame.stage {
-        YAJIAO_SAME_GIVE => {
-            if yajiao_eligible_targets(state, frame.owner).is_empty() {
-                state.stack.pop();
-                return_yajiao_card_to_draw_top(state, card_id, Some(frame.owner));
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        YAJIAO_DIFF_CHOICE => {
-            state.open_decision(frame.owner);
-            true
-        }
-        _ => {
-            state.stack.pop();
-            return_yajiao_card_to_draw_top(state, card_id, Some(frame.owner));
-            false
-        }
+    state.open_decision(owner);
+    true
+}
+
+fn yajiao_step_diff_choice(state: &mut GameState, owner: Seat, card_id: CardId) -> bool {
+    if state.zones.zone_of(card_id) != Zone::ProcessingZone {
+        state.stack.pop();
+        return false;
+    }
+    if !state.players[owner.index()].alive {
+        state.stack.pop();
+        return_yajiao_card_to_draw_top(state, card_id, Some(owner));
+        return false;
+    }
+    state.open_decision(owner);
+    true
+}
+
+fn yajiao_prompt_same_give(state: &GameState, owner: Seat) -> PromptKind {
+    PromptKind::SelectTargets {
+        min_count: 1,
+        max_count: 1,
+        allow_pass: true,
+        eligible_targets: yajiao_eligible_targets(state, owner).as_slice().to_vec(),
+        reason: SelectTargetsReason::YajiaoGive,
     }
 }
 
-fn yajiao_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    match frame.stage {
-        YAJIAO_SAME_GIVE => Some(PromptKind::SelectTargets {
-            min_count: 1,
-            max_count: 1,
-            allow_pass: true,
-            eligible_targets: yajiao_eligible_targets(state, frame.owner)
-                .as_slice()
-                .to_vec(),
-            reason: SelectTargetsReason::YajiaoGive,
-        }),
-        YAJIAO_DIFF_CHOICE => Some(PromptKind::ChooseOption {
-            reason: ChooseOptionReason::YajiaoDiscard,
-            options: vec![
-                PromptOption {
-                    index: 0,
-                    key: "discard".to_owned(),
-                },
-                PromptOption {
-                    index: 1,
-                    key: "keep_on_top".to_owned(),
-                },
-            ],
-        }),
-        _ => None,
+fn yajiao_prompt_diff_choice() -> PromptKind {
+    PromptKind::ChooseOption {
+        reason: ChooseOptionReason::YajiaoDiscard,
+        options: vec![
+            PromptOption {
+                index: 0,
+                key: "discard".to_owned(),
+            },
+            PromptOption {
+                index: 1,
+                key: "keep_on_top".to_owned(),
+            },
+        ],
     }
 }
 
-fn yajiao_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match frame.stage {
-        YAJIAO_SAME_GIVE => Some("SelectTargets"),
-        YAJIAO_DIFF_CHOICE => Some("ChooseOption"),
-        _ => None,
-    }
-}
-
-fn yajiao_validate(
+fn yajiao_validate_same_give(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
     action: &Action,
 ) -> Result<(), ActionError> {
-    match frame.stage {
-        YAJIAO_SAME_GIVE => match action {
-            Action::Pass => Ok(()),
-            Action::ConfirmTargets { targets } => {
-                if targets.len() != 1 {
-                    return Err(ActionError::InvalidTargetSelection(
-                        "Yajiao requires exactly 1 target in attack range".into(),
-                    ));
-                }
-                let t = targets[0];
-                if !in_attack_range(state, frame.owner, t) {
-                    return Err(ActionError::InvalidTargetSelection(format!(
-                        "{t:?} is not in {:?}'s attack range for Yajiao",
-                        frame.owner
-                    )));
-                }
-                Ok(())
+    match action {
+        Action::Pass => Ok(()),
+        Action::ConfirmTargets { targets } => {
+            if targets.len() != 1 {
+                return Err(ActionError::InvalidTargetSelection(
+                    "Yajiao requires exactly 1 target in attack range".into(),
+                ));
             }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
-        YAJIAO_DIFF_CHOICE => match action {
-            Action::SelectOption { option_index } if *option_index < 2 => Ok(()),
-            Action::SelectOption { option_index } => {
-                Err(ActionError::InvalidOptionIndex(*option_index))
+            let t = targets[0];
+            if !in_attack_range(state, owner, t) {
+                return Err(ActionError::InvalidTargetSelection(format!(
+                    "{t:?} is not in {owner:?}'s attack range for Yajiao"
+                )));
             }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
-        _ => Err(ActionError::NoActivePrompt),
+            Ok(())
+        }
+        _ => Err(ActionError::WrongActionForPrompt),
     }
 }
 
-fn yajiao_apply(state: &mut GameState, frame: SkillActionFrame, action: Action) {
-    let Some(card_id) = frame.card else {
-        return;
-    };
-    match frame.stage {
-        YAJIAO_SAME_GIVE => match action {
-            Action::ConfirmTargets { targets } => {
-                if let Some(&target) = targets.first()
-                    && state.zones.zone_of(card_id) == Zone::ProcessingZone
-                {
-                    push_move_cards(
-                        state,
-                        &[(card_id, Zone::Hand(target), None)],
-                        MoveReason::Obtain,
-                        Some(frame.owner),
-                    );
-                }
+fn yajiao_validate_diff_choice(action: &Action) -> Result<(), ActionError> {
+    match action {
+        Action::SelectOption { option_index } if *option_index < 2 => Ok(()),
+        Action::SelectOption { option_index } => {
+            Err(ActionError::InvalidOptionIndex(*option_index))
+        }
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+fn yajiao_apply_same_give(state: &mut GameState, owner: Seat, card_id: CardId, action: Action) {
+    match action {
+        Action::ConfirmTargets { targets } => {
+            if let Some(&target) = targets.first()
+                && state.zones.zone_of(card_id) == Zone::ProcessingZone
+            {
+                push_move_cards(
+                    state,
+                    &[(card_id, Zone::Hand(target), None)],
+                    MoveReason::Obtain,
+                    Some(owner),
+                );
             }
-            _ => {
-                return_yajiao_card_to_draw_top(state, card_id, Some(frame.owner));
+        }
+        _ => {
+            return_yajiao_card_to_draw_top(state, card_id, Some(owner));
+        }
+    }
+}
+
+fn yajiao_apply_diff_choice(state: &mut GameState, owner: Seat, card_id: CardId, action: Action) {
+    match action {
+        Action::SelectOption { option_index: 0 } => {
+            if state.zones.zone_of(card_id) == Zone::ProcessingZone {
+                push_move_cards(
+                    state,
+                    &[(card_id, Zone::DiscardPile, None)],
+                    MoveReason::Discard,
+                    Some(owner),
+                );
             }
-        },
-        YAJIAO_DIFF_CHOICE => match action {
-            Action::SelectOption { option_index: 0 } => {
-                if state.zones.zone_of(card_id) == Zone::ProcessingZone {
-                    push_move_cards(
-                        state,
-                        &[(card_id, Zone::DiscardPile, None)],
-                        MoveReason::Discard,
-                        Some(frame.owner),
-                    );
-                }
-            }
-            _ => {
-                return_yajiao_card_to_draw_top(state, card_id, Some(frame.owner));
-            }
-        },
-        _ => {}
+        }
+        _ => {
+            return_yajiao_card_to_draw_top(state, card_id, Some(owner));
+        }
     }
 }
 
 // =============================================================================
 // 界马超: 【铁骑】(`Tieqi`)
 // =============================================================================
-
-const TIEQI_AWAIT_JUDGE: u8 = 0;
-const TIEQI_AWAIT_DISCARD: u8 = 1;
-const TIEQI_DONE: u8 = 2;
-
-#[inline]
-const fn suit_to_u8(suit: Suit) -> u8 {
-    match suit {
-        Suit::Spade => 0,
-        Suit::Heart => 1,
-        Suit::Club => 2,
-        Suit::Diamond => 3,
-    }
-}
-
-#[inline]
-const fn u8_to_suit(v: u8) -> Suit {
-    match v {
-        0 => Suit::Spade,
-        1 => Suit::Heart,
-        2 => Suit::Club,
-        _ => Suit::Diamond,
-    }
-}
 
 #[inline]
 fn is_tieqi_matching_card(state: &GameState, seat: Seat, suit: Suit, card_id: CardId) -> bool {
@@ -1414,79 +1425,55 @@ fn tieqi_execute_trigger(state: &mut GameState, seat: Seat, subject_frame_idx: O
     state.players[target.index()].skills_sealed_until_turn_end = true;
     push_skill_action(
         state,
-        SkillActionFrame {
-            skill_id: SkillId::Tieqi,
-            owner: seat,
-            stage: TIEQI_AWAIT_JUDGE,
-            target: Some(target),
-            subject_frame_idx,
-            ..SkillActionFrame::default()
-        },
+        SkillActionFrame::new(
+            seat,
+            SkillActionState::ShuCombat(ShuCombatSkillState::TieqiAwaitJudge {
+                target,
+                slash_frame_idx: subject_frame_idx,
+            }),
+        ),
     );
     push_judge(state, seat);
 }
 
-fn tieqi_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    match frame.stage {
-        TIEQI_AWAIT_DISCARD => {
-            let Some(target) = frame.target else {
-                state.stack.pop();
-                return false;
-            };
-            if !state.players[target.index()].alive {
-                state.stack.pop();
-                return false;
-            }
-            let suit = u8_to_suit(frame.aux[0]);
-            if !has_tieqi_matching_card(state, target, suit) {
-                if let Some(slash) = subject_slash_frame_mut(state, frame.subject_frame_idx) {
-                    slash.cannot_jink = true;
-                }
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(target);
-            true
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
+fn tieqi_step_await_discard(
+    state: &mut GameState,
+    target: Seat,
+    suit: Suit,
+    slash_frame_idx: Option<u8>,
+) -> bool {
+    if !state.players[target.index()].alive {
+        state.stack.pop();
+        return false;
     }
+    if !has_tieqi_matching_card(state, target, suit) {
+        if let Some(slash) = subject_slash_frame_mut(state, slash_frame_idx) {
+            slash.cannot_jink = true;
+        }
+        state.stack.pop();
+        return false;
+    }
+    state.open_decision(target);
+    true
 }
 
-fn tieqi_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    if frame.stage != TIEQI_AWAIT_DISCARD {
-        return None;
-    }
-    let target = frame.target?;
-    let suit = u8_to_suit(frame.aux[0]);
-    Some(PromptKind::SelectCards {
+fn tieqi_prompt(state: &GameState, target: Seat, suit: Suit) -> PromptKind {
+    PromptKind::SelectCards {
         min_count: 1,
         max_count: 1,
         allow_pass: true,
         selectable_cards: tieqi_matching_cards(state, target, suit),
         reason: SelectCardsReason::TieqiDiscard,
         is_combinatorial: false,
-    })
-}
-
-fn tieqi_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    (frame.stage == TIEQI_AWAIT_DISCARD).then_some("SelectCards")
+    }
 }
 
 fn tieqi_validate(
     state: &GameState,
-    frame: &SkillActionFrame,
+    target: Seat,
+    suit: Suit,
     action: &Action,
 ) -> Result<(), ActionError> {
-    if frame.stage != TIEQI_AWAIT_DISCARD {
-        return Err(ActionError::NoActivePrompt);
-    }
-    let Some(target) = frame.target else {
-        return Err(ActionError::NoActivePrompt);
-    };
-    let suit = u8_to_suit(frame.aux[0]);
     match action {
         Action::Pass => Ok(()),
         Action::ConfirmCards { cards } => {
@@ -1509,13 +1496,10 @@ fn tieqi_validate(
     }
 }
 
-fn tieqi_apply(state: &mut GameState, frame: SkillActionFrame, action: Action) {
-    if frame.stage != TIEQI_AWAIT_DISCARD {
-        return;
-    }
+fn tieqi_apply(state: &mut GameState, target: Seat, slash_frame_idx: Option<u8>, action: Action) {
     match action {
         Action::ConfirmCards { cards } => {
-            if let (Some(target), Some(&card_id)) = (frame.target, cards.first()) {
+            if let Some(&card_id) = cards.first() {
                 push_move_cards(
                     state,
                     &[(card_id, Zone::DiscardPile, None)],
@@ -1525,22 +1509,8 @@ fn tieqi_apply(state: &mut GameState, frame: SkillActionFrame, action: Action) {
             }
         }
         _ => {
-            if let Some(slash) = subject_slash_frame_mut(state, frame.subject_frame_idx) {
+            if let Some(slash) = subject_slash_frame_mut(state, slash_frame_idx) {
                 slash.cannot_jink = true;
-            }
-        }
-    }
-}
-
-fn tieqi_on_return(frame: &mut SkillActionFrame, ret: FrameReturn) {
-    if let FrameReturn::Judge(judge_res) = ret {
-        match judge_res {
-            Some(res) => {
-                frame.aux[0] = suit_to_u8(res.suit);
-                frame.stage = TIEQI_AWAIT_DISCARD;
-            }
-            None => {
-                frame.stage = TIEQI_DONE;
             }
         }
     }

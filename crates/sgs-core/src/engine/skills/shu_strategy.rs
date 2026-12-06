@@ -7,13 +7,16 @@
 use crate::deck::card_def;
 use crate::engine::movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
 use crate::engine::skills::{
-    mark_limited_skill_used, push_skill_action, subject_dying_frame, subject_frame,
-    subject_phase_frame,
+    mark_limited_skill_used, push_skill_action, replace_top_skill_action, subject_dying_frame,
+    subject_frame, subject_phase_frame,
 };
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{Action, ActionError, CardView, PromptKind, SelectCardsReason};
 use crate::skills::{SkillId, Timing};
-use crate::state::{Frame, GameState, MOVE_BATCH_MAX_CARDS, SkillActionFrame};
+use crate::state::{
+    Frame, GameState, MOVE_BATCH_MAX_CARDS, ShuStrategySkillState, SkillActionFrame,
+    SkillActionState,
+};
 use crate::types::{
     CardCategory, CardId, CardKind, CardMask, EquipSlot, FixedVec, MoveReason, Phase, Seat, Zone,
 };
@@ -61,95 +64,101 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
         (SkillId::Jizhi, Timing::CardUsing) => {
             push_skill_action(
                 state,
-                SkillActionFrame {
-                    skill_id: SkillId::Jizhi,
-                    owner: seat,
-                    stage: 0,
-                    ..SkillActionFrame::default()
-                },
+                SkillActionFrame::new(
+                    seat,
+                    SkillActionState::ShuStrategy(ShuStrategySkillState::JizhiDraw),
+                ),
             );
         }
         (SkillId::Niepan, Timing::Dying) => {
             mark_limited_skill_used(state, seat, SkillId::Niepan);
             push_skill_action(
                 state,
-                SkillActionFrame {
-                    skill_id: SkillId::Niepan,
-                    owner: seat,
-                    stage: 0,
-                    ..SkillActionFrame::default()
-                },
+                SkillActionFrame::new(
+                    seat,
+                    SkillActionState::ShuStrategy(ShuStrategySkillState::NiepanDiscardAll),
+                ),
             );
         }
         _ => {}
     }
 }
 
-pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, sink: &mut S) -> bool {
-    let Some(&top) = state.stack.last() else {
-        return false;
-    };
-    let Frame::SkillAction(frame) = top.frame else {
-        return false;
-    };
-    match frame.skill_id {
-        SkillId::Guanxing => guanxing_step(state, frame),
-        SkillId::Jizhi => jizhi_step(state, frame, sink),
-        SkillId::Niepan => niepan_step(state, frame, sink),
-        _ => {
-            state.stack.pop();
-            false
+pub(crate) fn step_skill_action<S: EventSink>(
+    state: &mut GameState,
+    owner: Seat,
+    skill_state: ShuStrategySkillState,
+    sink: &mut S,
+) -> bool {
+    match skill_state {
+        ShuStrategySkillState::Guanxing { pool } => guanxing_step(state, owner, &pool),
+        ShuStrategySkillState::JizhiDraw => jizhi_step_draw(state, owner, sink),
+        ShuStrategySkillState::JizhiAwaitDiscard { card } => {
+            jizhi_step_await_discard(state, owner, card)
         }
+        ShuStrategySkillState::NiepanDiscardAll => niepan_step_discard_all(state, owner),
+        ShuStrategySkillState::NiepanResetAndDraw => niepan_step_reset_and_draw(state, owner, sink),
+        ShuStrategySkillState::NiepanHeal => niepan_step_heal(state, owner, sink),
     }
 }
 
-pub(crate) fn skill_action_prompt(
-    _state: &GameState,
-    frame: &SkillActionFrame,
-) -> Option<PromptKind> {
-    match frame.skill_id {
-        SkillId::Guanxing => guanxing_prompt(frame),
-        SkillId::Jizhi => jizhi_prompt(frame),
-        _ => None,
+pub(crate) fn skill_action_prompt(skill_state: &ShuStrategySkillState) -> Option<PromptKind> {
+    match skill_state {
+        ShuStrategySkillState::Guanxing { pool } => guanxing_prompt(pool),
+        ShuStrategySkillState::JizhiAwaitDiscard { card } => Some(jizhi_prompt(*card)),
+        ShuStrategySkillState::JizhiDraw
+        | ShuStrategySkillState::NiepanDiscardAll
+        | ShuStrategySkillState::NiepanResetAndDraw
+        | ShuStrategySkillState::NiepanHeal => None,
     }
 }
 
-pub(crate) fn skill_action_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match frame.skill_id {
-        SkillId::Guanxing => Some("GuanxingArrange"),
-        SkillId::Jizhi if frame.stage == 1 => Some("SelectCards"),
-        _ => None,
+pub(crate) fn skill_action_prompt_label(
+    skill_state: &ShuStrategySkillState,
+) -> Option<&'static str> {
+    match skill_state {
+        ShuStrategySkillState::Guanxing { .. } => Some("GuanxingArrange"),
+        ShuStrategySkillState::JizhiAwaitDiscard { .. } => Some("SelectCards"),
+        ShuStrategySkillState::JizhiDraw
+        | ShuStrategySkillState::NiepanDiscardAll
+        | ShuStrategySkillState::NiepanResetAndDraw
+        | ShuStrategySkillState::NiepanHeal => None,
     }
 }
 
 pub(crate) fn validate_skill_action(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    skill_state: &ShuStrategySkillState,
     action: &Action,
 ) -> Result<(), ActionError> {
-    match frame.skill_id {
-        SkillId::Guanxing => guanxing_validate(frame, action),
-        SkillId::Jizhi => jizhi_validate(state, frame, action),
-        _ => Err(ActionError::NoActivePrompt),
+    match skill_state {
+        ShuStrategySkillState::Guanxing { pool } => guanxing_validate(pool, action),
+        ShuStrategySkillState::JizhiAwaitDiscard { card } => {
+            jizhi_validate(state, owner, *card, action)
+        }
+        ShuStrategySkillState::JizhiDraw
+        | ShuStrategySkillState::NiepanDiscardAll
+        | ShuStrategySkillState::NiepanResetAndDraw
+        | ShuStrategySkillState::NiepanHeal => Err(ActionError::NoActivePrompt),
     }
 }
 
 pub(crate) fn apply_skill_action<S: EventSink>(
     state: &mut GameState,
-    _actor: Seat,
+    owner: Seat,
+    skill_state: ShuStrategySkillState,
     action: Action,
     sink: &mut S,
 ) {
-    let Some(entry) = state.stack.pop() else {
-        return;
-    };
-    let Frame::SkillAction(frame) = entry.frame else {
-        return;
-    };
-    match frame.skill_id {
-        SkillId::Guanxing => guanxing_apply(state, frame, action),
-        SkillId::Jizhi => jizhi_apply(state, frame, action, sink),
-        _ => {}
+    state.stack.pop();
+    match skill_state {
+        ShuStrategySkillState::Guanxing { pool } => guanxing_apply(state, &pool, action),
+        ShuStrategySkillState::JizhiAwaitDiscard { .. } => jizhi_apply(state, owner, action, sink),
+        ShuStrategySkillState::JizhiDraw
+        | ShuStrategySkillState::NiepanDiscardAll
+        | ShuStrategySkillState::NiepanResetAndDraw
+        | ShuStrategySkillState::NiepanHeal => {}
     }
 }
 
@@ -172,40 +181,32 @@ fn guanxing_execute_trigger<S: EventSink>(state: &mut GameState, seat: Seat, sin
     }
     push_skill_action(
         state,
-        SkillActionFrame {
-            skill_id: SkillId::Guanxing,
-            owner: seat,
-            stage: 0,
-            pool,
-            ..SkillActionFrame::default()
-        },
+        SkillActionFrame::new(
+            seat,
+            SkillActionState::ShuStrategy(ShuStrategySkillState::Guanxing { pool }),
+        ),
     );
 }
 
-fn guanxing_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    if !state.players[frame.owner.index()].alive || frame.pool.is_empty() {
+fn guanxing_step(state: &mut GameState, owner: Seat, pool: &FixedVec<CardId, 8>) -> bool {
+    if !state.players[owner.index()].alive || pool.is_empty() {
         state.stack.pop();
         return false;
     }
-    state.open_decision(frame.owner);
+    state.open_decision(owner);
     true
 }
 
-fn guanxing_prompt(frame: &SkillActionFrame) -> Option<PromptKind> {
+fn guanxing_prompt(pool: &FixedVec<CardId, 8>) -> Option<PromptKind> {
     Some(PromptKind::GuanxingArrange {
-        cards: frame
-            .pool
-            .iter()
-            .copied()
-            .map(CardView::from_card_id)
-            .collect(),
+        cards: pool.iter().copied().map(CardView::from_card_id).collect(),
     })
 }
 
-fn guanxing_validate(frame: &SkillActionFrame, action: &Action) -> Result<(), ActionError> {
+fn guanxing_validate(pool: &FixedVec<CardId, 8>, action: &Action) -> Result<(), ActionError> {
     match action {
         Action::SubmitGuanxing { top, bottom } => {
-            if top.len() + bottom.len() != frame.pool.len() {
+            if top.len() + bottom.len() != pool.len() {
                 return Err(ActionError::InvalidCardSelection(
                     "guanxing card count mismatch".into(),
                 ));
@@ -215,7 +216,7 @@ fn guanxing_validate(frame: &SkillActionFrame, action: &Action) -> Result<(), Ac
                 if seen.contains(c) {
                     return Err(ActionError::DuplicateCard(c));
                 }
-                if !frame.pool.contains(&c) {
+                if !pool.contains(&c) {
                     return Err(ActionError::InvalidCardSelection(format!(
                         "card {c:?} is not in guanxing pool"
                     )));
@@ -228,9 +229,9 @@ fn guanxing_validate(frame: &SkillActionFrame, action: &Action) -> Result<(), Ac
     }
 }
 
-fn guanxing_apply(state: &mut GameState, frame: SkillActionFrame, action: Action) {
+fn guanxing_apply(state: &mut GameState, pool: &FixedVec<CardId, 8>, action: Action) {
     if let Action::SubmitGuanxing { top, bottom } = action {
-        for &c in frame.pool.iter() {
+        for &c in pool.iter() {
             if state.zones.zone_of(c) == Zone::DrawPile {
                 state.zones.draw_pile.remove_first(&c);
             }
@@ -266,84 +267,71 @@ fn is_normal_trick_use_by(state: &GameState, subject_frame_idx: Option<u8>, seat
     }
 }
 
-fn jizhi_step<S: EventSink>(
-    state: &mut GameState,
-    mut frame: SkillActionFrame,
-    sink: &mut S,
-) -> bool {
-    match frame.stage {
-        0 => {
-            if !state.players[frame.owner.index()].alive {
-                state.stack.pop();
-                return false;
-            }
-            if state.zones.draw_pile.is_empty() && !state.zones.discard_pile.is_empty() {
-                reshuffle_discard_into_draw_pile(state, sink);
-            }
-            let Some(&top_card) = state.zones.draw_pile.first() else {
-                sink.emit(GameEvent::DrawSkippedEmptyDeck {
-                    seat: frame.owner,
-                    requested: 1,
-                    actual: 0,
-                });
-                state.stack.pop();
-                return false;
-            };
-            frame.card = Some(top_card);
-            frame.stage = 1;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
-            push_move_cards(
-                state,
-                &[(top_card, Zone::Hand(frame.owner), None)],
-                MoveReason::Draw,
-                Some(frame.owner),
-            );
-            false
-        }
-        1 => {
-            if state.players[frame.owner.index()].alive
-                && let Some(card_id) = frame.card
-                && state.zones.zone_of(card_id) == Zone::Hand(frame.owner)
-                && card_def(card_id).kind.category() == CardCategory::Basic
-            {
-                state.open_decision(frame.owner);
-                true
-            } else {
-                state.stack.pop();
-                false
-            }
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
+fn jizhi_step_draw<S: EventSink>(state: &mut GameState, owner: Seat, sink: &mut S) -> bool {
+    if !state.players[owner.index()].alive {
+        state.stack.pop();
+        return false;
+    }
+    if state.zones.draw_pile.is_empty() && !state.zones.discard_pile.is_empty() {
+        reshuffle_discard_into_draw_pile(state, sink);
+    }
+    let Some(&top_card) = state.zones.draw_pile.first() else {
+        sink.emit(GameEvent::DrawSkippedEmptyDeck {
+            seat: owner,
+            requested: 1,
+            actual: 0,
+        });
+        state.stack.pop();
+        return false;
+    };
+    replace_top_skill_action(
+        state,
+        SkillActionFrame::new(
+            owner,
+            SkillActionState::ShuStrategy(ShuStrategySkillState::JizhiAwaitDiscard {
+                card: top_card,
+            }),
+        ),
+    );
+    push_move_cards(
+        state,
+        &[(top_card, Zone::Hand(owner), None)],
+        MoveReason::Draw,
+        Some(owner),
+    );
+    false
+}
+
+fn jizhi_step_await_discard(state: &mut GameState, owner: Seat, card_id: CardId) -> bool {
+    if state.players[owner.index()].alive
+        && state.zones.zone_of(card_id) == Zone::Hand(owner)
+        && card_def(card_id).kind.category() == CardCategory::Basic
+    {
+        state.open_decision(owner);
+        true
+    } else {
+        state.stack.pop();
+        false
     }
 }
 
-fn jizhi_prompt(frame: &SkillActionFrame) -> Option<PromptKind> {
-    if frame.stage != 1 {
-        return None;
-    }
-    frame.card.map(|card_id| PromptKind::SelectCards {
+fn jizhi_prompt(card_id: CardId) -> PromptKind {
+    PromptKind::SelectCards {
         min_count: 1,
         max_count: 1,
         allow_pass: true,
         selectable_cards: vec![card_id],
         reason: SelectCardsReason::JizhiDiscard,
         is_combinatorial: false,
-    })
+    }
 }
 
 fn jizhi_validate(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    drawn_card: CardId,
     action: &Action,
 ) -> Result<(), ActionError> {
-    if frame.stage != 1 {
-        return Err(ActionError::NoActivePrompt);
-    }
     match action {
         Action::Pass => Ok(()),
         Action::ConfirmCards { cards } => {
@@ -355,9 +343,7 @@ fn jizhi_validate(
                 });
             }
             let card_id = cards[0];
-            if frame.card != Some(card_id)
-                || state.zones.zone_of(card_id) != Zone::Hand(frame.owner)
-            {
+            if drawn_card != card_id || state.zones.zone_of(card_id) != Zone::Hand(owner) {
                 return Err(ActionError::InvalidCardSelection(format!(
                     "card {card_id:?} is not the Jizhi-drawn basic card"
                 )));
@@ -368,30 +354,25 @@ fn jizhi_validate(
     }
 }
 
-fn jizhi_apply<S: EventSink>(
-    state: &mut GameState,
-    frame: SkillActionFrame,
-    action: Action,
-    sink: &mut S,
-) {
+fn jizhi_apply<S: EventSink>(state: &mut GameState, owner: Seat, action: Action, sink: &mut S) {
     if let Action::ConfirmCards { cards } = action
         && let Some(&card_id) = cards.first()
-        && state.zones.zone_of(card_id) == Zone::Hand(frame.owner)
+        && state.zones.zone_of(card_id) == Zone::Hand(owner)
     {
         let def = card_def(card_id);
         sink.emit(GameEvent::CardShown {
-            seat: frame.owner,
+            seat: owner,
             card_id,
             suit: def.suit,
             rank: def.rank,
         });
-        let p = &mut state.players[frame.owner.index()];
+        let p = &mut state.players[owner.index()];
         p.hand_limit_turn_delta = p.hand_limit_turn_delta.saturating_add(1);
         push_move_cards(
             state,
             &[(card_id, Zone::DiscardPile, None)],
             MoveReason::Discard,
-            Some(frame.owner),
+            Some(owner),
         );
     }
 }
@@ -400,87 +381,92 @@ fn jizhi_apply<S: EventSink>(
 // 庞统: 【涅槃】(`Niepan`)
 // =============================================================================
 
-fn niepan_step<S: EventSink>(
-    state: &mut GameState,
-    mut frame: SkillActionFrame,
-    sink: &mut S,
-) -> bool {
-    let owner = frame.owner;
+fn niepan_step_discard_all(state: &mut GameState, owner: Seat) -> bool {
     if !state.players[owner.index()].alive {
         state.stack.pop();
         return false;
     }
-    match frame.stage {
-        0 => {
-            let mut batch =
-                FixedVec::<(CardId, Zone, Option<CardKind>), MOVE_BATCH_MAX_CARDS>::new();
-            for &c in state.zones.hand(owner) {
-                if !batch.try_push((c, Zone::DiscardPile, None)) {
-                    break;
-                }
-            }
-            for slot in EquipSlot::ALL {
-                if batch.is_full() {
-                    break;
-                }
-                if let Some(c) = state.zones.equip(owner, slot) {
-                    let _ = batch.try_push((c, Zone::DiscardPile, None));
-                }
-            }
-            for jc in state.zones.judge_zone(owner) {
-                if !batch.try_push((jc.card_id, Zone::DiscardPile, None)) {
-                    break;
-                }
-            }
-            if !batch.is_empty() {
-                push_move_cards(state, batch.as_slice(), MoveReason::Discard, Some(owner));
-            } else {
-                frame.stage = 1;
-                if let Some(slot) = state.stack.last_mut() {
-                    slot.frame = Frame::SkillAction(frame);
-                }
-            }
-            false
-        }
-        1 => {
-            if state.players[owner.index()].chained {
-                state.players[owner.index()].chained = false;
-                sink.emit(GameEvent::PlayerChainedChanged {
-                    seat: owner,
-                    chained: false,
-                });
-            }
-            if state.players[owner.index()].turned_over {
-                state.players[owner.index()].turned_over = false;
-                sink.emit(GameEvent::PlayerTurnedOverChanged {
-                    seat: owner,
-                    turned_over: false,
-                });
-            }
-            frame.stage = 2;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
-            push_draw_cards(state, owner, 3, sink);
-            false
-        }
-        2 => {
-            state.stack.pop();
-            let p = &mut state.players[owner.index()];
-            let target_hp = 3i8.min(p.max_hp);
-            if p.hp < target_hp {
-                let amount = (target_hp - p.hp) as u8;
-                p.hp = target_hp;
-                sink.emit(GameEvent::HpRecovered {
-                    seat: owner,
-                    amount,
-                });
-            }
-            false
-        }
-        _ => {
-            state.stack.pop();
-            false
+    let mut batch = FixedVec::<(CardId, Zone, Option<CardKind>), MOVE_BATCH_MAX_CARDS>::new();
+    for &c in state.zones.hand(owner) {
+        if !batch.try_push((c, Zone::DiscardPile, None)) {
+            break;
         }
     }
+    for slot in EquipSlot::ALL {
+        if batch.is_full() {
+            break;
+        }
+        if let Some(c) = state.zones.equip(owner, slot) {
+            let _ = batch.try_push((c, Zone::DiscardPile, None));
+        }
+    }
+    for jc in state.zones.judge_zone(owner) {
+        if !batch.try_push((jc.card_id, Zone::DiscardPile, None)) {
+            break;
+        }
+    }
+    if !batch.is_empty() {
+        push_move_cards(state, batch.as_slice(), MoveReason::Discard, Some(owner));
+    } else {
+        replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::ShuStrategy(ShuStrategySkillState::NiepanResetAndDraw),
+            ),
+        );
+    }
+    false
+}
+
+fn niepan_step_reset_and_draw<S: EventSink>(
+    state: &mut GameState,
+    owner: Seat,
+    sink: &mut S,
+) -> bool {
+    if !state.players[owner.index()].alive {
+        state.stack.pop();
+        return false;
+    }
+    if state.players[owner.index()].chained {
+        state.players[owner.index()].chained = false;
+        sink.emit(GameEvent::PlayerChainedChanged {
+            seat: owner,
+            chained: false,
+        });
+    }
+    if state.players[owner.index()].turned_over {
+        state.players[owner.index()].turned_over = false;
+        sink.emit(GameEvent::PlayerTurnedOverChanged {
+            seat: owner,
+            turned_over: false,
+        });
+    }
+    replace_top_skill_action(
+        state,
+        SkillActionFrame::new(
+            owner,
+            SkillActionState::ShuStrategy(ShuStrategySkillState::NiepanHeal),
+        ),
+    );
+    push_draw_cards(state, owner, 3, sink);
+    false
+}
+
+fn niepan_step_heal<S: EventSink>(state: &mut GameState, owner: Seat, sink: &mut S) -> bool {
+    state.stack.pop();
+    if !state.players[owner.index()].alive {
+        return false;
+    }
+    let p = &mut state.players[owner.index()];
+    let target_hp = 3i8.min(p.max_hp);
+    if p.hp < target_hp {
+        let amount = (target_hp - p.hp) as u8;
+        p.hp = target_hp;
+        sink.emit(GameEvent::HpRecovered {
+            seat: owner,
+            amount,
+        });
+    }
+    false
 }

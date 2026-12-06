@@ -15,8 +15,8 @@ use crate::engine::judge::{
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
     find_lord_with_skill, is_phase_once_used, mark_phase_once_used, push_skill_action,
-    seat_has_active_skill, subject_damage_frame, subject_death_frame, subject_judge_frame,
-    subject_phase_frame, subject_phase_frame_mut,
+    replace_top_skill_action, seat_has_active_skill, subject_damage_frame, subject_death_frame,
+    subject_judge_frame, subject_phase_frame, subject_phase_frame_mut,
 };
 use crate::engine::tricks_single::{can_pindian, push_pindian};
 use crate::engine::triggers::trigger_skill_option;
@@ -30,7 +30,10 @@ use crate::queries::{
     ZoneFilter, alive_seats_in_order, has_delayed_trick, in_attack_range, seat_has_pickable_card,
 };
 use crate::skills::{SkillId, Timing};
-use crate::state::{Frame, GameState, PhaseStage, RequestCardFrame, RetrialMode, SkillActionFrame};
+use crate::state::{
+    Frame, GameState, PhaseStage, QiaobianMoveKind, RequestCardFrame, RetrialMode,
+    SkillActionFrame, SkillActionState, WeiSkillState,
+};
 use crate::types::{
     CARD_COUNT, CardColor, CardId, CardKind, CardMask, DamageElement, EquipSlot, FixedVec, Kingdom,
     MoveReason, Phase, SEAT_COUNT, Seat, Zone,
@@ -265,47 +268,37 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             // then push draw 2 cards (runs first).
             push_skill_action(
                 state,
-                SkillActionFrame {
-                    skill_id: SkillId::Yiji,
-                    owner: seat,
-                    stage: 0,
-                    ..SkillActionFrame::default()
-                },
+                SkillActionFrame::new(seat, SkillActionState::Wei(WeiSkillState::YijiDistribute)),
             );
             push_draw_cards(state, seat, 2, sink);
         }
         (SkillId::Tuxi, Timing::PhaseDrawCount) => {
             push_skill_action(
                 state,
-                SkillActionFrame {
-                    skill_id: SkillId::Tuxi,
-                    owner: seat,
-                    stage: TUXI_SELECT_TARGETS,
-                    subject_frame_idx,
-                    ..SkillActionFrame::default()
-                },
+                SkillActionFrame::new(
+                    seat,
+                    SkillActionState::Wei(WeiSkillState::TuxiSelectTargets {
+                        phase_frame_idx: subject_frame_idx,
+                    }),
+                ),
             );
         }
         (SkillId::Luoshen, Timing::PhasePrepareStart) => {
             push_skill_action(
                 state,
-                SkillActionFrame {
-                    skill_id: SkillId::Luoshen,
-                    owner: seat,
-                    stage: LUOSHEN_START_JUDGE,
-                    ..SkillActionFrame::default()
-                },
+                SkillActionFrame::new(
+                    seat,
+                    SkillActionState::Wei(WeiSkillState::LuoshenStartJudge),
+                ),
             );
         }
         (SkillId::Jieming, Timing::Damaged) => {
             push_skill_action(
                 state,
-                SkillActionFrame {
-                    skill_id: SkillId::Jieming,
-                    owner: seat,
-                    stage: 0,
-                    ..SkillActionFrame::default()
-                },
+                SkillActionFrame::new(
+                    seat,
+                    SkillActionState::Wei(WeiSkillState::JiemingSelectTarget),
+                ),
             );
         }
         (SkillId::Xingshang, Timing::BeforeDeath) => {
@@ -331,12 +324,10 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
         (SkillId::Fangzhu, Timing::Damaged) => {
             push_skill_action(
                 state,
-                SkillActionFrame {
-                    skill_id: SkillId::Fangzhu,
-                    owner: seat,
-                    stage: 0,
-                    ..SkillActionFrame::default()
-                },
+                SkillActionFrame::new(
+                    seat,
+                    SkillActionState::Wei(WeiSkillState::FangzhuSelectTarget),
+                ),
             );
         }
         (SkillId::Songwei, Timing::JudgeResolved) => {
@@ -415,112 +406,209 @@ pub(crate) fn enumerate_active_skill_actions(state: &GameState, seat: Seat, out:
     quhu_enumerate_actions(state, seat, out);
 }
 
-pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, _sink: &mut S) -> bool {
-    let Some(&top) = state.stack.last() else {
-        return false;
-    };
-    let Frame::SkillAction(frame) = top.frame else {
-        return false;
-    };
-    match frame.skill_id {
-        SkillId::Yiji => yiji_step(state, frame),
-        SkillId::Tuxi => tuxi_step(state, frame),
-        SkillId::Luoshen => luoshen_step(state, frame),
-        SkillId::Quhu => quhu_step(state, frame),
-        SkillId::Jieming => jieming_step(state, frame),
-        SkillId::Fangzhu => fangzhu_step(state, frame),
-        SkillId::Qiaobian => qiaobian_step(state, frame),
-        _ => {
+pub(crate) fn step_skill_action(
+    state: &mut GameState,
+    owner: Seat,
+    skill_state: WeiSkillState,
+) -> bool {
+    match skill_state {
+        WeiSkillState::YijiDistribute => yiji_step(state, owner),
+        WeiSkillState::TuxiSelectTargets { phase_frame_idx } => {
+            tuxi_step_select_targets(state, owner, phase_frame_idx)
+        }
+        WeiSkillState::TuxiPickLoop { targets, cursor } => {
+            tuxi_step_pick_loop(state, owner, targets, cursor)
+        }
+        WeiSkillState::LuoshenStartJudge => luoshen_step_start_judge(state, owner),
+        WeiSkillState::LuoshenAskContinue => luoshen_step_ask_continue(state, owner),
+        WeiSkillState::LuoshenAwaitJudge | WeiSkillState::LuoshenDone => {
             state.stack.pop();
             false
+        }
+        WeiSkillState::QuhuResolve { target, won } => quhu_step_resolve(state, owner, target, won),
+        WeiSkillState::QuhuSelectVictim { target } => quhu_step_select_victim(state, owner, target),
+        WeiSkillState::QuhuAwaitPindian { .. } => {
+            state.stack.pop();
+            false
+        }
+        WeiSkillState::JiemingSelectTarget => jieming_step(state, owner),
+        WeiSkillState::FangzhuSelectTarget => fangzhu_step(state, owner),
+        WeiSkillState::QiaobianSelectDiscard { .. } => qiaobian_step_select_discard(state, owner),
+        WeiSkillState::QiaobianDrawSelectTargets => qiaobian_step_draw_select_targets(state, owner),
+        WeiSkillState::QiaobianDrawPickLoop { targets, cursor } => {
+            qiaobian_step_draw_pick_loop(state, owner, targets, cursor)
+        }
+        WeiSkillState::QiaobianMoveSelectSource => qiaobian_step_move_select_source(state, owner),
+        WeiSkillState::QiaobianMovePickCard { source } => {
+            qiaobian_step_move_pick_card(state, owner, source)
+        }
+        WeiSkillState::QiaobianMoveSelectDest { source, card, kind } => {
+            qiaobian_step_move_select_dest(state, owner, source, card, kind)
         }
     }
 }
 
 pub(crate) fn skill_action_prompt(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    skill_state: &WeiSkillState,
 ) -> Option<PromptKind> {
-    match frame.skill_id {
-        SkillId::Yiji => yiji_prompt(state, frame),
-        SkillId::Tuxi => tuxi_prompt(state, frame),
-        SkillId::Luoshen => luoshen_prompt(frame),
-        SkillId::Quhu => quhu_prompt(state, frame),
-        SkillId::Jieming => jieming_prompt(state, frame),
-        SkillId::Fangzhu => fangzhu_prompt(state, frame),
-        SkillId::Qiaobian => qiaobian_prompt(state, frame),
-        _ => None,
+    match skill_state {
+        WeiSkillState::YijiDistribute => Some(yiji_prompt(state, owner)),
+        WeiSkillState::TuxiSelectTargets { phase_frame_idx } => {
+            Some(tuxi_prompt(state, owner, *phase_frame_idx))
+        }
+        WeiSkillState::LuoshenAskContinue => Some(luoshen_prompt()),
+        WeiSkillState::QuhuSelectVictim { target } => Some(quhu_prompt(state, *target)),
+        WeiSkillState::JiemingSelectTarget => Some(jieming_prompt(state, owner)),
+        WeiSkillState::FangzhuSelectTarget => Some(fangzhu_prompt(state, owner)),
+        WeiSkillState::QiaobianSelectDiscard { .. } => {
+            Some(qiaobian_prompt_select_discard(state, owner))
+        }
+        WeiSkillState::QiaobianDrawSelectTargets => {
+            Some(qiaobian_prompt_draw_select_targets(state, owner))
+        }
+        WeiSkillState::QiaobianMoveSelectSource => {
+            Some(qiaobian_prompt_move_select_source(state, owner))
+        }
+        WeiSkillState::QiaobianMovePickCard { source } => {
+            Some(qiaobian_prompt_move_pick_card(state, *source))
+        }
+        WeiSkillState::QiaobianMoveSelectDest { source, card, kind } => Some(
+            qiaobian_prompt_move_select_dest(state, *source, *card, *kind),
+        ),
+        WeiSkillState::TuxiPickLoop { .. }
+        | WeiSkillState::LuoshenStartJudge
+        | WeiSkillState::LuoshenAwaitJudge
+        | WeiSkillState::LuoshenDone
+        | WeiSkillState::QuhuAwaitPindian { .. }
+        | WeiSkillState::QuhuResolve { .. }
+        | WeiSkillState::QiaobianDrawPickLoop { .. } => None,
     }
 }
 
-pub(crate) fn skill_action_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match frame.skill_id {
-        SkillId::Yiji => Some("DistributeCards"),
-        SkillId::Tuxi => tuxi_prompt_label(frame),
-        SkillId::Luoshen => luoshen_prompt_label(frame),
-        SkillId::Quhu => quhu_prompt_label(frame),
-        SkillId::Jieming | SkillId::Fangzhu => Some("SelectTargets"),
-        SkillId::Qiaobian => qiaobian_prompt_label(frame),
-        _ => None,
+pub(crate) fn skill_action_prompt_label(skill_state: &WeiSkillState) -> Option<&'static str> {
+    match skill_state {
+        WeiSkillState::YijiDistribute => Some("DistributeCards"),
+        WeiSkillState::TuxiSelectTargets { .. }
+        | WeiSkillState::QuhuSelectVictim { .. }
+        | WeiSkillState::JiemingSelectTarget
+        | WeiSkillState::FangzhuSelectTarget
+        | WeiSkillState::QiaobianDrawSelectTargets
+        | WeiSkillState::QiaobianMoveSelectSource
+        | WeiSkillState::QiaobianMoveSelectDest { .. } => Some("SelectTargets"),
+        WeiSkillState::LuoshenAskContinue => Some("ChooseTriggerSkill"),
+        WeiSkillState::QiaobianSelectDiscard { .. } => Some("SelectCards"),
+        WeiSkillState::QiaobianMovePickCard { .. } => Some("ChooseZoneCard"),
+        WeiSkillState::TuxiPickLoop { .. }
+        | WeiSkillState::LuoshenStartJudge
+        | WeiSkillState::LuoshenAwaitJudge
+        | WeiSkillState::LuoshenDone
+        | WeiSkillState::QuhuAwaitPindian { .. }
+        | WeiSkillState::QuhuResolve { .. }
+        | WeiSkillState::QiaobianDrawPickLoop { .. } => None,
     }
 }
 
 pub(crate) fn validate_skill_action(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    skill_state: &WeiSkillState,
     action: &Action,
 ) -> Result<(), ActionError> {
-    match frame.skill_id {
-        SkillId::Yiji => yiji_validate(state, frame, action),
-        SkillId::Tuxi => tuxi_validate(state, frame, action),
-        SkillId::Luoshen => luoshen_validate(frame, action),
-        SkillId::Quhu => quhu_validate(state, frame, action),
-        SkillId::Jieming => jieming_validate(state, action),
-        SkillId::Fangzhu => fangzhu_validate(state, frame, action),
-        SkillId::Qiaobian => qiaobian_validate(state, frame, action),
-        _ => Err(ActionError::NoActivePrompt),
+    match skill_state {
+        WeiSkillState::YijiDistribute => yiji_validate(state, owner, action),
+        WeiSkillState::TuxiSelectTargets { phase_frame_idx } => {
+            tuxi_validate(state, owner, *phase_frame_idx, action)
+        }
+        WeiSkillState::LuoshenAskContinue => luoshen_validate(action),
+        WeiSkillState::QuhuSelectVictim { target } => quhu_validate(state, *target, action),
+        WeiSkillState::JiemingSelectTarget => jieming_validate(state, action),
+        WeiSkillState::FangzhuSelectTarget => fangzhu_validate(state, owner, action),
+        WeiSkillState::QiaobianSelectDiscard { .. } => {
+            qiaobian_validate_select_discard(state, owner, action)
+        }
+        WeiSkillState::QiaobianDrawSelectTargets => {
+            qiaobian_validate_draw_select_targets(state, owner, action)
+        }
+        WeiSkillState::QiaobianMoveSelectSource => {
+            qiaobian_validate_move_select_source(state, owner, action)
+        }
+        WeiSkillState::QiaobianMovePickCard { source } => {
+            qiaobian_validate_move_pick_card(state, *source, action)
+        }
+        WeiSkillState::QiaobianMoveSelectDest { source, card, kind } => {
+            qiaobian_validate_move_select_dest(state, *source, *card, *kind, action)
+        }
+        WeiSkillState::TuxiPickLoop { .. }
+        | WeiSkillState::LuoshenStartJudge
+        | WeiSkillState::LuoshenAwaitJudge
+        | WeiSkillState::LuoshenDone
+        | WeiSkillState::QuhuAwaitPindian { .. }
+        | WeiSkillState::QuhuResolve { .. }
+        | WeiSkillState::QiaobianDrawPickLoop { .. } => Err(ActionError::NoActivePrompt),
     }
 }
 
 pub(crate) fn apply_skill_action<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
+    owner: Seat,
+    skill_state: WeiSkillState,
     action: Action,
     sink: &mut S,
 ) {
-    let Some(&top) = state.stack.last() else {
-        return;
-    };
-    let Frame::SkillAction(frame) = top.frame else {
-        return;
-    };
-    match frame.skill_id {
-        SkillId::Yiji => yiji_apply(state, actor, action),
-        SkillId::Tuxi => tuxi_apply(state, frame, action),
-        SkillId::Luoshen => luoshen_apply(state, actor, frame, action, sink),
-        SkillId::Quhu => quhu_apply(state, frame, action),
-        SkillId::Jieming => jieming_apply(state, action, sink),
-        SkillId::Fangzhu => fangzhu_apply(state, frame, action, sink),
-        SkillId::Qiaobian => qiaobian_apply(state, actor, frame, action, sink),
-        _ => {
+    match skill_state {
+        WeiSkillState::YijiDistribute => yiji_apply(state, actor, action),
+        WeiSkillState::TuxiSelectTargets { phase_frame_idx } => {
+            tuxi_apply(state, owner, phase_frame_idx, action)
+        }
+        WeiSkillState::LuoshenAskContinue => luoshen_apply(state, actor, owner, action, sink),
+        WeiSkillState::QuhuSelectVictim { target } => quhu_apply(state, target, action),
+        WeiSkillState::JiemingSelectTarget => jieming_apply(state, action, sink),
+        WeiSkillState::FangzhuSelectTarget => fangzhu_apply(state, owner, action, sink),
+        WeiSkillState::QiaobianSelectDiscard {
+            phase,
+            phase_frame_idx,
+        } => {
+            qiaobian_apply_select_discard(state, actor, owner, phase, phase_frame_idx, action, sink)
+        }
+        WeiSkillState::QiaobianDrawSelectTargets => {
+            qiaobian_apply_draw_select_targets(state, owner, action)
+        }
+        WeiSkillState::QiaobianMoveSelectSource => {
+            qiaobian_apply_move_select_source(state, owner, action)
+        }
+        WeiSkillState::QiaobianMovePickCard { source } => {
+            qiaobian_apply_move_pick_card(state, owner, source, action)
+        }
+        WeiSkillState::QiaobianMoveSelectDest { card, kind, .. } => {
+            qiaobian_apply_move_select_dest(state, actor, card, kind, action)
+        }
+        WeiSkillState::TuxiPickLoop { .. }
+        | WeiSkillState::LuoshenStartJudge
+        | WeiSkillState::LuoshenAwaitJudge
+        | WeiSkillState::LuoshenDone
+        | WeiSkillState::QuhuAwaitPindian { .. }
+        | WeiSkillState::QuhuResolve { .. }
+        | WeiSkillState::QiaobianDrawPickLoop { .. } => {
             state.stack.pop();
         }
     }
 }
 
-pub(crate) fn on_skill_action_return<S: EventSink>(
+pub(crate) fn on_skill_action_return(
     state: &mut GameState,
     parent_idx: usize,
+    owner: Seat,
+    skill_state: WeiSkillState,
     ret: FrameReturn,
-    _sink: &mut S,
 ) {
-    let Some(Frame::SkillAction(frame)) = state.stack.as_slice().get(parent_idx).map(|e| e.frame)
-    else {
-        return;
-    };
-    match frame.skill_id {
-        SkillId::Luoshen => luoshen_on_return(state, parent_idx, frame, ret),
-        SkillId::Quhu => quhu_on_return(state, parent_idx, frame, ret),
+    match skill_state {
+        WeiSkillState::LuoshenAwaitJudge => luoshen_on_return(state, parent_idx, owner, ret),
+        WeiSkillState::QuhuAwaitPindian { target } => {
+            quhu_on_return(state, parent_idx, owner, target, ret)
+        }
         _ => {}
     }
 }
@@ -529,42 +617,36 @@ pub(crate) fn on_skill_action_return<S: EventSink>(
 // 界郭嘉: 【遗计】(`Yiji`)
 // =============================================================================
 
-fn yiji_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    if !state.players[frame.owner.index()].alive
-        || state.zones.hand(frame.owner).is_empty()
-        || other_alive_seats_in_order(state, frame.owner).is_empty()
+fn yiji_step(state: &mut GameState, owner: Seat) -> bool {
+    if !state.players[owner.index()].alive
+        || state.zones.hand(owner).is_empty()
+        || other_alive_seats_in_order(state, owner).is_empty()
     {
         state.stack.pop();
         return false;
     }
-    state.open_decision(frame.owner);
+    state.open_decision(owner);
     true
 }
 
-fn yiji_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    let hand = state.zones.hand(frame.owner);
+fn yiji_prompt(state: &GameState, owner: Seat) -> PromptKind {
+    let hand = state.zones.hand(owner);
     let cards: Vec<CardView> = hand.iter().copied().map(CardView::from_card_id).collect();
-    let eligible_targets = other_alive_seats_in_order(state, frame.owner)
-        .as_slice()
-        .to_vec();
+    let eligible_targets = other_alive_seats_in_order(state, owner).as_slice().to_vec();
     let max_assign = 2u8.min(hand.len() as u8);
-    Some(PromptKind::DistributeCards {
+    PromptKind::DistributeCards {
         cards,
         eligible_targets,
         max_targets: 2,
         min_assign: 0,
         max_assign,
-    })
+    }
 }
 
-fn yiji_validate(
-    state: &GameState,
-    frame: &SkillActionFrame,
-    action: &Action,
-) -> Result<(), ActionError> {
+fn yiji_validate(state: &GameState, owner: Seat, action: &Action) -> Result<(), ActionError> {
     match action {
         Action::SubmitDistribution { assignments } => {
-            let max_assign = 2u8.min(state.zones.hand(frame.owner).len() as u8);
+            let max_assign = 2u8.min(state.zones.hand(owner).len() as u8);
             if assignments.len() > usize::from(max_assign) {
                 return Err(ActionError::CardCountOutOfRange {
                     min: 0,
@@ -578,16 +660,14 @@ fn yiji_validate(
                 if seen_cards.contains(assignment.card_id) {
                     return Err(ActionError::DuplicateCard(assignment.card_id));
                 }
-                if state.zones.zone_of(assignment.card_id) != Zone::Hand(frame.owner) {
+                if state.zones.zone_of(assignment.card_id) != Zone::Hand(owner) {
                     return Err(ActionError::InvalidCardSelection(format!(
-                        "card {:?} is not in {:?}'s hand",
-                        assignment.card_id, frame.owner
+                        "card {:?} is not in {owner:?}'s hand",
+                        assignment.card_id
                     )));
                 }
                 seen_cards.insert(assignment.card_id);
-                if assignment.target == frame.owner
-                    || !state.players[assignment.target.index()].alive
-                {
+                if assignment.target == owner || !state.players[assignment.target.index()].alive {
                     return Err(ActionError::InvalidTargetSelection(format!(
                         "{:?} is not an eligible alive distribution target",
                         assignment.target
@@ -624,95 +704,83 @@ fn yiji_apply(state: &mut GameState, actor: Seat, action: Action) {
 // 界张辽: 【突袭】(`Tuxi`)
 // =============================================================================
 
-const TUXI_SELECT_TARGETS: u8 = 0;
-const TUXI_PICK_LOOP: u8 = 1;
-
-fn tuxi_max_targets(state: &GameState, frame: &SkillActionFrame) -> u8 {
-    let draw_count =
-        subject_phase_frame(state, frame.subject_frame_idx).map_or(0, |pf| pf.draw_count);
-    let eligible_len = other_alive_seats_with_hand(state, frame.owner).len() as u8;
+fn tuxi_max_targets(state: &GameState, owner: Seat, phase_frame_idx: Option<u8>) -> u8 {
+    let draw_count = subject_phase_frame(state, phase_frame_idx).map_or(0, |pf| pf.draw_count);
+    let eligible_len = other_alive_seats_with_hand(state, owner).len() as u8;
     draw_count.min(eligible_len)
 }
 
-fn tuxi_step(state: &mut GameState, mut frame: SkillActionFrame) -> bool {
-    if !state.players[frame.owner.index()].alive {
+fn tuxi_step_select_targets(
+    state: &mut GameState,
+    owner: Seat,
+    phase_frame_idx: Option<u8>,
+) -> bool {
+    if !state.players[owner.index()].alive || tuxi_max_targets(state, owner, phase_frame_idx) == 0 {
         state.stack.pop();
         return false;
     }
-    match frame.stage {
-        TUXI_SELECT_TARGETS => {
-            if tuxi_max_targets(state, &frame) == 0 {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        TUXI_PICK_LOOP => {
-            while let Some(&target) = frame.targets.get(usize::from(frame.aux[0])) {
-                frame.aux[0] = frame.aux[0].saturating_add(1);
-                if state.players[target.index()].alive && !state.zones.hand(target).is_empty() {
-                    if let Some(slot) = state.stack.last_mut() {
-                        slot.frame = Frame::SkillAction(frame);
-                    }
-                    push_choose_zone_card(
-                        state,
-                        ChooseZoneRequest {
-                            allow_hand: true,
-                            allow_equip: false,
-                            allow_judge: false,
-                            reason: ChooseZoneReason::Tuxi,
-                            ..ChooseZoneRequest::new(
-                                frame.owner,
-                                target,
-                                Zone::Hand(frame.owner),
-                                MoveReason::Obtain,
-                            )
-                        },
-                    );
-                    return false;
-                }
-            }
-            state.stack.pop();
-            false
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
-    }
+    state.open_decision(owner);
+    true
 }
 
-fn tuxi_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    if frame.stage != TUXI_SELECT_TARGETS {
-        return None;
+fn tuxi_step_pick_loop(
+    state: &mut GameState,
+    owner: Seat,
+    targets: FixedVec<Seat, 8>,
+    mut cursor: u8,
+) -> bool {
+    if !state.players[owner.index()].alive {
+        state.stack.pop();
+        return false;
     }
-    let eligible = other_alive_seats_with_hand(state, frame.owner);
-    let max_count = tuxi_max_targets(state, frame);
-    Some(PromptKind::SelectTargets {
+    while let Some(&target) = targets.get(usize::from(cursor)) {
+        cursor = cursor.saturating_add(1);
+        if state.players[target.index()].alive && !state.zones.hand(target).is_empty() {
+            replace_top_skill_action(
+                state,
+                SkillActionFrame::new(
+                    owner,
+                    SkillActionState::Wei(WeiSkillState::TuxiPickLoop { targets, cursor }),
+                ),
+            );
+            push_choose_zone_card(
+                state,
+                ChooseZoneRequest {
+                    allow_hand: true,
+                    allow_equip: false,
+                    allow_judge: false,
+                    reason: ChooseZoneReason::Tuxi,
+                    ..ChooseZoneRequest::new(owner, target, Zone::Hand(owner), MoveReason::Obtain)
+                },
+            );
+            return false;
+        }
+    }
+    state.stack.pop();
+    false
+}
+
+fn tuxi_prompt(state: &GameState, owner: Seat, phase_frame_idx: Option<u8>) -> PromptKind {
+    let eligible = other_alive_seats_with_hand(state, owner);
+    let max_count = tuxi_max_targets(state, owner, phase_frame_idx);
+    PromptKind::SelectTargets {
         min_count: 1,
         max_count,
         allow_pass: false,
         eligible_targets: eligible.as_slice().to_vec(),
         reason: SelectTargetsReason::Tuxi,
-    })
-}
-
-fn tuxi_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    (frame.stage == TUXI_SELECT_TARGETS).then_some("SelectTargets")
+    }
 }
 
 fn tuxi_validate(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    phase_frame_idx: Option<u8>,
     action: &Action,
 ) -> Result<(), ActionError> {
-    if frame.stage != TUXI_SELECT_TARGETS {
-        return Err(ActionError::NoActivePrompt);
-    }
     match action {
         Action::ConfirmTargets { targets } => {
-            let max_count = tuxi_max_targets(state, frame);
+            let max_count = tuxi_max_targets(state, owner, phase_frame_idx);
             if targets.is_empty() || targets.len() > usize::from(max_count) {
                 return Err(ActionError::InvalidTargetSelection(
                     "tuxi target count out of range".into(),
@@ -720,7 +788,7 @@ fn tuxi_validate(
             }
             for (i, &t) in targets.iter().enumerate() {
                 if targets[..i].contains(&t)
-                    || t == frame.owner
+                    || t == owner
                     || !state.players[t.index()].alive
                     || state.zones.hand(t).is_empty()
                 {
@@ -736,26 +804,28 @@ fn tuxi_validate(
     }
 }
 
-fn tuxi_apply(state: &mut GameState, mut frame: SkillActionFrame, action: Action) {
-    match (frame.stage, action) {
-        (TUXI_SELECT_TARGETS, Action::ConfirmTargets { targets }) => {
-            let reduce = targets.len() as u8;
-            if let Some(pf) = subject_phase_frame_mut(state, frame.subject_frame_idx) {
-                pf.draw_count = pf.draw_count.saturating_sub(reduce);
-            }
-            frame.targets.clear();
-            for &t in &targets {
-                let _ = frame.targets.try_push(t);
-            }
-            frame.aux[0] = 0;
-            frame.stage = TUXI_PICK_LOOP;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
+fn tuxi_apply(state: &mut GameState, owner: Seat, phase_frame_idx: Option<u8>, action: Action) {
+    if let Action::ConfirmTargets { targets } = action {
+        let reduce = targets.len() as u8;
+        if let Some(pf) = subject_phase_frame_mut(state, phase_frame_idx) {
+            pf.draw_count = pf.draw_count.saturating_sub(reduce);
         }
-        _ => {
-            state.stack.pop();
+        let mut chosen = FixedVec::<Seat, 8>::new();
+        for &t in &targets {
+            let _ = chosen.try_push(t);
         }
+        replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::Wei(WeiSkillState::TuxiPickLoop {
+                    targets: chosen,
+                    cursor: 0,
+                }),
+            ),
+        );
+    } else {
+        state.stack.pop();
     }
 }
 
@@ -763,55 +833,40 @@ fn tuxi_apply(state: &mut GameState, mut frame: SkillActionFrame, action: Action
 // 界甄姬: 【洛神】(`Luoshen`)
 // =============================================================================
 
-const LUOSHEN_START_JUDGE: u8 = 0;
-const LUOSHEN_AWAIT_JUDGE: u8 = 1;
-const LUOSHEN_ASK_CONTINUE: u8 = 2;
-const LUOSHEN_DONE: u8 = 3;
-
-fn luoshen_step(state: &mut GameState, mut frame: SkillActionFrame) -> bool {
-    if !state.players[frame.owner.index()].alive {
+fn luoshen_step_start_judge(state: &mut GameState, owner: Seat) -> bool {
+    if !state.players[owner.index()].alive {
         state.stack.pop();
         return false;
     }
-    match frame.stage {
-        LUOSHEN_START_JUDGE => {
-            frame.stage = LUOSHEN_AWAIT_JUDGE;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
-            push_judge(state, frame.owner);
-            false
-        }
-        LUOSHEN_ASK_CONTINUE => {
-            if !seat_has_active_skill(state, frame.owner, SkillId::Luoshen) {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
-    }
+    replace_top_skill_action(
+        state,
+        SkillActionFrame::new(
+            owner,
+            SkillActionState::Wei(WeiSkillState::LuoshenAwaitJudge),
+        ),
+    );
+    push_judge(state, owner);
+    false
 }
 
-fn luoshen_prompt(frame: &SkillActionFrame) -> Option<PromptKind> {
-    (frame.stage == LUOSHEN_ASK_CONTINUE).then(|| PromptKind::ChooseTriggerSkill {
+fn luoshen_step_ask_continue(state: &mut GameState, owner: Seat) -> bool {
+    if !state.players[owner.index()].alive || !seat_has_active_skill(state, owner, SkillId::Luoshen)
+    {
+        state.stack.pop();
+        return false;
+    }
+    state.open_decision(owner);
+    true
+}
+
+fn luoshen_prompt() -> PromptKind {
+    PromptKind::ChooseTriggerSkill {
         timing: Timing::PhasePrepareStart,
         options: vec![trigger_skill_option(SkillId::Luoshen)],
-    })
-}
-
-fn luoshen_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    (frame.stage == LUOSHEN_ASK_CONTINUE).then_some("ChooseTriggerSkill")
-}
-
-fn luoshen_validate(frame: &SkillActionFrame, action: &Action) -> Result<(), ActionError> {
-    if frame.stage != LUOSHEN_ASK_CONTINUE {
-        return Err(ActionError::NoActivePrompt);
     }
+}
+
+fn luoshen_validate(action: &Action) -> Result<(), ActionError> {
     match action {
         Action::Pass => Ok(()),
         Action::TriggerSkill { skill_id } if *skill_id == SkillId::Luoshen => Ok(()),
@@ -823,49 +878,44 @@ fn luoshen_validate(frame: &SkillActionFrame, action: &Action) -> Result<(), Act
 fn luoshen_apply<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
-    mut frame: SkillActionFrame,
+    owner: Seat,
     action: Action,
     sink: &mut S,
 ) {
-    match (frame.stage, action) {
-        (
-            LUOSHEN_ASK_CONTINUE,
-            Action::TriggerSkill {
-                skill_id: SkillId::Luoshen,
-            },
-        ) => {
-            sink.emit(GameEvent::SkillTriggered {
-                seat: actor,
-                skill_id: SkillId::Luoshen,
-                timing: Timing::PhasePrepareStart,
-            });
-            frame.stage = LUOSHEN_START_JUDGE;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
+    if matches!(
+        action,
+        Action::TriggerSkill {
+            skill_id: SkillId::Luoshen,
         }
-        _ => {
-            state.stack.pop();
-        }
+    ) {
+        sink.emit(GameEvent::SkillTriggered {
+            seat: actor,
+            skill_id: SkillId::Luoshen,
+            timing: Timing::PhasePrepareStart,
+        });
+        replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::Wei(WeiSkillState::LuoshenStartJudge),
+            ),
+        );
+    } else {
+        state.stack.pop();
     }
 }
 
-fn luoshen_on_return(
-    state: &mut GameState,
-    parent_idx: usize,
-    mut frame: SkillActionFrame,
-    ret: FrameReturn,
-) {
-    if frame.stage == LUOSHEN_AWAIT_JUDGE
-        && let FrameReturn::Judge(opt_res) = ret
-    {
+fn luoshen_on_return(state: &mut GameState, parent_idx: usize, owner: Seat, ret: FrameReturn) {
+    if let FrameReturn::Judge(opt_res) = ret {
         if let Some(res) = opt_res
             && res.suit.color() == CardColor::Black
-            && state.players[frame.owner.index()].alive
+            && state.players[owner.index()].alive
         {
-            let owner = frame.owner;
-            frame.stage = LUOSHEN_ASK_CONTINUE;
-            state.stack.as_mut_slice()[parent_idx].frame = Frame::SkillAction(frame);
+            state.stack.as_mut_slice()[parent_idx].frame =
+                Frame::SkillAction(SkillActionFrame::new(
+                    owner,
+                    SkillActionState::Wei(WeiSkillState::LuoshenAskContinue),
+                ));
             if state.zones.zone_of(res.card_id) == Zone::ProcessingZone {
                 state.players[owner.index()]
                     .exempt_from_hand_limit
@@ -878,8 +928,9 @@ fn luoshen_on_return(
                 );
             }
         } else {
-            frame.stage = LUOSHEN_DONE;
-            state.stack.as_mut_slice()[parent_idx].frame = Frame::SkillAction(frame);
+            state.stack.as_mut_slice()[parent_idx].frame = Frame::SkillAction(
+                SkillActionFrame::new(owner, SkillActionState::Wei(WeiSkillState::LuoshenDone)),
+            );
         }
     }
 }
@@ -887,10 +938,6 @@ fn luoshen_on_return(
 // =============================================================================
 // 荀彧: 【驱虎】(`Quhu`)
 // =============================================================================
-
-const QUHU_AWAIT_PINDIAN: u8 = 0;
-const QUHU_RESOLVE: u8 = 1;
-const QUHU_SELECT_VICTIM: u8 = 2;
 
 fn quhu_eligible_targets(state: &GameState, actor: Seat) -> FixedVec<Seat, 8> {
     let mut out = FixedVec::new();
@@ -984,13 +1031,10 @@ fn quhu_apply_active<S: EventSink>(
     // LIFO: push Quhu continuation first (runs after Pindian completes), then push Pindian on top.
     push_skill_action(
         state,
-        SkillActionFrame {
-            skill_id: SkillId::Quhu,
-            owner: actor,
-            target: Some(target),
-            stage: QUHU_AWAIT_PINDIAN,
-            ..SkillActionFrame::default()
-        },
+        SkillActionFrame::new(
+            actor,
+            SkillActionState::Wei(WeiSkillState::QuhuAwaitPindian { target }),
+        ),
     );
     push_pindian(state, actor, target);
     true
@@ -1012,86 +1056,72 @@ fn quhu_enumerate_actions(state: &GameState, seat: Seat, out: &mut Vec<Action>) 
     }
 }
 
-fn quhu_step(state: &mut GameState, mut frame: SkillActionFrame) -> bool {
-    let Some(pindian_target) = frame.target else {
-        state.stack.pop();
-        return false;
-    };
-    if !state.players[frame.owner.index()].alive || !state.players[pindian_target.index()].alive {
+fn quhu_step_resolve(state: &mut GameState, owner: Seat, pindian_target: Seat, won: bool) -> bool {
+    if !state.players[owner.index()].alive || !state.players[pindian_target.index()].alive {
         state.stack.pop();
         return false;
     }
-    match frame.stage {
-        QUHU_RESOLVE => {
-            if frame.aux[0] != 0 {
-                // Initiator won Pindian -> choose victim in pindian_target's attack range (if any).
-                if quhu_damage_victims(state, pindian_target).is_empty() {
-                    state.stack.pop();
-                    return false;
-                }
-                frame.stage = QUHU_SELECT_VICTIM;
-                if let Some(slot) = state.stack.last_mut() {
-                    slot.frame = Frame::SkillAction(frame);
-                }
-                state.open_decision(frame.owner);
-                true
-            } else {
-                // Initiator lost or tied -> pindian_target deals 1 normal Damage to owner.
-                state.stack.pop();
-                push_damage(
-                    state,
-                    Some(pindian_target),
-                    frame.owner,
-                    1,
-                    DamageElement::Normal,
-                    false,
-                    None,
-                );
-                false
-            }
-        }
-        QUHU_SELECT_VICTIM => {
-            if quhu_damage_victims(state, pindian_target).is_empty() {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        _ => {
+    if won {
+        // Initiator won Pindian -> choose victim in pindian_target's attack range (if any).
+        if quhu_damage_victims(state, pindian_target).is_empty() {
             state.stack.pop();
-            false
+            return false;
         }
+        replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::Wei(WeiSkillState::QuhuSelectVictim {
+                    target: pindian_target,
+                }),
+            ),
+        );
+        state.open_decision(owner);
+        true
+    } else {
+        // Initiator lost or tied -> pindian_target deals 1 normal Damage to owner.
+        state.stack.pop();
+        push_damage(
+            state,
+            Some(pindian_target),
+            owner,
+            1,
+            DamageElement::Normal,
+            false,
+            None,
+        );
+        false
     }
 }
 
-fn quhu_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    if frame.stage != QUHU_SELECT_VICTIM {
-        return None;
+fn quhu_step_select_victim(state: &mut GameState, owner: Seat, pindian_target: Seat) -> bool {
+    if !state.players[owner.index()].alive
+        || !state.players[pindian_target.index()].alive
+        || quhu_damage_victims(state, pindian_target).is_empty()
+    {
+        state.stack.pop();
+        return false;
     }
-    let pindian_target = frame.target?;
+    state.open_decision(owner);
+    true
+}
+
+fn quhu_prompt(state: &GameState, pindian_target: Seat) -> PromptKind {
     let eligible = quhu_damage_victims(state, pindian_target);
-    Some(PromptKind::SelectTargets {
+    PromptKind::SelectTargets {
         min_count: 1,
         max_count: 1,
         allow_pass: false,
         eligible_targets: eligible.as_slice().to_vec(),
         reason: SelectTargetsReason::QuhuDamage,
-    })
-}
-
-fn quhu_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    (frame.stage == QUHU_SELECT_VICTIM).then_some("SelectTargets")
+    }
 }
 
 fn quhu_validate(
     state: &GameState,
-    frame: &SkillActionFrame,
+    pindian_target: Seat,
     action: &Action,
 ) -> Result<(), ActionError> {
-    if frame.stage != QUHU_SELECT_VICTIM {
-        return Err(ActionError::NoActivePrompt);
-    }
     match action {
         Action::ConfirmTargets { targets } => {
             if targets.len() != 1 {
@@ -1099,9 +1129,6 @@ fn quhu_validate(
                     "Quhu victim requires exactly 1 target".into(),
                 ));
             }
-            let Some(pindian_target) = frame.target else {
-                return Err(ActionError::NoActivePrompt);
-            };
             let victim = targets[0];
             if victim == pindian_target
                 || !state.players[victim.index()].alive
@@ -1118,12 +1145,10 @@ fn quhu_validate(
     }
 }
 
-fn quhu_apply(state: &mut GameState, frame: SkillActionFrame, action: Action) {
+fn quhu_apply(state: &mut GameState, pindian_target: Seat, action: Action) {
     state.stack.pop();
-    if frame.stage == QUHU_SELECT_VICTIM
-        && let Action::ConfirmTargets { targets } = action
+    if let Action::ConfirmTargets { targets } = action
         && let Some(&victim) = targets.first()
-        && let Some(pindian_target) = frame.target
     {
         push_damage(
             state,
@@ -1140,15 +1165,18 @@ fn quhu_apply(state: &mut GameState, frame: SkillActionFrame, action: Action) {
 fn quhu_on_return(
     state: &mut GameState,
     parent_idx: usize,
-    mut frame: SkillActionFrame,
+    owner: Seat,
+    target: Seat,
     ret: FrameReturn,
 ) {
-    if frame.stage == QUHU_AWAIT_PINDIAN
-        && let FrameReturn::Pindian(outcome) = ret
-    {
-        frame.aux[0] = u8::from(outcome.initiator_won);
-        frame.stage = QUHU_RESOLVE;
-        state.stack.as_mut_slice()[parent_idx].frame = Frame::SkillAction(frame);
+    if let FrameReturn::Pindian(outcome) = ret {
+        state.stack.as_mut_slice()[parent_idx].frame = Frame::SkillAction(SkillActionFrame::new(
+            owner,
+            SkillActionState::Wei(WeiSkillState::QuhuResolve {
+                target,
+                won: outcome.initiator_won,
+            }),
+        ));
     }
 }
 
@@ -1170,26 +1198,24 @@ fn jieming_eligible_targets(state: &GameState, origin: Seat) -> FixedVec<Seat, 8
     out
 }
 
-fn jieming_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    if !state.players[frame.owner.index()].alive
-        || jieming_eligible_targets(state, frame.owner).is_empty()
-    {
+fn jieming_step(state: &mut GameState, owner: Seat) -> bool {
+    if !state.players[owner.index()].alive || jieming_eligible_targets(state, owner).is_empty() {
         state.stack.pop();
         return false;
     }
-    state.open_decision(frame.owner);
+    state.open_decision(owner);
     true
 }
 
-fn jieming_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    let eligible = jieming_eligible_targets(state, frame.owner);
-    Some(PromptKind::SelectTargets {
+fn jieming_prompt(state: &GameState, owner: Seat) -> PromptKind {
+    let eligible = jieming_eligible_targets(state, owner);
+    PromptKind::SelectTargets {
         min_count: 1,
         max_count: 1,
         allow_pass: false,
         eligible_targets: eligible.as_slice().to_vec(),
         reason: SelectTargetsReason::Jieming,
-    })
+    }
 }
 
 fn jieming_validate(state: &GameState, action: &Action) -> Result<(), ActionError> {
@@ -1232,33 +1258,27 @@ fn jieming_apply<S: EventSink>(state: &mut GameState, action: Action, sink: &mut
 // 曹丕: 【放逐】(`Fangzhu`)
 // =============================================================================
 
-fn fangzhu_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    if !state.players[frame.owner.index()].alive
-        || other_alive_seats_in_order(state, frame.owner).is_empty()
-    {
+fn fangzhu_step(state: &mut GameState, owner: Seat) -> bool {
+    if !state.players[owner.index()].alive || other_alive_seats_in_order(state, owner).is_empty() {
         state.stack.pop();
         return false;
     }
-    state.open_decision(frame.owner);
+    state.open_decision(owner);
     true
 }
 
-fn fangzhu_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    let eligible = other_alive_seats_in_order(state, frame.owner);
-    Some(PromptKind::SelectTargets {
+fn fangzhu_prompt(state: &GameState, owner: Seat) -> PromptKind {
+    let eligible = other_alive_seats_in_order(state, owner);
+    PromptKind::SelectTargets {
         min_count: 1,
         max_count: 1,
         allow_pass: false,
         eligible_targets: eligible.as_slice().to_vec(),
         reason: SelectTargetsReason::Fangzhu,
-    })
+    }
 }
 
-fn fangzhu_validate(
-    state: &GameState,
-    frame: &SkillActionFrame,
-    action: &Action,
-) -> Result<(), ActionError> {
+fn fangzhu_validate(state: &GameState, owner: Seat, action: &Action) -> Result<(), ActionError> {
     match action {
         Action::ConfirmTargets { targets } => {
             if targets.len() != 1 {
@@ -1267,7 +1287,7 @@ fn fangzhu_validate(
                 ));
             }
             let target = targets[0];
-            if target == frame.owner || !state.players[target.index()].alive {
+            if target == owner || !state.players[target.index()].alive {
                 return Err(ActionError::InvalidTargetSelection(format!(
                     "{target:?} is not eligible for Fangzhu"
                 )));
@@ -1279,12 +1299,7 @@ fn fangzhu_validate(
     }
 }
 
-fn fangzhu_apply<S: EventSink>(
-    state: &mut GameState,
-    frame: SkillActionFrame,
-    action: Action,
-    sink: &mut S,
-) {
+fn fangzhu_apply<S: EventSink>(state: &mut GameState, owner: Seat, action: Action, sink: &mut S) {
     state.stack.pop();
     if let Action::ConfirmTargets { targets } = action
         && let Some(&target) = targets.first()
@@ -1295,7 +1310,7 @@ fn fangzhu_apply<S: EventSink>(
             seat: target,
             turned_over: new_turned,
         });
-        let owner_player = &state.players[frame.owner.index()];
+        let owner_player = &state.players[owner.index()];
         let lost_hp = (owner_player.max_hp - owner_player.hp).max(0) as u8;
         if lost_hp > 0 {
             push_draw_cards(state, target, lost_hp, sink);
@@ -1306,63 +1321,6 @@ fn fangzhu_apply<S: EventSink>(
 // =============================================================================
 // 张郃: 【巧变】(`Qiaobian`) — Contiguous 6-Stage Continuation
 // =============================================================================
-
-const QIAOBIAN_SELECT_DISCARD: u8 = 0;
-const QIAOBIAN_DRAW_SELECT_TARGETS: u8 = 1;
-const QIAOBIAN_DRAW_PICK_LOOP: u8 = 2;
-const QIAOBIAN_MOVE_SELECT_SOURCE: u8 = 3;
-const QIAOBIAN_MOVE_PICK_CARD: u8 = 4;
-const QIAOBIAN_MOVE_SELECT_DEST: u8 = 5;
-
-const QIAOBIAN_PHASE_JUDGE: u8 = 0;
-const QIAOBIAN_PHASE_DRAW: u8 = 1;
-const QIAOBIAN_PHASE_PLAY: u8 = 2;
-const QIAOBIAN_PHASE_DISCARD: u8 = 3;
-
-const QIAOBIAN_KIND_EQUIP: u8 = 0;
-const QIAOBIAN_KIND_JUDGE: u8 = 1;
-
-fn qiaobian_phase_code(phase: Phase) -> Option<u8> {
-    match phase {
-        Phase::Judge => Some(QIAOBIAN_PHASE_JUDGE),
-        Phase::Draw => Some(QIAOBIAN_PHASE_DRAW),
-        Phase::Play => Some(QIAOBIAN_PHASE_PLAY),
-        Phase::Discard => Some(QIAOBIAN_PHASE_DISCARD),
-        _ => None,
-    }
-}
-
-fn qiaobian_code_to_phase(code: u8) -> Option<Phase> {
-    match code {
-        QIAOBIAN_PHASE_JUDGE => Some(Phase::Judge),
-        QIAOBIAN_PHASE_DRAW => Some(Phase::Draw),
-        QIAOBIAN_PHASE_PLAY => Some(Phase::Play),
-        QIAOBIAN_PHASE_DISCARD => Some(Phase::Discard),
-        _ => None,
-    }
-}
-
-fn delayed_trick_code(kind: CardKind) -> u8 {
-    match kind {
-        CardKind::Indulgence => 1,
-        CardKind::SupplyShortage => 2,
-        CardKind::Lightning => 3,
-        _ => 0,
-    }
-}
-
-fn code_to_delayed_trick(code: u8) -> Option<CardKind> {
-    match code {
-        1 => Some(CardKind::Indulgence),
-        2 => Some(CardKind::SupplyShortage),
-        3 => Some(CardKind::Lightning),
-        _ => None,
-    }
-}
-
-fn code_to_equip_slot(code: u8) -> Option<EquipSlot> {
-    EquipSlot::ALL.get(usize::from(code)).copied()
-}
 
 fn qiaobian_equip_dests(state: &GameState, src: Seat, slot: EquipSlot) -> FixedVec<Seat, 8> {
     let mut out = FixedVec::new();
@@ -1424,38 +1382,30 @@ fn qiaobian_movable_sources(state: &GameState, origin: Seat) -> FixedVec<Seat, 8
     out
 }
 
-fn qiaobian_dests_for_frame(state: &GameState, frame: &SkillActionFrame) -> FixedVec<Seat, 8> {
-    let Some(src) = frame.target else {
-        return FixedVec::new();
-    };
-    let Some(card_id) = frame.card else {
-        return FixedVec::new();
-    };
-    match frame.aux[0] {
-        QIAOBIAN_KIND_EQUIP => {
-            let Some(slot) = code_to_equip_slot(frame.aux[1]) else {
-                return FixedVec::new();
-            };
-            if state.zones.equip(src, slot) != Some(card_id) {
+fn qiaobian_move_dests(
+    state: &GameState,
+    source: Seat,
+    card: CardId,
+    kind: QiaobianMoveKind,
+) -> FixedVec<Seat, 8> {
+    match kind {
+        QiaobianMoveKind::Equip(slot) => {
+            if state.zones.equip(source, slot) != Some(card) {
                 return FixedVec::new();
             }
-            qiaobian_equip_dests(state, src, slot)
+            qiaobian_equip_dests(state, source, slot)
         }
-        QIAOBIAN_KIND_JUDGE => {
-            let Some(kind) = code_to_delayed_trick(frame.aux[1]) else {
-                return FixedVec::new();
-            };
+        QiaobianMoveKind::Judge(virtual_as) => {
             if !state
                 .zones
-                .judge_zone(src)
+                .judge_zone(source)
                 .iter()
-                .any(|jc| jc.card_id == card_id && jc.virtual_as == kind)
+                .any(|jc| jc.card_id == card && jc.virtual_as == virtual_as)
             {
                 return FixedVec::new();
             }
-            qiaobian_judge_dests(state, src, kind)
+            qiaobian_judge_dests(state, source, virtual_as)
         }
-        _ => FixedVec::new(),
     }
 }
 
@@ -1485,463 +1435,509 @@ fn qiaobian_trigger_condition_met(
 
 fn qiaobian_execute_trigger(state: &mut GameState, seat: Seat, subject_frame_idx: Option<u8>) {
     if let Some(pf) = subject_phase_frame(state, subject_frame_idx)
-        && let Some(phase_code) = qiaobian_phase_code(pf.phase)
+        && matches!(
+            pf.phase,
+            Phase::Judge | Phase::Draw | Phase::Play | Phase::Discard
+        )
     {
-        let mut aux = [0u8; 4];
-        aux[3] = phase_code;
         push_skill_action(
             state,
-            SkillActionFrame {
-                skill_id: SkillId::Qiaobian,
-                owner: seat,
-                stage: QIAOBIAN_SELECT_DISCARD,
-                subject_frame_idx,
-                aux,
-                ..SkillActionFrame::default()
-            },
+            SkillActionFrame::new(
+                seat,
+                SkillActionState::Wei(WeiSkillState::QiaobianSelectDiscard {
+                    phase: pf.phase,
+                    phase_frame_idx: subject_frame_idx,
+                }),
+            ),
         );
     }
 }
 
-fn qiaobian_step(state: &mut GameState, mut frame: SkillActionFrame) -> bool {
-    if !state.players[frame.owner.index()].alive {
+fn qiaobian_step_select_discard(state: &mut GameState, owner: Seat) -> bool {
+    if !state.players[owner.index()].alive || state.zones.hand(owner).is_empty() {
         state.stack.pop();
         return false;
     }
-    match frame.stage {
-        QIAOBIAN_SELECT_DISCARD => {
-            if state.zones.hand(frame.owner).is_empty() {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
+    state.open_decision(owner);
+    true
+}
+
+fn qiaobian_step_draw_select_targets(state: &mut GameState, owner: Seat) -> bool {
+    if !state.players[owner.index()].alive || other_alive_seats_with_hand(state, owner).is_empty() {
+        state.stack.pop();
+        return false;
+    }
+    state.open_decision(owner);
+    true
+}
+
+fn qiaobian_step_draw_pick_loop(
+    state: &mut GameState,
+    owner: Seat,
+    targets: FixedVec<Seat, 8>,
+    mut cursor: u8,
+) -> bool {
+    if !state.players[owner.index()].alive {
+        state.stack.pop();
+        return false;
+    }
+    while let Some(&target) = targets.get(usize::from(cursor)) {
+        cursor = cursor.saturating_add(1);
+        if state.players[target.index()].alive && !state.zones.hand(target).is_empty() {
+            replace_top_skill_action(
+                state,
+                SkillActionFrame::new(
+                    owner,
+                    SkillActionState::Wei(WeiSkillState::QiaobianDrawPickLoop { targets, cursor }),
+                ),
+            );
+            push_choose_zone_card(
+                state,
+                ChooseZoneRequest {
+                    allow_hand: true,
+                    allow_equip: false,
+                    allow_judge: false,
+                    reason: ChooseZoneReason::QiaobianDraw,
+                    ..ChooseZoneRequest::new(owner, target, Zone::Hand(owner), MoveReason::Obtain)
+                },
+            );
+            return false;
         }
-        QIAOBIAN_DRAW_SELECT_TARGETS => {
-            if other_alive_seats_with_hand(state, frame.owner).is_empty() {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        QIAOBIAN_DRAW_PICK_LOOP => {
-            while let Some(&target) = frame.targets.get(usize::from(frame.aux[0])) {
-                frame.aux[0] = frame.aux[0].saturating_add(1);
-                if state.players[target.index()].alive && !state.zones.hand(target).is_empty() {
-                    if let Some(slot) = state.stack.last_mut() {
-                        slot.frame = Frame::SkillAction(frame);
-                    }
-                    push_choose_zone_card(
-                        state,
-                        ChooseZoneRequest {
-                            allow_hand: true,
-                            allow_equip: false,
-                            allow_judge: false,
-                            reason: ChooseZoneReason::QiaobianDraw,
-                            ..ChooseZoneRequest::new(
-                                frame.owner,
-                                target,
-                                Zone::Hand(frame.owner),
-                                MoveReason::Obtain,
-                            )
-                        },
-                    );
-                    return false;
-                }
-            }
-            state.stack.pop();
-            false
-        }
-        QIAOBIAN_MOVE_SELECT_SOURCE => {
-            if qiaobian_movable_sources(state, frame.owner).is_empty() {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        QIAOBIAN_MOVE_PICK_CARD => {
-            let Some(src) = frame.target else {
-                state.stack.pop();
-                return false;
-            };
-            let has_equip = EquipSlot::ALL
-                .iter()
-                .any(|&slot| qiaobian_equip_slot_movable(state, src, slot));
-            let has_judge = state
-                .zones
-                .judge_zone(src)
-                .iter()
-                .any(|jc| qiaobian_judge_card_movable(state, src, jc.virtual_as));
-            if !state.players[src.index()].alive || (!has_equip && !has_judge) {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        QIAOBIAN_MOVE_SELECT_DEST => {
-            if qiaobian_dests_for_frame(state, &frame).is_empty() {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
+    }
+    state.stack.pop();
+    false
+}
+
+fn qiaobian_step_move_select_source(state: &mut GameState, owner: Seat) -> bool {
+    if !state.players[owner.index()].alive || qiaobian_movable_sources(state, owner).is_empty() {
+        state.stack.pop();
+        return false;
+    }
+    state.open_decision(owner);
+    true
+}
+
+fn qiaobian_step_move_pick_card(state: &mut GameState, owner: Seat, source: Seat) -> bool {
+    if !state.players[owner.index()].alive || !state.players[source.index()].alive {
+        state.stack.pop();
+        return false;
+    }
+    let has_equip = EquipSlot::ALL
+        .iter()
+        .any(|&slot| qiaobian_equip_slot_movable(state, source, slot));
+    let has_judge = state
+        .zones
+        .judge_zone(source)
+        .iter()
+        .any(|jc| qiaobian_judge_card_movable(state, source, jc.virtual_as));
+    if !has_equip && !has_judge {
+        state.stack.pop();
+        return false;
+    }
+    state.open_decision(owner);
+    true
+}
+
+fn qiaobian_step_move_select_dest(
+    state: &mut GameState,
+    owner: Seat,
+    source: Seat,
+    card: CardId,
+    kind: QiaobianMoveKind,
+) -> bool {
+    if !state.players[owner.index()].alive
+        || qiaobian_move_dests(state, source, card, kind).is_empty()
+    {
+        state.stack.pop();
+        return false;
+    }
+    state.open_decision(owner);
+    true
+}
+
+fn qiaobian_prompt_select_discard(state: &GameState, owner: Seat) -> PromptKind {
+    PromptKind::SelectCards {
+        min_count: 1,
+        max_count: 1,
+        allow_pass: true,
+        selectable_cards: state.zones.hand(owner).to_vec(),
+        reason: SelectCardsReason::QiaobianSkip,
+        is_combinatorial: false,
     }
 }
 
-fn qiaobian_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    match frame.stage {
-        QIAOBIAN_SELECT_DISCARD => Some(PromptKind::SelectCards {
-            min_count: 1,
-            max_count: 1,
-            allow_pass: true,
-            selectable_cards: state.zones.hand(frame.owner).to_vec(),
-            reason: SelectCardsReason::QiaobianSkip,
-            is_combinatorial: false,
-        }),
-        QIAOBIAN_DRAW_SELECT_TARGETS => {
-            let eligible = other_alive_seats_with_hand(state, frame.owner);
-            let max_count = 2u8.min(eligible.len() as u8);
-            Some(PromptKind::SelectTargets {
-                min_count: 1,
-                max_count,
-                allow_pass: false,
-                eligible_targets: eligible.as_slice().to_vec(),
-                reason: SelectTargetsReason::QiaobianDraw,
-            })
-        }
-        QIAOBIAN_MOVE_SELECT_SOURCE => {
-            let eligible = qiaobian_movable_sources(state, frame.owner);
-            Some(PromptKind::SelectTargets {
-                min_count: 1,
-                max_count: 1,
-                allow_pass: true,
-                eligible_targets: eligible.as_slice().to_vec(),
-                reason: SelectTargetsReason::QiaobianMoveSource,
-            })
-        }
-        QIAOBIAN_MOVE_PICK_CARD => {
-            let src = frame.target?;
-            let equips: Vec<CardView> = EquipSlot::ALL
-                .iter()
-                .filter(|&&slot| qiaobian_equip_slot_movable(state, src, slot))
-                .filter_map(|&slot| state.zones.equip(src, slot).map(CardView::from_card_id))
-                .collect();
-            let judge_zone: Vec<JudgeCardView> = state
-                .zones
-                .judge_zone(src)
-                .iter()
-                .filter(|jc| qiaobian_judge_card_movable(state, src, jc.virtual_as))
-                .map(|jc| JudgeCardView {
-                    card: CardView::from_card_id(jc.card_id),
-                    virtual_as: jc.virtual_as,
-                })
-                .collect();
-            Some(PromptKind::ChooseZoneCard {
-                target: src,
-                hand_slots: Vec::new(),
-                allow_hand: false,
-                allow_equip: !equips.is_empty(),
-                allow_judge: !judge_zone.is_empty(),
-                equips,
-                judge_zone,
-                reason: ChooseZoneReason::QiaobianMove,
-            })
-        }
-        QIAOBIAN_MOVE_SELECT_DEST => {
-            let eligible = qiaobian_dests_for_frame(state, frame);
-            Some(PromptKind::SelectTargets {
-                min_count: 1,
-                max_count: 1,
-                allow_pass: false,
-                eligible_targets: eligible.as_slice().to_vec(),
-                reason: SelectTargetsReason::QiaobianMoveDest,
-            })
-        }
-        _ => None,
+fn qiaobian_prompt_draw_select_targets(state: &GameState, owner: Seat) -> PromptKind {
+    let eligible = other_alive_seats_with_hand(state, owner);
+    let max_count = 2u8.min(eligible.len() as u8);
+    PromptKind::SelectTargets {
+        min_count: 1,
+        max_count,
+        allow_pass: false,
+        eligible_targets: eligible.as_slice().to_vec(),
+        reason: SelectTargetsReason::QiaobianDraw,
     }
 }
 
-fn qiaobian_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match frame.stage {
-        QIAOBIAN_SELECT_DISCARD => Some("SelectCards"),
-        QIAOBIAN_DRAW_SELECT_TARGETS | QIAOBIAN_MOVE_SELECT_SOURCE | QIAOBIAN_MOVE_SELECT_DEST => {
-            Some("SelectTargets")
-        }
-        QIAOBIAN_MOVE_PICK_CARD => Some("ChooseZoneCard"),
-        _ => None,
+fn qiaobian_prompt_move_select_source(state: &GameState, owner: Seat) -> PromptKind {
+    let eligible = qiaobian_movable_sources(state, owner);
+    PromptKind::SelectTargets {
+        min_count: 1,
+        max_count: 1,
+        allow_pass: true,
+        eligible_targets: eligible.as_slice().to_vec(),
+        reason: SelectTargetsReason::QiaobianMoveSource,
     }
 }
 
-fn qiaobian_validate(
+fn qiaobian_prompt_move_pick_card(state: &GameState, source: Seat) -> PromptKind {
+    let equips: Vec<CardView> = EquipSlot::ALL
+        .iter()
+        .filter(|&&slot| qiaobian_equip_slot_movable(state, source, slot))
+        .filter_map(|&slot| state.zones.equip(source, slot).map(CardView::from_card_id))
+        .collect();
+    let judge_zone: Vec<JudgeCardView> = state
+        .zones
+        .judge_zone(source)
+        .iter()
+        .filter(|jc| qiaobian_judge_card_movable(state, source, jc.virtual_as))
+        .map(|jc| JudgeCardView {
+            card: CardView::from_card_id(jc.card_id),
+            virtual_as: jc.virtual_as,
+        })
+        .collect();
+    PromptKind::ChooseZoneCard {
+        target: source,
+        hand_slots: Vec::new(),
+        allow_hand: false,
+        allow_equip: !equips.is_empty(),
+        allow_judge: !judge_zone.is_empty(),
+        equips,
+        judge_zone,
+        reason: ChooseZoneReason::QiaobianMove,
+    }
+}
+
+fn qiaobian_prompt_move_select_dest(
     state: &GameState,
-    frame: &SkillActionFrame,
+    source: Seat,
+    card: CardId,
+    kind: QiaobianMoveKind,
+) -> PromptKind {
+    let eligible = qiaobian_move_dests(state, source, card, kind);
+    PromptKind::SelectTargets {
+        min_count: 1,
+        max_count: 1,
+        allow_pass: false,
+        eligible_targets: eligible.as_slice().to_vec(),
+        reason: SelectTargetsReason::QiaobianMoveDest,
+    }
+}
+
+fn qiaobian_validate_select_discard(
+    state: &GameState,
+    owner: Seat,
     action: &Action,
 ) -> Result<(), ActionError> {
-    match frame.stage {
-        QIAOBIAN_SELECT_DISCARD => match action {
-            Action::Pass => Ok(()),
-            Action::ConfirmCards { cards } => {
-                if cards.len() != 1 {
-                    return Err(ActionError::CardCountOutOfRange {
-                        min: 1,
-                        max: 1,
-                        actual: cards.len() as u8,
-                    });
-                }
-                if state.zones.zone_of(cards[0]) != Zone::Hand(frame.owner) {
-                    return Err(ActionError::InvalidCardSelection(format!(
-                        "card {:?} is not in {:?}'s hand",
-                        cards[0], frame.owner
-                    )));
-                }
-                Ok(())
+    match action {
+        Action::Pass => Ok(()),
+        Action::ConfirmCards { cards } => {
+            if cards.len() != 1 {
+                return Err(ActionError::CardCountOutOfRange {
+                    min: 1,
+                    max: 1,
+                    actual: cards.len() as u8,
+                });
             }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
-        QIAOBIAN_DRAW_SELECT_TARGETS => match action {
-            Action::ConfirmTargets { targets } => {
-                let eligible = other_alive_seats_with_hand(state, frame.owner);
-                let max_count = 2usize.min(eligible.len());
-                if targets.is_empty() || targets.len() > max_count {
-                    return Err(ActionError::InvalidTargetSelection(
-                        "Qiaobian draw target count out of range".into(),
-                    ));
-                }
-                for (i, &t) in targets.iter().enumerate() {
-                    if targets[..i].contains(&t)
-                        || t == frame.owner
-                        || !state.players[t.index()].alive
-                        || state.zones.hand(t).is_empty()
-                    {
-                        return Err(ActionError::InvalidTargetSelection(format!(
-                            "invalid Qiaobian draw target {t:?}"
-                        )));
-                    }
-                }
-                Ok(())
+            if state.zones.zone_of(cards[0]) != Zone::Hand(owner) {
+                return Err(ActionError::InvalidCardSelection(format!(
+                    "card {:?} is not in {owner:?}'s hand",
+                    cards[0]
+                )));
             }
-            Action::Pass => Err(ActionError::PassNotAllowed),
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
-        QIAOBIAN_MOVE_SELECT_SOURCE => match action {
-            Action::Pass => Ok(()),
-            Action::ConfirmTargets { targets } => {
-                if targets.len() != 1 {
-                    return Err(ActionError::InvalidTargetSelection(
-                        "Qiaobian move source requires exactly 1 target".into(),
-                    ));
-                }
-                let src = targets[0];
-                if !qiaobian_movable_sources(state, frame.owner).contains(&src) {
-                    return Err(ActionError::InvalidTargetSelection(format!(
-                        "{src:?} has no movable field card"
-                    )));
-                }
-                Ok(())
-            }
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
-        QIAOBIAN_MOVE_PICK_CARD => {
-            let Some(src) = frame.target else {
-                return Err(ActionError::NoActivePrompt);
-            };
-            match action {
-                Action::PickZoneCard { pick } => match pick {
-                    ZoneCardPick::Hand { .. } => Err(ActionError::InvalidZonePick(
-                        "hand pick not allowed for Qiaobian".into(),
-                    )),
-                    ZoneCardPick::Equip { slot } => {
-                        if qiaobian_equip_slot_movable(state, src, *slot) {
-                            Ok(())
-                        } else {
-                            Err(ActionError::InvalidZonePick(format!(
-                                "equip slot {slot:?} on {src:?} is not movable"
-                            )))
-                        }
-                    }
-                    ZoneCardPick::Judge { index } => {
-                        if qiaobian_movable_judge_card(state, src, *index).is_some() {
-                            Ok(())
-                        } else {
-                            Err(ActionError::InvalidZonePick(format!(
-                                "judge index {index} out of bounds for movable judge cards on {src:?}"
-                            )))
-                        }
-                    }
-                },
-                _ => Err(ActionError::WrongActionForPrompt),
-            }
+            Ok(())
         }
-        QIAOBIAN_MOVE_SELECT_DEST => match action {
-            Action::ConfirmTargets { targets } => {
-                if targets.len() != 1 {
-                    return Err(ActionError::InvalidTargetSelection(
-                        "Qiaobian move destination requires exactly 1 target".into(),
-                    ));
-                }
-                let dst = targets[0];
-                if !qiaobian_dests_for_frame(state, frame).contains(&dst) {
-                    return Err(ActionError::InvalidTargetSelection(format!(
-                        "{dst:?} is not a valid Qiaobian move destination"
-                    )));
-                }
-                Ok(())
-            }
-            Action::Pass => Err(ActionError::PassNotAllowed),
-            _ => Err(ActionError::WrongActionForPrompt),
-        },
-        _ => Err(ActionError::NoActivePrompt),
+        _ => Err(ActionError::WrongActionForPrompt),
     }
 }
 
-fn qiaobian_apply<S: EventSink>(
+fn qiaobian_validate_draw_select_targets(
+    state: &GameState,
+    owner: Seat,
+    action: &Action,
+) -> Result<(), ActionError> {
+    match action {
+        Action::ConfirmTargets { targets } => {
+            let eligible = other_alive_seats_with_hand(state, owner);
+            let max_count = 2usize.min(eligible.len());
+            if targets.is_empty() || targets.len() > max_count {
+                return Err(ActionError::InvalidTargetSelection(
+                    "Qiaobian draw target count out of range".into(),
+                ));
+            }
+            for (i, &t) in targets.iter().enumerate() {
+                if targets[..i].contains(&t)
+                    || t == owner
+                    || !state.players[t.index()].alive
+                    || state.zones.hand(t).is_empty()
+                {
+                    return Err(ActionError::InvalidTargetSelection(format!(
+                        "invalid Qiaobian draw target {t:?}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Action::Pass => Err(ActionError::PassNotAllowed),
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+fn qiaobian_validate_move_select_source(
+    state: &GameState,
+    owner: Seat,
+    action: &Action,
+) -> Result<(), ActionError> {
+    match action {
+        Action::Pass => Ok(()),
+        Action::ConfirmTargets { targets } => {
+            if targets.len() != 1 {
+                return Err(ActionError::InvalidTargetSelection(
+                    "Qiaobian move source requires exactly 1 target".into(),
+                ));
+            }
+            let src = targets[0];
+            if !qiaobian_movable_sources(state, owner).contains(&src) {
+                return Err(ActionError::InvalidTargetSelection(format!(
+                    "{src:?} has no movable field card"
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+fn qiaobian_validate_move_pick_card(
+    state: &GameState,
+    source: Seat,
+    action: &Action,
+) -> Result<(), ActionError> {
+    match action {
+        Action::PickZoneCard { pick } => match pick {
+            ZoneCardPick::Hand { .. } => Err(ActionError::InvalidZonePick(
+                "hand pick not allowed for Qiaobian".into(),
+            )),
+            ZoneCardPick::Equip { slot } => {
+                if qiaobian_equip_slot_movable(state, source, *slot) {
+                    Ok(())
+                } else {
+                    Err(ActionError::InvalidZonePick(format!(
+                        "equip slot {slot:?} on {source:?} is not movable"
+                    )))
+                }
+            }
+            ZoneCardPick::Judge { index } => {
+                if qiaobian_movable_judge_card(state, source, *index).is_some() {
+                    Ok(())
+                } else {
+                    Err(ActionError::InvalidZonePick(format!(
+                        "judge index {index} out of bounds for movable judge cards on {source:?}"
+                    )))
+                }
+            }
+        },
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+fn qiaobian_validate_move_select_dest(
+    state: &GameState,
+    source: Seat,
+    card: CardId,
+    kind: QiaobianMoveKind,
+    action: &Action,
+) -> Result<(), ActionError> {
+    match action {
+        Action::ConfirmTargets { targets } => {
+            if targets.len() != 1 {
+                return Err(ActionError::InvalidTargetSelection(
+                    "Qiaobian move destination requires exactly 1 target".into(),
+                ));
+            }
+            let dst = targets[0];
+            if !qiaobian_move_dests(state, source, card, kind).contains(&dst) {
+                return Err(ActionError::InvalidTargetSelection(format!(
+                    "{dst:?} is not a valid Qiaobian move destination"
+                )));
+            }
+            Ok(())
+        }
+        Action::Pass => Err(ActionError::PassNotAllowed),
+        _ => Err(ActionError::WrongActionForPrompt),
+    }
+}
+
+fn qiaobian_apply_select_discard<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
-    mut frame: SkillActionFrame,
+    owner: Seat,
+    phase: Phase,
+    phase_frame_idx: Option<u8>,
     action: Action,
     sink: &mut S,
 ) {
-    match (frame.stage, action) {
-        (QIAOBIAN_SELECT_DISCARD, Action::ConfirmCards { cards }) => {
-            let Some(&card_id) = cards.first() else {
+    let Action::ConfirmCards { cards } = action else {
+        state.stack.pop();
+        return;
+    };
+    let Some(&card_id) = cards.first() else {
+        state.stack.pop();
+        return;
+    };
+    if let Some(pf) = subject_phase_frame_mut(state, phase_frame_idx) {
+        pf.stage = PhaseStage::Exit;
+    }
+    sink.emit(GameEvent::PhaseSkipped { seat: owner, phase });
+    match phase {
+        Phase::Draw => replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::Wei(WeiSkillState::QiaobianDrawSelectTargets),
+            ),
+        ),
+        Phase::Play => replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::Wei(WeiSkillState::QiaobianMoveSelectSource),
+            ),
+        ),
+        _ => {
+            state.stack.pop();
+        }
+    }
+    push_move_cards(
+        state,
+        &[(card_id, Zone::DiscardPile, None)],
+        MoveReason::Discard,
+        Some(actor),
+    );
+}
+
+fn qiaobian_apply_draw_select_targets(state: &mut GameState, owner: Seat, action: Action) {
+    if let Action::ConfirmTargets { targets } = action {
+        let mut chosen = FixedVec::<Seat, 8>::new();
+        for &t in &targets {
+            let _ = chosen.try_push(t);
+        }
+        replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::Wei(WeiSkillState::QiaobianDrawPickLoop {
+                    targets: chosen,
+                    cursor: 0,
+                }),
+            ),
+        );
+    } else {
+        state.stack.pop();
+    }
+}
+
+fn qiaobian_apply_move_select_source(state: &mut GameState, owner: Seat, action: Action) {
+    if let Action::ConfirmTargets { targets } = action
+        && let Some(&source) = targets.first()
+    {
+        replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::Wei(WeiSkillState::QiaobianMovePickCard { source }),
+            ),
+        );
+    } else {
+        state.stack.pop();
+    }
+}
+
+fn qiaobian_apply_move_pick_card(state: &mut GameState, owner: Seat, source: Seat, action: Action) {
+    let Action::PickZoneCard { pick } = action else {
+        state.stack.pop();
+        return;
+    };
+    match pick {
+        ZoneCardPick::Equip { slot } => {
+            let Some(card) = state.zones.equip(source, slot) else {
                 state.stack.pop();
                 return;
             };
-            let phase_code = frame.aux[3];
-            if let Some(pf) = subject_phase_frame_mut(state, frame.subject_frame_idx) {
-                pf.stage = PhaseStage::Exit;
-            }
-            if let Some(phase) = qiaobian_code_to_phase(phase_code) {
-                sink.emit(GameEvent::PhaseSkipped {
-                    seat: frame.owner,
-                    phase,
-                });
-            }
-            match phase_code {
-                QIAOBIAN_PHASE_DRAW => {
-                    frame.stage = QIAOBIAN_DRAW_SELECT_TARGETS;
-                    if let Some(slot) = state.stack.last_mut() {
-                        slot.frame = Frame::SkillAction(frame);
-                    }
-                }
-                QIAOBIAN_PHASE_PLAY => {
-                    frame.stage = QIAOBIAN_MOVE_SELECT_SOURCE;
-                    if let Some(slot) = state.stack.last_mut() {
-                        slot.frame = Frame::SkillAction(frame);
-                    }
-                }
-                _ => {
-                    state.stack.pop();
-                }
-            }
+            replace_top_skill_action(
+                state,
+                SkillActionFrame::new(
+                    owner,
+                    SkillActionState::Wei(WeiSkillState::QiaobianMoveSelectDest {
+                        source,
+                        card,
+                        kind: QiaobianMoveKind::Equip(slot),
+                    }),
+                ),
+            );
+        }
+        ZoneCardPick::Judge { index } => {
+            let Some(jc) = qiaobian_movable_judge_card(state, source, index) else {
+                state.stack.pop();
+                return;
+            };
+            replace_top_skill_action(
+                state,
+                SkillActionFrame::new(
+                    owner,
+                    SkillActionState::Wei(WeiSkillState::QiaobianMoveSelectDest {
+                        source,
+                        card: jc.card_id,
+                        kind: QiaobianMoveKind::Judge(jc.virtual_as),
+                    }),
+                ),
+            );
+        }
+        ZoneCardPick::Hand { .. } => {
+            state.stack.pop();
+        }
+    }
+}
+
+fn qiaobian_apply_move_select_dest(
+    state: &mut GameState,
+    actor: Seat,
+    card: CardId,
+    kind: QiaobianMoveKind,
+    action: Action,
+) {
+    state.stack.pop();
+    let Action::ConfirmTargets { targets } = action else {
+        return;
+    };
+    let Some(&dst) = targets.first() else {
+        return;
+    };
+    match kind {
+        QiaobianMoveKind::Equip(slot) => {
             push_move_cards(
                 state,
-                &[(card_id, Zone::DiscardPile, None)],
-                MoveReason::Discard,
+                &[(card, Zone::EquipmentZone(dst, slot), None)],
+                MoveReason::Rule,
                 Some(actor),
             );
         }
-        (QIAOBIAN_DRAW_SELECT_TARGETS, Action::ConfirmTargets { targets }) => {
-            frame.targets.clear();
-            for &t in &targets {
-                let _ = frame.targets.try_push(t);
-            }
-            frame.aux[0] = 0;
-            frame.stage = QIAOBIAN_DRAW_PICK_LOOP;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
-        }
-        (QIAOBIAN_MOVE_SELECT_SOURCE, Action::ConfirmTargets { targets }) => {
-            let Some(&src) = targets.first() else {
-                state.stack.pop();
-                return;
-            };
-            frame.target = Some(src);
-            frame.stage = QIAOBIAN_MOVE_PICK_CARD;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
-        }
-        (QIAOBIAN_MOVE_PICK_CARD, Action::PickZoneCard { pick }) => {
-            let Some(src) = frame.target else {
-                state.stack.pop();
-                return;
-            };
-            match pick {
-                ZoneCardPick::Equip { slot } => {
-                    let Some(card_id) = state.zones.equip(src, slot) else {
-                        state.stack.pop();
-                        return;
-                    };
-                    frame.card = Some(card_id);
-                    frame.aux[0] = QIAOBIAN_KIND_EQUIP;
-                    frame.aux[1] = slot.index() as u8;
-                    frame.stage = QIAOBIAN_MOVE_SELECT_DEST;
-                    if let Some(slot_entry) = state.stack.last_mut() {
-                        slot_entry.frame = Frame::SkillAction(frame);
-                    }
-                }
-                ZoneCardPick::Judge { index } => {
-                    let Some(jc) = qiaobian_movable_judge_card(state, src, index) else {
-                        state.stack.pop();
-                        return;
-                    };
-                    frame.card = Some(jc.card_id);
-                    frame.aux[0] = QIAOBIAN_KIND_JUDGE;
-                    frame.aux[1] = delayed_trick_code(jc.virtual_as);
-                    frame.stage = QIAOBIAN_MOVE_SELECT_DEST;
-                    if let Some(slot_entry) = state.stack.last_mut() {
-                        slot_entry.frame = Frame::SkillAction(frame);
-                    }
-                }
-                ZoneCardPick::Hand { .. } => {
-                    state.stack.pop();
-                }
-            }
-        }
-        (QIAOBIAN_MOVE_SELECT_DEST, Action::ConfirmTargets { targets }) => {
-            state.stack.pop();
-            let Some(&dst) = targets.first() else {
-                return;
-            };
-            let Some(card_id) = frame.card else {
-                return;
-            };
-            match frame.aux[0] {
-                QIAOBIAN_KIND_EQUIP => {
-                    if let Some(slot) = code_to_equip_slot(frame.aux[1]) {
-                        push_move_cards(
-                            state,
-                            &[(card_id, Zone::EquipmentZone(dst, slot), None)],
-                            MoveReason::Rule,
-                            Some(actor),
-                        );
-                    }
-                }
-                QIAOBIAN_KIND_JUDGE => {
-                    if let Some(kind) = code_to_delayed_trick(frame.aux[1]) {
-                        push_move_cards(
-                            state,
-                            &[(card_id, Zone::JudgeZone(dst), Some(kind))],
-                            MoveReason::Rule,
-                            Some(actor),
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-        _ => {
-            state.stack.pop();
+        QiaobianMoveKind::Judge(virtual_as) => {
+            push_move_cards(
+                state,
+                &[(card, Zone::JudgeZone(dst), Some(virtual_as))],
+                MoveReason::Rule,
+                Some(actor),
+            );
         }
     }
 }

@@ -5,8 +5,7 @@ use rand_core::RngCore;
 use crate::deck::card_def;
 use crate::protocol::ViewerScope;
 use crate::rng::gen_range_u64;
-use crate::skills::SkillId;
-use crate::state::{Frame, GameState};
+use crate::state::{Frame, GameState, ShuStrategySkillState, SkillActionFrame, SkillActionState};
 use crate::types::{CardColor, CardId, CardKind, FixedVec, Role, SEAT_COUNT, Seat, Zone};
 use crate::visibility;
 
@@ -264,13 +263,14 @@ pub fn determinize(
                     };
                 }
             }
-            Frame::SkillAction(sf)
-                if sf.skill_id == SkillId::Guanxing && pinned_draw_pile.is_empty() =>
-            {
-                let keep = sf.pool.len().min(out.zones.draw_pile.len());
-                sf.pool.clear();
+            Frame::SkillAction(SkillActionFrame {
+                state: SkillActionState::ShuStrategy(ShuStrategySkillState::Guanxing { pool }),
+                ..
+            }) if pinned_draw_pile.is_empty() => {
+                let keep = pool.len().min(out.zones.draw_pile.len());
+                pool.clear();
                 for &c in &out.zones.draw_pile.as_slice()[..keep] {
-                    let _ = sf.pool.try_push(c);
+                    let _ = pool.try_push(c);
                 }
             }
             _ => {}
