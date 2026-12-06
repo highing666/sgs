@@ -133,7 +133,11 @@ pub fn is_valid_card_target(
     card_play: &CardPlay,
     target: Seat,
 ) -> bool {
-    if !state.players[user.index()].alive || !state.players[target.index()].alive {
+    if user.0 >= SEAT_COUNT
+        || target.0 >= SEAT_COUNT
+        || !state.players[user.index()].alive
+        || !state.players[target.index()].alive
+    {
         return false;
     }
     if crate::engine::skills::is_card_target_immune(state, user, card_play, target) {

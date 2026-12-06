@@ -668,20 +668,56 @@ fn validate_action_and_legal_actions_enforce_live_decision_truth_on_guanxing_and
 }
 
 #[test]
-fn out_of_range_card_id_in_use_card_and_active_skill_returns_err_without_panicking() {
+fn malformed_out_of_range_action_inputs_return_err_without_panicking() {
     use sgs_core::{
-        ActionError, CARD_COUNT, CardKind, CardSpec, GeneralId, Phase, ScenarioBuilder, SkillId,
-        Suit, validate_action,
+        ActionError, CARD_COUNT, CardAssignment, CardKind, CardSpec, GeneralId, Phase, Prompt,
+        ScenarioBuilder, SkillId, Suit, ZoneCardPick, validate_action,
     };
 
-    let oob_card = CardId(CARD_COUNT as u8);
+    let oob_card = CardId(CARD_COUNT as u8 + 40);
+    let oob_seat = Seat(SEAT_COUNT + 91);
+    let oob_general = GeneralId(255);
 
-    // 1. PlayPhase: Guan Yu (`Wusheng` conversion) + physical `UseCard` + `UseActiveSkill`
+    let assert_rejected_no_panic =
+        |state: &sgs_core::GameState, prompt: &Prompt, action: Action| {
+            assert!(
+                validate_action(state, prompt, &action).is_err(),
+                "validate_action must reject malformed action {action:?}"
+            );
+            let mut cloned = *state;
+            assert!(
+                apply_action(&mut cloned, action.clone(), &mut NoopSink).is_err(),
+                "apply_action must reject malformed action {action:?}"
+            );
+        };
+
+    // 0. DraftLord: out-of-range GeneralId
+    let mut draft_state = GameState::new_match(MatchConfig::standard_eight_player(), 55600);
+    let draft_prompt = match step_until_decision(&mut draft_state, &mut NoopSink) {
+        StepOutcome::NeedDecision(p) => p,
+        other => panic!("expected DraftLord prompt, got {other:?}"),
+    };
+    assert_rejected_no_panic(
+        &draft_state,
+        &draft_prompt,
+        Action::PickGeneral {
+            general_id: oob_general,
+        },
+    );
+
+    // 1. PlayPhase: Guan Yu (`Wusheng`) — out-of-range CardId AND out-of-range Seat across UseCard & UseActiveSkill
     let mut wusheng_runner = ScenarioBuilder::new(55601)
         .seat_general(Seat(0), GeneralId(9)) // 界关羽 (Wusheng)
         .seat_general(Seat(1), GeneralId(4)) // 界甄姬 (Qingguo)
         .enable_all_general_skills()
-        .seat_hand(Seat(0), &[CardSpec::with_suit(CardKind::Jink, Suit::Heart)])
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::with_suit(CardKind::Jink, Suit::Heart),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Collateral),
+            ],
+        )
         .seat_hand(
             Seat(1),
             &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
@@ -690,61 +726,77 @@ fn out_of_range_card_id_in_use_card_and_active_skill_returns_err_without_panicki
         .build();
     let play_prompt = wusheng_runner.expect_prompt(Seat(0));
     assert!(matches!(play_prompt.kind, PromptKind::PlayPhase { .. }));
+    let red_jink = wusheng_runner.state().zones.hand(Seat(0))[0];
+    let phys_slash = wusheng_runner.state().zones.hand(Seat(0))[1];
+    let collateral = wusheng_runner.state().zones.hand(Seat(0))[2];
 
-    // 1a. Conversion Action::UseCard with out-of-range CardId
-    let oob_conv_use_card = Action::UseCard {
-        cards: vec![oob_card],
-        targets: vec![Seat(1)],
-        as_card: Some(CardKind::Slash),
-        recast: false,
-        skill_id: Some(SkillId::Wusheng),
-    };
-    assert!(matches!(
-        validate_action(wusheng_runner.state(), &play_prompt, &oob_conv_use_card),
-        Err(ActionError::InvalidCardSelection(_))
-    ));
-    let mut state_clone = *wusheng_runner.state();
-    assert!(matches!(
-        apply_action(&mut state_clone, oob_conv_use_card, &mut NoopSink),
-        Err(ActionError::InvalidCardSelection(_))
-    ));
+    for bad_action in [
+        // Conversion UseCard with out-of-range CardId
+        Action::UseCard {
+            cards: vec![oob_card],
+            targets: vec![Seat(1)],
+            as_card: Some(CardKind::Slash),
+            recast: false,
+            skill_id: Some(SkillId::Wusheng),
+        },
+        // Conversion UseCard with out-of-range Seat
+        Action::UseCard {
+            cards: vec![red_jink],
+            targets: vec![oob_seat],
+            as_card: Some(CardKind::Slash),
+            recast: false,
+            skill_id: Some(SkillId::Wusheng),
+        },
+        // Conversion UseActiveSkill with out-of-range CardId
+        Action::UseActiveSkill {
+            skill_id: SkillId::Wusheng,
+            cards: vec![oob_card],
+            targets: vec![Seat(1)],
+            option: None,
+        },
+        // Conversion UseActiveSkill with out-of-range Seat
+        Action::UseActiveSkill {
+            skill_id: SkillId::Wusheng,
+            cards: vec![red_jink],
+            targets: vec![oob_seat],
+            option: None,
+        },
+        // Physical UseCard with out-of-range CardId
+        Action::UseCard {
+            cards: vec![oob_card],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        // Physical UseCard (Explicit target) with out-of-range Seat
+        Action::UseCard {
+            cards: vec![phys_slash],
+            targets: vec![oob_seat],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        // Physical UseCard (CollateralPair) with out-of-range armed/victim Seats
+        Action::UseCard {
+            cards: vec![collateral],
+            targets: vec![oob_seat, Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        Action::UseCard {
+            cards: vec![collateral],
+            targets: vec![Seat(1), oob_seat],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    ] {
+        assert_rejected_no_panic(wusheng_runner.state(), &play_prompt, bad_action);
+    }
 
-    // 1b. Conversion Action::UseActiveSkill with out-of-range CardId
-    let oob_conv_active_skill = Action::UseActiveSkill {
-        skill_id: SkillId::Wusheng,
-        cards: vec![oob_card],
-        targets: vec![Seat(1)],
-        option: None,
-    };
-    assert!(matches!(
-        validate_action(wusheng_runner.state(), &play_prompt, &oob_conv_active_skill),
-        Err(ActionError::InvalidCardSelection(_))
-    ));
-    let mut state_clone = *wusheng_runner.state();
-    assert!(matches!(
-        apply_action(&mut state_clone, oob_conv_active_skill, &mut NoopSink),
-        Err(ActionError::InvalidCardSelection(_))
-    ));
-
-    // 1c. Physical Action::UseCard with out-of-range CardId
-    let oob_phys_use_card = Action::UseCard {
-        cards: vec![oob_card],
-        targets: vec![Seat(1)],
-        as_card: None,
-        recast: false,
-        skill_id: None,
-    };
-    assert!(matches!(
-        validate_action(wusheng_runner.state(), &play_prompt, &oob_phys_use_card),
-        Err(ActionError::InvalidCardSelection(_))
-    ));
-    let mut state_clone = *wusheng_runner.state();
-    assert!(matches!(
-        apply_action(&mut state_clone, oob_phys_use_card, &mut NoopSink),
-        Err(ActionError::InvalidCardSelection(_))
-    ));
-
-    // 2. Non-conversion active skill (Liu Bei `Rende`) with out-of-range CardId
+    // 2. Non-conversion active skill (Liu Bei `Rende`): out-of-range CardId & out-of-range Seat
     let mut rende_runner = ScenarioBuilder::new(55602)
         .seat_general(Seat(0), GeneralId(8)) // 界刘备 (Rende)
         .enable_all_general_skills()
@@ -752,19 +804,25 @@ fn out_of_range_card_id_in_use_card_and_active_skill_returns_err_without_panicki
         .start_at(Seat(0), Phase::Play)
         .build();
     let rende_prompt = rende_runner.expect_prompt(Seat(0));
-    let oob_rende = Action::UseActiveSkill {
-        skill_id: SkillId::Rende,
-        cards: vec![oob_card],
-        targets: vec![Seat(1)],
-        option: None,
-    };
-    assert!(matches!(
-        validate_action(rende_runner.state(), &rende_prompt, &oob_rende),
-        Err(ActionError::InvalidCardSelection(_))
-    ));
+    let rende_card = rende_runner.state().zones.hand(Seat(0))[0];
+    for bad_action in [
+        Action::UseActiveSkill {
+            skill_id: SkillId::Rende,
+            cards: vec![oob_card],
+            targets: vec![Seat(1)],
+            option: None,
+        },
+        Action::UseActiveSkill {
+            skill_id: SkillId::Rende,
+            cards: vec![rende_card],
+            targets: vec![oob_seat],
+            option: None,
+        },
+    ] {
+        assert_rejected_no_panic(rende_runner.state(), &rende_prompt, bad_action);
+    }
 
-    // 3. Response conversion (Zhen Ji `Qingguo`) with out-of-range CardId
-    let red_jink = wusheng_runner.state().zones.hand(Seat(0))[0];
+    // 3. RespondCard (physical & conversion) with out-of-range CardId
     wusheng_runner.act(
         Seat(0),
         Action::UseCard {
@@ -777,13 +835,216 @@ fn out_of_range_card_id_in_use_card_and_active_skill_returns_err_without_panicki
     );
     let resp_prompt = wusheng_runner.expect_prompt(Seat(1));
     assert!(matches!(resp_prompt.kind, PromptKind::RespondCard { .. }));
-    let oob_qingguo = Action::SubmitResponse {
-        cards: vec![oob_card],
-        as_card: Some(CardKind::Jink),
-        skill_id: Some(SkillId::Qingguo),
-    };
+    for bad_action in [
+        Action::SubmitResponse {
+            cards: vec![oob_card],
+            as_card: Some(CardKind::Jink),
+            skill_id: Some(SkillId::Qingguo),
+        },
+        Action::SubmitResponse {
+            cards: vec![oob_card],
+            as_card: None,
+            skill_id: None,
+        },
+    ] {
+        assert_rejected_no_panic(wusheng_runner.state(), &resp_prompt, bad_action);
+    }
+
+    // 4. ChooseZoneCard (Dismantlement): out-of-range HiddenHandSlot & Judge index
+    let mut pick_runner = ScenarioBuilder::new(55608)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Dismantlement)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let pick_dism = pick_runner.state().zones.hand(Seat(0))[0];
+    pick_runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![pick_dism],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let pick_prompt =
+        pick_runner.pass_until(|p| matches!(p.kind, PromptKind::ChooseZoneCard { .. }));
+    for bad_action in [
+        Action::PickZoneCard {
+            pick: ZoneCardPick::Hand {
+                slot: HiddenHandSlot(99),
+            },
+        },
+        Action::PickZoneCard {
+            pick: ZoneCardPick::Judge { index: 99 },
+        },
+    ] {
+        assert_rejected_no_panic(pick_runner.state(), &pick_prompt, bad_action);
+    }
+
+    // 5. SelectCards (Phase::Discard): out-of-range CardId
+    let mut discard_runner = ScenarioBuilder::new(55603)
+        .seat_hp(Seat(0), 1, 4)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .start_at(Seat(0), Phase::Discard)
+        .build();
+    let disc_prompt = discard_runner.expect_prompt(Seat(0));
+    assert!(matches!(disc_prompt.kind, PromptKind::SelectCards { .. }));
+    assert_rejected_no_panic(
+        discard_runner.state(),
+        &disc_prompt,
+        Action::ConfirmCards {
+            cards: vec![oob_card],
+        },
+    );
+
+    // 6. GuanxingArrange & ChooseTriggerSkill: out-of-range CardId & wrong SkillId
+    let mut gx_runner = ScenarioBuilder::new(55604)
+        .seat_general(Seat(0), GeneralId(13)) // 标诸葛亮 (Guanxing)
+        .enable_all_general_skills()
+        .start_at(Seat(0), Phase::Prepare)
+        .build();
+    let trig_prompt = gx_runner.expect_prompt(Seat(0));
     assert!(matches!(
-        validate_action(wusheng_runner.state(), &resp_prompt, &oob_qingguo),
-        Err(ActionError::InvalidCardSelection(_))
+        trig_prompt.kind,
+        PromptKind::ChooseTriggerSkill { .. }
     ));
+    assert_rejected_no_panic(
+        gx_runner.state(),
+        &trig_prompt,
+        Action::TriggerSkill {
+            skill_id: SkillId::Wusheng,
+        },
+    );
+    gx_runner.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Guanxing,
+        },
+    );
+    let gx_prompt = gx_runner.expect_prompt(Seat(0));
+    let gx_len = match &gx_prompt.kind {
+        PromptKind::GuanxingArrange { cards } => cards.len(),
+        other => panic!("expected GuanxingArrange, got {other:?}"),
+    };
+    assert_rejected_no_panic(
+        gx_runner.state(),
+        &gx_prompt,
+        Action::SubmitGuanxing {
+            top: vec![oob_card; gx_len],
+            bottom: vec![],
+        },
+    );
+
+    // 7. DistributeCards (Yiji): out-of-range CardId & out-of-range Seat
+    let mut yiji_runner = ScenarioBuilder::new(55605)
+        .seat_general(Seat(1), GeneralId(2)) // 界郭嘉 (Yiji)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let s0_slash = yiji_runner.state().zones.hand(Seat(0))[0];
+    yiji_runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![s0_slash],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    yiji_runner.act(Seat(1), Action::Pass);
+    yiji_runner.act(
+        Seat(1),
+        Action::TriggerSkill {
+            skill_id: SkillId::Yiji,
+        },
+    );
+    let yiji_prompt = yiji_runner.expect_prompt(Seat(1));
+    let yiji_card = yiji_runner.state().zones.hand(Seat(1))[0];
+    for bad_action in [
+        Action::SubmitDistribution {
+            assignments: vec![CardAssignment {
+                card_id: oob_card,
+                target: Seat(0),
+            }],
+        },
+        Action::SubmitDistribution {
+            assignments: vec![CardAssignment {
+                card_id: yiji_card,
+                target: oob_seat,
+            }],
+        },
+    ] {
+        assert_rejected_no_panic(yiji_runner.state(), &yiji_prompt, bad_action);
+    }
+
+    // 8. SelectTargets (Tuxi) & ChooseOption (Fanjian): out-of-range Seat & option_index
+    let mut tuxi_runner = ScenarioBuilder::new(55606)
+        .seat_general(Seat(0), GeneralId(3)) // 界张辽 (Tuxi)
+        .enable_all_general_skills()
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Draw)
+        .build();
+    tuxi_runner.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Tuxi,
+        },
+    );
+    let target_prompt = tuxi_runner.expect_prompt(Seat(0));
+    assert!(matches!(
+        target_prompt.kind,
+        PromptKind::SelectTargets { .. }
+    ));
+    assert_rejected_no_panic(
+        tuxi_runner.state(),
+        &target_prompt,
+        Action::ConfirmTargets {
+            targets: vec![oob_seat],
+        },
+    );
+
+    let mut fanjian_runner = ScenarioBuilder::new(55607)
+        .seat_general(Seat(0), GeneralId(20)) // 界周瑜 (Fanjian)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let fj_card = fanjian_runner.state().zones.hand(Seat(0))[0];
+    fanjian_runner.act(
+        Seat(0),
+        Action::UseActiveSkill {
+            skill_id: SkillId::Fanjian,
+            cards: vec![fj_card],
+            targets: vec![Seat(1)],
+            option: None,
+        },
+    );
+    let opt_prompt = fanjian_runner.expect_prompt(Seat(1));
+    assert!(matches!(opt_prompt.kind, PromptKind::ChooseOption { .. }));
+    assert_eq!(
+        validate_action(
+            fanjian_runner.state(),
+            &opt_prompt,
+            &Action::SelectOption { option_index: 99 },
+        ),
+        Err(ActionError::InvalidOptionIndex(99))
+    );
+    let mut cloned = *fanjian_runner.state();
+    assert_eq!(
+        apply_action(
+            &mut cloned,
+            Action::SelectOption { option_index: 99 },
+            &mut NoopSink
+        ),
+        Err(ActionError::InvalidOptionIndex(99))
+    );
 }

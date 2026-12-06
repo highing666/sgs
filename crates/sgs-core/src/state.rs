@@ -249,6 +249,11 @@ impl CardZones {
     }
 
     #[inline]
+    pub(crate) fn try_zone_of(&self, card_id: CardId) -> Option<Zone> {
+        self.card_zone.get(card_id.index()).copied()
+    }
+
+    #[inline]
     pub fn processing_virtual_as(&self, card_id: CardId) -> Option<CardKind> {
         self.processing_virtual_as[card_id.index()]
     }

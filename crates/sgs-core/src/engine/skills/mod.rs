@@ -120,11 +120,10 @@ pub(crate) fn replace_top_skill_action(state: &mut GameState, frame: SkillAction
 
 #[inline]
 pub(crate) fn is_hand_or_equip(state: &GameState, seat: Seat, card_id: CardId) -> bool {
-    card_id.index() < crate::types::CARD_COUNT
-        && matches!(
-            state.zones.zone_of(card_id),
-            Zone::Hand(s) | Zone::EquipmentZone(s, _) if s == seat
-        )
+    matches!(
+        state.zones.try_zone_of(card_id),
+        Some(Zone::Hand(s) | Zone::EquipmentZone(s, _)) if s == seat
+    )
 }
 
 // =============================================================================

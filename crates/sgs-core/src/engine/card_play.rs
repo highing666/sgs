@@ -271,15 +271,13 @@ fn card_matches_conversion(
     spec: &VirtualConversionSpec,
     card_id: CardId,
 ) -> bool {
-    if card_id.index() >= CARD_COUNT {
+    let Some(zone) = state.zones.try_zone_of(card_id) else {
         return false;
-    }
+    };
     let hand_banned = state.players[seat.index()].hand_cards_banned_until_turn_end;
     let in_zone = match spec.zone_rule {
-        SourceZoneRule::HandOnly => {
-            !hand_banned && state.zones.zone_of(card_id) == Zone::Hand(seat)
-        }
-        SourceZoneRule::HandOrEquip => match state.zones.zone_of(card_id) {
+        SourceZoneRule::HandOnly => !hand_banned && zone == Zone::Hand(seat),
+        SourceZoneRule::HandOrEquip => match zone {
             Zone::Hand(s) => s == seat && !hand_banned,
             Zone::EquipmentZone(s, _) => s == seat,
             _ => false,
@@ -1085,6 +1083,9 @@ pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<Playa
 
 #[inline]
 fn is_valid_collateral_victim(state: &GameState, armed: Seat, victim: Seat) -> bool {
+    if armed.0 >= crate::types::SEAT_COUNT || victim.0 >= crate::types::SEAT_COUNT {
+        return false;
+    }
     in_attack_range(state, armed, victim)
         && !crate::engine::skills::is_card_target_immune(
             state,
@@ -1131,6 +1132,11 @@ pub(crate) fn validate_play_phase_use_card(
     recast: bool,
     skill_id: Option<SkillId>,
 ) -> Result<(), ActionError> {
+    if let Some(&bad) = targets.iter().find(|t| t.0 >= crate::types::SEAT_COUNT) {
+        return Err(ActionError::InvalidTargetSelection(format!(
+            "target {bad:?} is out of range"
+        )));
+    }
     let (play, allow_halberd) = if let Some(sid) = skill_id {
         // Thin UseCard bridge for dual-mode Guose (stays in active-skill module).
         if sid == SkillId::Guose {
@@ -1188,7 +1194,7 @@ pub(crate) fn validate_play_phase_use_card(
             });
         }
         let card_id = cards[0];
-        if card_id.index() >= CARD_COUNT || state.zones.zone_of(card_id) != Zone::Hand(actor) {
+        if state.zones.try_zone_of(card_id) != Some(Zone::Hand(actor)) {
             return Err(ActionError::InvalidCardSelection(format!(
                 "card {card_id:?} is not in {actor:?}'s hand"
             )));
@@ -1322,6 +1328,11 @@ pub(crate) fn validate_play_phase_active_skill(
     if let Some(&bad) = cards.iter().find(|c| c.index() >= CARD_COUNT) {
         return Err(ActionError::InvalidCardSelection(format!(
             "card {bad:?} is out of range"
+        )));
+    }
+    if let Some(&bad) = targets.iter().find(|t| t.0 >= crate::types::SEAT_COUNT) {
+        return Err(ActionError::InvalidTargetSelection(format!(
+            "target {bad:?} is out of range"
         )));
     }
     if let Some(res) =

@@ -156,15 +156,15 @@ impl CardPool {
     /// O(1) membership test with zero heap allocation.
     #[inline]
     pub(crate) fn contains(self, state: &GameState, card_id: CardId) -> bool {
-        if card_id.index() >= CARD_COUNT {
+        let Some(zone) = state.zones.try_zone_of(card_id) else {
             return false;
-        }
+        };
         match self {
-            Self::Hand(seat) => state.zones.zone_of(card_id) == Zone::Hand(seat),
+            Self::Hand(seat) => zone == Zone::Hand(seat),
             Self::HandAndEquip {
                 seat,
                 equip_slot_mask,
-            } => match state.zones.zone_of(card_id) {
+            } => match zone {
                 Zone::Hand(s) => s == seat,
                 Zone::EquipmentZone(s, slot) => s == seat && equip_slot_mask.contains(slot),
                 _ => false,
@@ -931,7 +931,7 @@ impl Decision {
                         if cards[..i].contains(&c) {
                             return Err(ActionError::DuplicateCard(c));
                         }
-                        if c.index() >= CARD_COUNT || state.zones.zone_of(c) != Zone::Hand(seat) {
+                        if state.zones.try_zone_of(c) != Some(Zone::Hand(seat)) {
                             return Err(ActionError::InvalidCardSelection(format!(
                                 "card {c:?} is not in {seat:?}'s hand"
                             )));
