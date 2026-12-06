@@ -1,15 +1,18 @@
 import { create } from "zustand";
 
 import type {
+  Action,
   ClientMessage,
   ErrorCode,
   HealthResponse,
   MemberId,
+  PromptId,
   RoomControl,
   RoomPublicState,
   RoomSettings,
   ServerMessage,
 } from "../generated/protocol";
+import { useTableStore } from "./useTableStore";
 
 export type WsStatus = "disconnected" | "connecting" | "connected" | "error";
 
@@ -48,6 +51,12 @@ interface RoomStoreState {
   transferHost: (targetMemberId: MemberId) => void;
   takeoverHost: (passcode: string | null) => void;
   leaveRoom: () => void;
+  startMatch: () => void;
+  setAiManaged: (memberId: MemberId, enabled: boolean) => void;
+  reclaimSeat: () => void;
+  abortMatch: (confirmed: boolean) => void;
+  rematch: () => void;
+  submitAction: (promptId: PromptId, action: Action) => void;
   clearError: () => void;
 }
 
@@ -194,6 +203,7 @@ export const useRoomStore = create<RoomStoreState>((set, get) => ({
           ) {
             // Member left or was kicked from the Lobby.
             removeStorage(SESSION_TOKEN_STORAGE_KEY);
+            useTableStore.getState().resetTable();
             set({
               room: null,
               myMemberId: null,
@@ -201,10 +211,28 @@ export const useRoomStore = create<RoomStoreState>((set, get) => ({
               sessionToken: null,
             });
           } else {
+            if (msg.room.phase === "Lobby") {
+              useTableStore.getState().resetTable();
+            }
             set({ room: msg.room });
           }
           break;
         }
+
+        case "GameFrame":
+          useTableStore
+            .getState()
+            .applyGameFrame(msg.match_id, msg.view, msg.events, msg.drafting);
+          break;
+
+        case "ReplayReady":
+          useTableStore.getState().setReplayReady({
+            matchId: msg.match_id,
+            result: msg.result,
+            finalStateHashHex: msg.final_state_hash_hex,
+            totalActions: msg.total_actions,
+          });
+          break;
 
         case "Error":
           if (msg.code === "SessionSuperseded") {
@@ -232,6 +260,7 @@ export const useRoomStore = create<RoomStoreState>((set, get) => ({
           break;
 
         case "ActionRejected":
+          useTableStore.getState().setActionError(msg.reason);
           set({
             errorNotice: { code: "InvalidPhase", reason: msg.reason },
           });
@@ -363,6 +392,7 @@ export const useRoomStore = create<RoomStoreState>((set, get) => ({
       control: { type: "LeaveRoom" },
     });
     removeStorage(SESSION_TOKEN_STORAGE_KEY);
+    useTableStore.getState().resetTable();
     set({
       room: null,
       myMemberId: null,
@@ -371,6 +401,44 @@ export const useRoomStore = create<RoomStoreState>((set, get) => ({
       supersededNotice: null,
       errorNotice: null,
     });
+  },
+
+  startMatch: () => {
+    get().sendRoomControl({ type: "StartMatch" });
+  },
+
+  setAiManaged: (memberId: MemberId, enabled: boolean) => {
+    get().sendRoomControl({
+      type: "SetAiManaged",
+      member_id: memberId,
+      enabled,
+    });
+  },
+
+  reclaimSeat: () => {
+    get().sendRoomControl({ type: "ReclaimSeat" });
+  },
+
+  abortMatch: (confirmed: boolean) => {
+    get().sendRoomControl({ type: "AbortMatch", confirmed });
+  },
+
+  rematch: () => {
+    get().sendRoomControl({ type: "Rematch" });
+  },
+
+  submitAction: (promptId: PromptId, action: Action) => {
+    const { socket } = get();
+    useTableStore.getState().clearActionError();
+    if (
+      !sendClientMessage(socket, {
+        type: "SubmitAction",
+        prompt_id: promptId,
+        action,
+      })
+    ) {
+      useTableStore.getState().setActionError("当前连接未就绪，无法提交操作");
+    }
   },
 
   clearError: () => set({ errorNotice: null }),

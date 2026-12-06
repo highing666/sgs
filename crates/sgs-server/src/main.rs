@@ -25,6 +25,14 @@ struct Cli {
     /// Directory where finished match Replay JSON archives are persisted.
     #[arg(long, default_value = "replays")]
     replays_dir: PathBuf,
+
+    /// Optional fixed RNG seed for deterministic match generation (testing/E2E).
+    #[arg(long)]
+    fixed_seed: Option<u64>,
+
+    /// Optional override for AI minimum step pacing delay in milliseconds (testing/E2E).
+    #[arg(long)]
+    ai_min_step_delay_ms: Option<u32>,
 }
 
 #[tokio::main]
@@ -64,6 +72,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         web_dir: cli.web_dir,
         replays_dir: cli.replays_dir,
         admin_passcode: Some(admin_passcode),
+        fixed_seed: cli.fixed_seed,
+        ai_min_step_delay_override_ms: cli.ai_min_step_delay_ms,
+        human_turn_timeout_override: None,
     });
 
     axum::serve(

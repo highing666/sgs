@@ -1,6 +1,7 @@
 use std::io;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::Uri;
@@ -12,6 +13,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use crate::protocol::{HealthResponse, PROTOCOL_VERSION};
 use crate::room::RoomHub;
 
+mod match_session;
 pub mod protocol;
 mod room;
 mod static_assets;
@@ -26,6 +28,12 @@ pub struct ServerConfig {
     /// Optional fixed one-time admin host takeover passcode (for deterministic tests or CLI startup).
     /// When `None`, a cryptographically random passcode is generated automatically.
     pub admin_passcode: Option<String>,
+    /// Optional fixed RNG seed for deterministic match generation (testing/E2E).
+    pub fixed_seed: Option<u64>,
+    /// Optional override for AI minimum step pacing delay in milliseconds (e.g. `Some(0)` in tests/E2E).
+    pub ai_min_step_delay_override_ms: Option<u32>,
+    /// Optional sub-second human turn timeout override for fast automated tests.
+    pub human_turn_timeout_override: Option<Duration>,
 }
 
 impl Default for ServerConfig {
@@ -34,6 +42,9 @@ impl Default for ServerConfig {
             web_dir: None,
             replays_dir: PathBuf::from("replays"),
             admin_passcode: None,
+            fixed_seed: None,
+            ai_min_step_delay_override_ms: None,
+            human_turn_timeout_override: None,
         }
     }
 }
@@ -41,8 +52,6 @@ impl Default for ServerConfig {
 #[derive(Clone)]
 pub(crate) struct AppState {
     web_dir: Option<PathBuf>,
-    #[allow(dead_code)]
-    replays_dir: PathBuf,
     hub: RoomHub,
 }
 
@@ -50,10 +59,16 @@ pub fn build_router(config: ServerConfig) -> Router {
     let passcode = config
         .admin_passcode
         .unwrap_or_else(generate_admin_passcode);
+    let hub = RoomHub::new(
+        passcode,
+        config.replays_dir,
+        config.fixed_seed,
+        config.ai_min_step_delay_override_ms,
+        config.human_turn_timeout_override,
+    );
     let state = AppState {
         web_dir: config.web_dir,
-        replays_dir: config.replays_dir,
-        hub: RoomHub::new(passcode),
+        hub,
     };
 
     Router::new()

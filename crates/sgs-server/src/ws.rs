@@ -77,11 +77,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, is_loopback: bool) {
                             Ok(ClientMessage::RoomControl { control }) => {
                                 state.hub.handle_room_control(&conn, control).await;
                             }
-                            Ok(ClientMessage::SubmitAction { prompt_id, .. }) => {
-                                let _ = tx.send(WsCommand::Send(ServerMessage::ActionRejected {
-                                    prompt_id,
-                                    reason: "当前房间尚未进入对局决策阶段".to_owned(),
-                                }));
+                            Ok(ClientMessage::SubmitAction { prompt_id, action }) => {
+                                state.hub.submit_action(&conn, prompt_id, action).await;
                             }
                             Err(err) => {
                                 debug!(error = %err, "invalid client ws message");

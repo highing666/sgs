@@ -21,6 +21,7 @@ export function LobbyView() {
   const transferHost = useRoomStore((s) => s.transferHost);
   const takeoverHost = useRoomStore((s) => s.takeoverHost);
   const leaveRoom = useRoomStore((s) => s.leaveRoom);
+  const startMatch = useRoomStore((s) => s.startMatch);
   const clearError = useRoomStore((s) => s.clearError);
   const retakeSession = useRoomStore((s) => s.retakeSession);
   const returnToJoinForm = useRoomStore((s) => s.returnToJoinForm);
@@ -119,6 +120,16 @@ export function LobbyView() {
             >
               {wsStatus === "connected" ? "实时已连接" : "重连中..."}
             </span>
+            {isHost && (
+              <button
+                data-testid="start-match-btn"
+                type="button"
+                onClick={startMatch}
+                className="rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-stone-950 transition hover:bg-amber-400"
+              >
+                开始 8 人对局
+              </button>
+            )}
             {!supersededNotice && (
               <button
                 data-testid="leave-room-btn"

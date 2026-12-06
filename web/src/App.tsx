@@ -1,7 +1,10 @@
 import { useEffect } from "react";
 
+import { DraftView } from "./components/DraftView";
+import { FinishedPanel } from "./components/FinishedPanel";
 import { JoinRoomView } from "./components/JoinRoomView";
 import { LobbyView } from "./components/LobbyView";
+import { TabletopView } from "./components/TabletopView";
 import { useRoomStore } from "./store/useRoomStore";
 
 export function App() {
@@ -20,7 +23,16 @@ export function App() {
   }, [fetchHealth, connect, disconnect]);
 
   if (room && myMemberId) {
-    return <LobbyView />;
+    switch (room.phase) {
+      case "Lobby":
+        return <LobbyView />;
+      case "Drafting":
+        return <DraftView />;
+      case "Playing":
+        return <TabletopView />;
+      case "Finished":
+        return <FinishedPanel />;
+    }
   }
 
   return <JoinRoomView />;

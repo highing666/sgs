@@ -15,7 +15,14 @@ export interface RunningSgsServer {
   stop: () => Promise<void>;
 }
 
-export async function startSgsServer(): Promise<RunningSgsServer> {
+export interface StartServerOptions {
+  fixedSeed?: number;
+  aiMinStepDelayMs?: number;
+}
+
+export async function startSgsServer(
+  options: StartServerOptions = {},
+): Promise<RunningSgsServer> {
   const binaryPath = path.join(
     repoRoot,
     "target",
@@ -36,23 +43,27 @@ export async function startSgsServer(): Promise<RunningSgsServer> {
     );
   }
 
-  const child: ChildProcess = spawn(
-    binaryPath,
-    [
-      "--host",
-      "::",
-      "--port",
-      "0",
-      "--web-dir",
-      webDistDir,
-      "--replays-dir",
-      replaysDir,
-    ],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, RUST_LOG: "info" },
-    },
-  );
+  const args = [
+    "--host",
+    "::",
+    "--port",
+    "0",
+    "--web-dir",
+    webDistDir,
+    "--replays-dir",
+    replaysDir,
+  ];
+  if (options.fixedSeed !== undefined) {
+    args.push("--fixed-seed", String(options.fixedSeed));
+  }
+  if (options.aiMinStepDelayMs !== undefined) {
+    args.push("--ai-min-step-delay-ms", String(options.aiMinStepDelayMs));
+  }
+
+  const child: ChildProcess = spawn(binaryPath, args, {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, RUST_LOG: "info" },
+  });
 
   let stdoutBuf = "";
   let stderrBuf = "";

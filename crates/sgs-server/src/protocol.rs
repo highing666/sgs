@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+pub use sgs_ai::AiPreset;
 pub use sgs_core::PromptId;
-use sgs_core::{Action, Seat};
+use sgs_core::{Action, GeneralId, MatchResult, PlayerView, Seat, ViewEvent};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_ROOM_ID: &str = "default";
@@ -22,14 +23,16 @@ impl RoomId {
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 pub struct MemberId(pub String);
 
-/// High-level AI strength preset configured by the host in the `Lobby`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Public drafting coordination state broadcast during `RoomPhase::Drafting`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-pub enum AiPreset {
-    Fast,
-    #[default]
-    Standard,
-    Master,
+pub struct DraftingPublicState {
+    /// `true` during Stage 1 (`LordPick`); `false` during Stage 2 parallel `OthersPick`.
+    pub is_lord_pick: bool,
+    /// Revealed Lord `GeneralId` once Stage 1 completes (`None` while Lord is picking).
+    pub lord_general: Option<GeneralId>,
+    /// Public bitmask of locked seats (bit `s` is set once `Seat(s)` has locked its general pick).
+    pub locked_seats: u8,
 }
 
 /// Lifecycle phase of a `Room`.
@@ -111,6 +114,7 @@ pub enum ErrorCode {
     InvalidPasscode,
     NotLocalhost,
     InvalidPhase,
+    ConfirmationRequired,
 }
 
 /// Host & member room governance actions sent via `ClientMessage::RoomControl`.
@@ -132,6 +136,17 @@ pub enum RoomControl {
         passcode: Option<String>,
     },
     LeaveRoom,
+    StartMatch,
+    SetAiManaged {
+        member_id: MemberId,
+        enabled: bool,
+    },
+    ReclaimSeat,
+    AbortMatch {
+        /// Must be `true` (enforces two-step confirmation before aborting a live match).
+        confirmed: bool,
+    },
+    Rematch,
 }
 
 /// Response body for `GET /api/health`.
@@ -184,6 +199,18 @@ pub enum ServerMessage {
     RoomSnapshot {
         room: RoomPublicState,
     },
+    GameFrame {
+        match_id: String,
+        view: Box<PlayerView>,
+        events: Vec<ViewEvent>,
+        drafting: Option<DraftingPublicState>,
+    },
+    ReplayReady {
+        match_id: String,
+        result: MatchResult,
+        final_state_hash_hex: String,
+        total_actions: u32,
+    },
     Pong {
         seq: u32,
     },
@@ -207,6 +234,7 @@ pub fn render_protocol_ts() -> String {
         RoomId::decl(),
         MemberId::decl(),
         AiPreset::decl(),
+        DraftingPublicState::decl(),
         RoomPhase::decl(),
         RoomSettings::decl(),
         RoomMemberView::decl(),
@@ -253,10 +281,12 @@ mod ts_export_tests {
             "export type PromptKind =",
             "export type Action =",
             "export type GameEvent =",
+            "export type ViewEvent =",
             "export type HealthResponse =",
             "export type RoomId =",
             "export type MemberId =",
             "export type AiPreset =",
+            "export type DraftingPublicState =",
             "export type RoomPhase =",
             "export type RoomSettings =",
             "export type RoomMemberView =",
@@ -265,6 +295,13 @@ mod ts_export_tests {
             "export type RoomControl =",
             "export type ClientMessage =",
             "export type ServerMessage =",
+            "\"StartMatch\"",
+            "\"SetAiManaged\"",
+            "\"ReclaimSeat\"",
+            "\"AbortMatch\"",
+            "\"Rematch\"",
+            "\"GameFrame\"",
+            "\"ReplayReady\"",
         ] {
             assert!(ts.contains(expected), "missing `{expected}`:\n{ts}");
         }
