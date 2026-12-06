@@ -212,6 +212,8 @@ export function makeSeat(
     turned_over: false,
     drunk: false,
     skills_sealed: false,
+    hand_cards_banned: false,
+    max_hand_size: seat === 0 ? 5 : 4,
     role: seat === 0 ? "Lord" : null,
     distance_from_me: seat === 0 ? null : Math.min(seat, 8 - seat),
     in_my_attack_range: seat === 1 || seat === 7,

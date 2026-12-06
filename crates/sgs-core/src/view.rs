@@ -148,6 +148,12 @@ pub fn project_view(state: &GameState, viewer: ViewerScope) -> PlayerView {
             turned_over: p.turned_over,
             drunk: p.drunk,
             skills_sealed: p.skills_sealed_until_turn_end,
+            hand_cards_banned: p.hand_cards_banned_until_turn_end,
+            max_hand_size: if general_visible {
+                crate::queries::max_hand_size(state, target) as u16
+            } else {
+                0
+            },
             role: role_visible.then_some(p.role),
             distance_from_me,
             in_my_attack_range,
@@ -256,6 +262,12 @@ pub fn project_god_view(state: &GameState) -> GodView {
             turned_over: p.turned_over,
             drunk: p.drunk,
             skills_sealed: p.skills_sealed_until_turn_end,
+            hand_cards_banned: p.hand_cards_banned_until_turn_end,
+            max_hand_size: if p.max_hp == 0 {
+                0
+            } else {
+                crate::queries::max_hand_size(state, target) as u16
+            },
         }
     });
 
@@ -798,7 +810,8 @@ pub fn verify_zero_leakage(state: &GameState) -> Result<(), LeakError> {
                     || sv.kingdom.is_some()
                     || sv.gender.is_some()
                     || sv.hp != 0
-                    || sv.max_hp != 0)
+                    || sv.max_hp != 0
+                    || sv.max_hand_size != 0)
             {
                 return Err(LeakError::HiddenGeneralLeaked {
                     viewer: scope,
@@ -836,11 +849,14 @@ pub fn verify_zero_leakage(state: &GameState) -> Result<(), LeakError> {
                 PromptKind::ChooseZoneCard {
                     equips, judge_zone, ..
                 } => {
-                    for c in equips {
-                        if !matches!(state.zones.zone_of(c.id), crate::Zone::EquipmentZone(_, _)) {
+                    for eq in equips {
+                        if !matches!(
+                            state.zones.zone_of(eq.card.id),
+                            crate::Zone::EquipmentZone(_, slot) if slot == eq.slot
+                        ) {
                             return Err(LeakError::HiddenHandCardLeaked {
                                 viewer: scope,
-                                card_id: c.id,
+                                card_id: eq.card.id,
                             });
                         }
                     }
@@ -895,9 +911,32 @@ pub fn verify_zero_leakage(state: &GameState) -> Result<(), LeakError> {
                         }
                     }
                 }
+                PromptKind::RespondCard {
+                    selectable_cards,
+                    usable_skills,
+                    ..
+                } => {
+                    for &card_id in selectable_cards {
+                        if !visibility::can_see_card(state, scope, card_id) {
+                            return Err(LeakError::HiddenHandCardLeaked {
+                                viewer: scope,
+                                card_id,
+                            });
+                        }
+                    }
+                    for skill in usable_skills {
+                        for &card_id in &skill.eligible_cards {
+                            if !visibility::can_see_card(state, scope, card_id) {
+                                return Err(LeakError::HiddenHandCardLeaked {
+                                    viewer: scope,
+                                    card_id,
+                                });
+                            }
+                        }
+                    }
+                }
                 PromptKind::DraftLord { .. }
                 | PromptKind::DraftOther { .. }
-                | PromptKind::RespondCard { .. }
                 | PromptKind::ChooseTriggerSkill { .. }
                 | PromptKind::SelectTargets { .. }
                 | PromptKind::ChooseOption { .. } => {}

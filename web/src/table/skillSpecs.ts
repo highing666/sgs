@@ -3,12 +3,9 @@ import type {
   CardId,
   CardKind,
   CardView,
-  EquipSlot,
   PlayerView,
-  PromptKind,
   Seat,
   SkillId,
-  SkillSource,
 } from "../generated/protocol";
 import { getGeneralInfo } from "../i18n/generals";
 
@@ -32,16 +29,6 @@ export interface PlaySkillUiSpec {
   maxTargets: number;
   orderedTargets?: boolean;
   options?: readonly SkillOptionSpec[];
-  instruction: string;
-}
-
-export interface RespondConversionCandidate {
-  skillId: SkillId;
-  source: SkillSource;
-  equipSlot: EquipSlot | null;
-  outputKind: CardKind;
-  cardCount: number;
-  allowEquipCards: boolean;
   instruction: string;
 }
 
@@ -620,179 +607,4 @@ export function buildPlaySkillAction(
     targets: [...selectedTargets],
     option: spec?.options ? (option ?? 0) : null,
   };
-}
-
-/**
- * Compute all legal virtual-card conversion skills available to `viewerSeat`
- * during a `RespondCard` prompt (matching `VIRTUAL_CONVERSIONS` in `sgs-core`).
- */
-export function getRespondConversionCandidates(
-  view: PlayerView,
-  viewerSeat: Seat,
-  kind: Extract<PromptKind, { type: "RespondCard" }>,
-): RespondConversionCandidate[] {
-  if (kind.respond_kind === "Discard") return [];
-  const sv = view.seats[viewerSeat];
-  if (!sv || !sv.alive) return [];
-
-  const out: RespondConversionCandidate[] = [];
-  const isUse = kind.respond_kind === "Use";
-  const req = kind.required_cards;
-  const handCount = view.my_hand.length;
-  const equipCards = getViewerEquipCards(view, viewerSeat);
-
-  // 1. Equipment Weapon: Spear (2 Hand -> Slash)
-  if (
-    sv.equips.weapon?.kind === "Spear" &&
-    req.includes("Slash") &&
-    handCount >= 2
-  ) {
-    out.push({
-      skillId: "Spear",
-      source: "Equipment",
-      equipSlot: "Weapon",
-      outputKind: "Slash",
-      cardCount: 2,
-      allowEquipCards: false,
-      instruction: "丈八蛇矛：请选择 2 张手牌视为【杀】",
-    });
-  }
-
-  // General conversion skills are suppressed when skills_sealed is true.
-  if (sv.skills_sealed) {
-    return out;
-  }
-
-  const genInfo = getGeneralInfo(sv.general);
-  const ownedSkills = new Set<SkillId>(genInfo?.skills ?? []);
-
-  // 2. Wusheng (1 Red Hand/Equip -> Slash)
-  if (ownedSkills.has("Wusheng") && req.includes("Slash")) {
-    const hasRed =
-      view.my_hand.some((c) => c.color === "Red") ||
-      equipCards.some((c) => c.color === "Red");
-    if (hasRed) {
-      out.push({
-        skillId: "Wusheng",
-        source: "General",
-        equipSlot: null,
-        outputKind: "Slash",
-        cardCount: 1,
-        allowEquipCards: true,
-        instruction: "武圣：请选择 1 张红色手牌或装备牌当【杀】",
-      });
-    }
-  }
-
-  // 3. Longdan (1 Hand Jink -> Slash OR 1 Hand Slash -> Jink)
-  if (ownedSkills.has("Longdan")) {
-    if (req.includes("Slash") && view.my_hand.some((c) => c.kind === "Jink")) {
-      out.push({
-        skillId: "Longdan",
-        source: "General",
-        equipSlot: null,
-        outputKind: "Slash",
-        cardCount: 1,
-        allowEquipCards: false,
-        instruction: "龙胆：请选择 1 张【闪】当【杀】",
-      });
-    } else if (
-      req.includes("Jink") &&
-      view.my_hand.some((c) => isSlashKind(c.kind))
-    ) {
-      out.push({
-        skillId: "Longdan",
-        source: "General",
-        equipSlot: null,
-        outputKind: "Jink",
-        cardCount: 1,
-        allowEquipCards: false,
-        instruction: "龙胆：请选择 1 张【杀】当【闪】",
-      });
-    }
-  }
-
-  // 4. Qingguo (1 Black Hand -> Jink)
-  if (
-    ownedSkills.has("Qingguo") &&
-    req.includes("Jink") &&
-    view.my_hand.some((c) => c.color === "Black")
-  ) {
-    out.push({
-      skillId: "Qingguo",
-      source: "General",
-      equipSlot: null,
-      outputKind: "Jink",
-      cardCount: 1,
-      allowEquipCards: false,
-      instruction: "倾国：请选择 1 张黑色手牌当【闪】",
-    });
-  }
-
-  // 5. Kanpo (1 Black Hand -> Nullification, Use only)
-  if (
-    isUse &&
-    ownedSkills.has("Kanpo") &&
-    req.includes("Nullification") &&
-    view.my_hand.some((c) => c.color === "Black")
-  ) {
-    out.push({
-      skillId: "Kanpo",
-      source: "General",
-      equipSlot: null,
-      outputKind: "Nullification",
-      cardCount: 1,
-      allowEquipCards: false,
-      instruction: "看破：请选择 1 张黑色手牌当【无懈可击】使用",
-    });
-  }
-
-  // 6. Jijiu (1 Red Hand/Equip -> Peach, Use only outside own turn)
-  if (
-    isUse &&
-    view.active_turn_seat !== viewerSeat &&
-    ownedSkills.has("Jijiu") &&
-    req.includes("Peach")
-  ) {
-    const hasRed =
-      view.my_hand.some((c) => c.color === "Red") ||
-      equipCards.some((c) => c.color === "Red");
-    if (hasRed) {
-      out.push({
-        skillId: "Jijiu",
-        source: "General",
-        equipSlot: null,
-        outputKind: "Peach",
-        cardCount: 1,
-        allowEquipCards: true,
-        instruction: "急救：请选择 1 张红色手牌或装备牌当【桃】使用",
-      });
-    }
-  }
-
-  return out;
-}
-
-export function isCardEligibleForRespondConversion(
-  candidate: RespondConversionCandidate,
-  card: CardView,
-  inHand: boolean,
-): boolean {
-  if (!inHand && !candidate.allowEquipCards) return false;
-  switch (candidate.skillId) {
-    case "Spear":
-      return inHand;
-    case "Wusheng":
-    case "Jijiu":
-      return card.color === "Red";
-    case "Qingguo":
-    case "Kanpo":
-      return card.color === "Black";
-    case "Longdan":
-      return candidate.outputKind === "Slash"
-        ? card.kind === "Jink"
-        : isSlashKind(card.kind);
-    default:
-      return false;
-  }
 }

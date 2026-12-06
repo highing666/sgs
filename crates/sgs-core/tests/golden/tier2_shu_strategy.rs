@@ -640,7 +640,7 @@ fn t2_shu_04_jie_huangyueying_qicai_no_distance_and_equip_discard_protection() {
         PromptKind::ChooseZoneCard { equips, reason, .. } => {
             assert_eq!(*reason, ChooseZoneReason::Dismantlement);
             assert_eq!(equips.len(), 1, "only Weapon is discardable by others");
-            assert_eq!(equips[0].kind, CardKind::ZhugeCrossbow);
+            assert_eq!(equips[0].card.kind, CardKind::ZhugeCrossbow);
         }
         other => panic!("expected ChooseZoneCard(Dismantlement), got {other:?}"),
     }

@@ -18,8 +18,8 @@ use crate::engine::skills::{
 use crate::engine::{FrameReturn, combat, equip, request_card};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, ChooseOptionReason, RespondKind, SelectCardsReason, SelectTargetsReason,
-    SkillSource, UsableSkillHint,
+    Action, ActionError, ChooseOptionReason, PromptOptionKey, RespondKind, SelectCardsReason,
+    SelectTargetsReason, SkillSource, UsableSkillHint,
 };
 use crate::queries::{
     ZoneFilter, alive_seats_in_order, can_use_slash_in_play_phase, in_attack_range,
@@ -346,8 +346,8 @@ pub(crate) fn skill_action_decision(
         )),
         ShuCombatSkillState::YijueCheckHeal { .. } => Some(Decision::choose_binary_option(
             ChooseOptionReason::YijueHeal,
-            "heal_target",
-            "decline",
+            PromptOptionKey::HealTarget,
+            PromptOptionKey::Decline,
         )),
         ShuCombatSkillState::YajiaoSameGive { .. } => Some(
             Decision::select_targets(
@@ -360,8 +360,8 @@ pub(crate) fn skill_action_decision(
         ),
         ShuCombatSkillState::YajiaoDiffChoice { .. } => Some(Decision::choose_binary_option(
             ChooseOptionReason::YajiaoDiscard,
-            "discard",
-            "keep_on_top",
+            PromptOptionKey::Discard,
+            PromptOptionKey::KeepOnTop,
         )),
         ShuCombatSkillState::TieqiAwaitDiscard { target, suit, .. } => {
             let pool = CardPool::hand_or_equip_matching(state, *target, true, true, |c| {
@@ -498,14 +498,14 @@ impl RendeBasicOption {
         }
     }
 
-    const fn key(self) -> &'static str {
+    const fn key(self) -> PromptOptionKey {
         match self {
-            Self::Slash => "slash",
-            Self::FireSlash => "fire_slash",
-            Self::ThunderSlash => "thunder_slash",
-            Self::Peach => "peach",
-            Self::Alcohol => "alcohol",
-            Self::Pass => "pass",
+            Self::Slash => PromptOptionKey::Slash,
+            Self::FireSlash => PromptOptionKey::FireSlash,
+            Self::ThunderSlash => PromptOptionKey::ThunderSlash,
+            Self::Peach => PromptOptionKey::Peach,
+            Self::Alcohol => PromptOptionKey::Alcohol,
+            Self::Pass => PromptOptionKey::Pass,
         }
     }
 }

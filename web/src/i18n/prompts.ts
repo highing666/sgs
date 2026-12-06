@@ -1,13 +1,16 @@
 import type {
-  CardKind,
   ChooseOptionReason,
   ChooseZoneReason,
-  EquipSlot,
+  PromptOptionKey,
   RespondKind,
+  RespondReason,
+  RespondSkillHint,
   SelectCardsReason,
   SelectTargetsReason,
   Timing,
 } from "../generated/protocol";
+import { CARD_KIND_NAMES } from "./cards";
+import { SKILL_DICT } from "./skills";
 
 export const RESPOND_KIND_META: Record<
   RespondKind,
@@ -29,6 +32,26 @@ export const RESPOND_KIND_META: Record<
     desc: "将指定手牌置入弃牌堆",
   },
 };
+
+export const RESPOND_REASON_NAMES: Record<RespondReason, string> = {
+  Slash: "响应【杀】",
+  Duel: "响应【决斗】",
+  SavageAssault: "响应【南蛮入侵】",
+  ArcheryAttack: "响应【万箭齐发】",
+  Collateral: "响应【借刀杀人】",
+  Blade: "青龙偃月刀追击",
+  Luanwu: "响应【乱武】",
+  Nullification: "无懈可击窗口",
+  Dying: "濒死求救",
+  Hujia: "响应【护驾】",
+  Jijiang: "响应【激将】",
+};
+
+export function formatRespondSkillInstruction(hint: RespondSkillHint): string {
+  const skillName = SKILL_DICT[hint.skill_id].name;
+  const outputName = CARD_KIND_NAMES[hint.output_kind];
+  return `${skillName}：请选择 ${hint.card_count} 张高亮牌视为【${outputName}】`;
+}
 
 export const CHOOSE_ZONE_REASON_NAMES: Record<ChooseZoneReason, string> = {
   Snatch: "顺手牵羊：获得目标一张牌",
@@ -85,25 +108,25 @@ export const CHOOSE_OPTION_REASON_NAMES: Record<ChooseOptionReason, string> = {
   YajiaoDiscard: "涯角：展示牌类别不同，请选择处置方式",
 };
 
-const OPTION_KEY_LABELS: Record<string, string> = {
-  discard_hand_card: "弃置一张手牌",
-  attacker_draw_card: "令对方摸一张牌",
-  heal_target: "令目标回复 1 点体力",
-  decline: "放弃",
-  discard: "弃置该牌",
-  keep_on_top: "放回牌堆顶",
-  show_and_discard_suit: "展示手牌并弃置同花色所有牌",
-  lose_hp: "失去 1 点体力",
-  slash: "视为使用【杀】",
-  fire_slash: "视为使用【火杀】",
-  thunder_slash: "视为使用【雷杀】",
-  peach: "视为使用【桃】",
-  alcohol: "视为使用【酒】",
-  pass: "不使用（跳过）",
+const OPTION_KEY_LABELS: Record<PromptOptionKey, string> = {
+  DiscardHandCard: "弃置一张手牌",
+  AttackerDrawCard: "令对方摸一张牌",
+  HealTarget: "令目标回复 1 点体力",
+  Decline: "放弃",
+  Discard: "弃置该牌",
+  KeepOnTop: "放回牌堆顶",
+  ShowAndDiscardSuit: "展示手牌并弃置同花色所有牌",
+  LoseHp: "失去 1 点体力",
+  Slash: "视为使用【杀】",
+  FireSlash: "视为使用【火杀】",
+  ThunderSlash: "视为使用【雷杀】",
+  Peach: "视为使用【桃】",
+  Alcohol: "视为使用【酒】",
+  Pass: "不使用（跳过）",
 };
 
-export function formatOptionKey(key: string): string {
-  return OPTION_KEY_LABELS[key] ?? key;
+export function formatOptionKey(key: PromptOptionKey): string {
+  return OPTION_KEY_LABELS[key];
 }
 
 export const TIMING_NAMES: Record<Timing, string> = {
@@ -135,24 +158,3 @@ export const TIMING_NAMES: Record<Timing, string> = {
   AfterLoseHp: "失去体力后",
   DamageDealt: "造成伤害后",
 };
-
-export function inferEquipSlotFromCardKind(kind: CardKind): EquipSlot {
-  switch (kind) {
-    case "EightDiagram":
-    case "RenwangShield":
-    case "VineArmor":
-    case "SilverLion":
-      return "Armor";
-    case "Chitu":
-    case "Dayuan":
-    case "Zixing":
-      return "OffensiveHorse";
-    case "Jueying":
-    case "Dilu":
-    case "Zhuahuangfeidian":
-    case "Hualiu":
-      return "DefensiveHorse";
-    default:
-      return "Weapon";
-  }
-}

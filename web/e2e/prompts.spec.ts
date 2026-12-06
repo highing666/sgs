@@ -465,7 +465,19 @@ test.describe("M3-4 Tabletop Visual Spec & All 11 PromptKind Click-Only Contract
           kind: {
             type: "RespondCard",
             respond_kind: "Use",
+            reason: "Nullification",
             required_cards: ["Nullification"],
+            selectable_cards: [72],
+            usable_skills: [
+              {
+                skill_id: "Kanpo",
+                source: "General",
+                equip_slot: null,
+                output_kind: "Nullification",
+                card_count: 1,
+                eligible_cards: [71],
+              },
+            ],
             min_count: 1,
             max_count: 1,
             allow_pass: true,
@@ -537,7 +549,19 @@ test.describe("M3-4 Tabletop Visual Spec & All 11 PromptKind Click-Only Contract
             kind: {
               type: "RespondCard",
               respond_kind: "Use",
+              reason: "Dying",
               required_cards: ["Peach", "Alcohol"],
+              selectable_cards: [74],
+              usable_skills: [
+                {
+                  skill_id: "Jijiu",
+                  source: "General",
+                  equip_slot: null,
+                  output_kind: "Peach",
+                  card_count: 1,
+                  eligible_cards: [74, 75],
+                },
+              ],
               min_count: 1,
               max_count: 1,
               allow_pass: true,
@@ -604,7 +628,19 @@ test.describe("M3-4 Tabletop Visual Spec & All 11 PromptKind Click-Only Contract
             kind: {
               type: "RespondCard",
               respond_kind: "Respond",
+              reason: "Duel",
               required_cards: ["Slash"],
+              selectable_cards: [],
+              usable_skills: [
+                {
+                  skill_id: "Spear",
+                  source: "Equipment",
+                  equip_slot: "Weapon",
+                  output_kind: "Slash",
+                  card_count: 2,
+                  eligible_cards: [76, 77],
+                },
+              ],
               min_count: 1,
               max_count: 1,
               allow_pass: true,
@@ -659,7 +695,10 @@ test.describe("M3-4 Tabletop Visual Spec & All 11 PromptKind Click-Only Contract
             kind: {
               type: "RespondCard",
               respond_kind: "Discard",
+              reason: "Duel",
               required_cards: ["Slash"],
+              selectable_cards: [79],
+              usable_skills: [],
               min_count: 1,
               max_count: 1,
               allow_pass: false,
@@ -714,7 +753,9 @@ test.describe("M3-4 Tabletop Visual Spec & All 11 PromptKind Click-Only Contract
             type: "ChooseZoneCard",
             target: 2,
             hand_slots: [0, 1],
-            equips: [makeCard(81, "EightDiagram", "Spade", 2)],
+            equips: [
+              { slot: "Armor", card: makeCard(81, "EightDiagram", "Spade", 2) },
+            ],
             judge_zone: [
               {
                 card: makeCard(82, "Indulgence", "Heart", 6),
@@ -1175,8 +1216,8 @@ test.describe("M3-4 Tabletop Visual Spec & All 11 PromptKind Click-Only Contract
             type: "ChooseOption",
             reason: "FanjianChoice",
             options: [
-              { index: 0, key: "show_and_discard_suit" },
-              { index: 1, key: "lose_hp" },
+              { index: 0, key: "ShowAndDiscardSuit" },
+              { index: 1, key: "LoseHp" },
             ],
           },
         },

@@ -567,3 +567,196 @@ fn respond_card_nullifies_enemy_ex_nihilo_and_protects_self_and_huatuo_jijiu_sav
         assert!(validate_action(ht.state(), &dying_p, &act).is_ok());
     }
 }
+
+#[test]
+fn hujia_and_reactive_jijiang_respect_hostility_via_respond_reason() {
+    // 1. Rebel Wei general asked by Lord Cao Cao's Hujia MUST Pass (never donate Jink to enemy Lord!)
+    let mut hujia_rebel = ScenarioBuilder::new(7030)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(0)) // Lord Cao Cao (Hujia)
+        .seat_general(Seat(1), GeneralId(1)) // Wei Rebel
+        .seat_general(Seat(2), GeneralId(18)) // Wu attacker
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::with_suit(CardKind::Jink, Suit::Diamond)],
+        )
+        .seat_hand(
+            Seat(2),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .seat_equip(Seat(2), CardSpec::with_suit(CardKind::Chitu, Suit::Heart))
+        .seat_equip(
+            Seat(2),
+            CardSpec::with_suit(CardKind::QinggangSword, Suit::Spade),
+        )
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let atk_slash = hujia_rebel.state().zones.hand(Seat(2))[0];
+    hujia_rebel.act(
+        Seat(2),
+        Action::UseCard {
+            cards: vec![atk_slash],
+            targets: vec![Seat(0)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    hujia_rebel.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Hujia,
+        },
+    );
+    let p_rebel = hujia_rebel.expect_prompt(Seat(1));
+    let act_rebel = assert_legal_heuristic_action(hujia_rebel.state(), &p_rebel, 41);
+    assert_eq!(
+        act_rebel,
+        Action::Pass,
+        "Rebel Wei general must NEVER donate Jink to enemy Lord via Hujia"
+    );
+
+    // 2. Loyalist Wei general asked by Lord Cao Cao's Hujia DOES donate Jink
+    let mut hujia_loyal = ScenarioBuilder::new(7031)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(0)) // Lord Cao Cao (Hujia)
+        .seat_general(Seat(1), GeneralId(1)) // Wei Loyalist
+        .seat_general(Seat(2), GeneralId(18)) // Wu attacker
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::with_suit(CardKind::Jink, Suit::Diamond)],
+        )
+        .seat_hand(
+            Seat(2),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .seat_equip(Seat(2), CardSpec::with_suit(CardKind::Chitu, Suit::Heart))
+        .seat_equip(
+            Seat(2),
+            CardSpec::with_suit(CardKind::QinggangSword, Suit::Spade),
+        )
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let atk_slash2 = hujia_loyal.state().zones.hand(Seat(2))[0];
+    hujia_loyal.act(
+        Seat(2),
+        Action::UseCard {
+            cards: vec![atk_slash2],
+            targets: vec![Seat(0)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    hujia_loyal.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Hujia,
+        },
+    );
+    let p_loyal = hujia_loyal.expect_prompt(Seat(1));
+    let act_loyal = assert_legal_heuristic_action(hujia_loyal.state(), &p_loyal, 42);
+    assert!(
+        matches!(act_loyal, Action::SubmitResponse { .. }),
+        "Loyalist Wei general should donate Jink to Lord via Hujia, got {act_loyal:?}"
+    );
+
+    // 3. Rebel Shu general asked by reactive Jijiang during enemy Duel outside Lord's turn MUST Pass
+    let mut jj_rebel = ScenarioBuilder::new(7032)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(8)) // Lord Liu Bei (Jijiang)
+        .seat_general(Seat(1), GeneralId(9)) // Shu Rebel
+        .seat_general(Seat(2), GeneralId(18)) // Wu Duel user
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .seat_hand(Seat(2), &[CardSpec::with_suit(CardKind::Duel, Suit::Spade)])
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let duel_card = jj_rebel.state().zones.hand(Seat(2))[0];
+    jj_rebel.act(
+        Seat(2),
+        Action::UseCard {
+            cards: vec![duel_card],
+            targets: vec![Seat(0)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let _ = jj_rebel.pass_until(|p| {
+        p.seat == Seat(0) && matches!(p.kind, PromptKind::ChooseTriggerSkill { .. })
+    });
+    jj_rebel.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Jijiang,
+        },
+    );
+    let p_jj_rebel = jj_rebel.expect_prompt(Seat(1));
+    let act_jj_rebel = assert_legal_heuristic_action(jj_rebel.state(), &p_jj_rebel, 43);
+    assert_eq!(
+        act_jj_rebel,
+        Action::Pass,
+        "Rebel Shu general must NEVER donate Slash to enemy Lord via reactive Jijiang"
+    );
+}
+
+#[test]
+fn respond_card_under_hand_ban_uses_red_equipment_jijiu_instead_of_banned_hand() {
+    let mut ht = ScenarioBuilder::new(7033)
+        .seat_general(Seat(0), GeneralId(18))
+        .seat_general(Seat(1), GeneralId(26)) // Hua Tuo (Jijiu)
+        .seat_hp(Seat(1), 1, 3)
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(0),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::with_suit(CardKind::Peach, Suit::Heart)],
+        )
+        .seat_equip(Seat(1), CardSpec::with_suit(CardKind::Chitu, Suit::Heart))
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let sl = ht.state().zones.hand(Seat(0))[0];
+    let chitu = ht
+        .state()
+        .zones
+        .equip(Seat(1), EquipSlot::OffensiveHorse)
+        .unwrap();
+    ht.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![sl],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    ht.act(Seat(1), Action::Pass); // take Slash -> Dying
+    let dying_p = ht.pass_until(|p| p.seat == Seat(1));
+    // Apply Hand Ban (keeping skills unsealed): physical Peach is banned, Red Equip Chitu via Jijiu is legal!
+    ht.state_mut().players[1].hand_cards_banned_until_turn_end = true;
+    let act = assert_legal_heuristic_action(ht.state(), &dying_p, 44);
+    assert_eq!(
+        act,
+        Action::SubmitResponse {
+            cards: vec![chitu],
+            as_card: Some(CardKind::Peach),
+            skill_id: Some(SkillId::Jijiu),
+        }
+    );
+}

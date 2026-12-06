@@ -17,8 +17,8 @@ use crate::engine::skills::{
 use crate::engine::{combat, judge};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, ChooseOptionReason, SelectCardsReason, SelectTargetsReason, SkillSource,
-    UsableSkillHint,
+    Action, ActionError, ChooseOptionReason, PromptOptionKey, SelectCardsReason,
+    SelectTargetsReason, SkillSource, UsableSkillHint,
 };
 use crate::queries::{
     ZoneFilter, alive_seats_in_order, has_delayed_trick, in_attack_range, is_valid_card_target,
@@ -455,8 +455,8 @@ pub(crate) fn skill_action_decision(
         )),
         WuOffenseSkillState::FanjianChoice { .. } => Some(Decision::choose_binary_option(
             ChooseOptionReason::FanjianChoice,
-            "show_and_discard_suit",
-            "lose_hp",
+            PromptOptionKey::ShowAndDiscardSuit,
+            PromptOptionKey::LoseHp,
         )),
         WuOffenseSkillState::LiuliSelectTarget { eligible, .. } => Some(
             Decision::select_targets(*eligible, 1, 1, SelectTargetsReason::TransferTarget)

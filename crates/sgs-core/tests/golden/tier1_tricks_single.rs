@@ -170,7 +170,7 @@ fn t1_tricks_02_dismantlement_blind_hand_equip_judge_and_nullify() {
             assert!(*allow_hand && *allow_equip && *allow_judge);
             assert_eq!(hand_slots, &[HiddenHandSlot(0), HiddenHandSlot(1)]);
             assert_eq!(equips.len(), 1);
-            assert_eq!(equips[0].id, blade);
+            assert_eq!(equips[0].card.id, blade);
             assert_eq!(judge_zone.len(), 1);
             assert_eq!(judge_zone[0].card.id, ind);
         }

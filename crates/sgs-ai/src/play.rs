@@ -7,9 +7,8 @@ use sgs_core::{
 };
 
 use crate::eval::{
-    GEN_JIE_HUANGGAI, GEN_JIE_LVBU, GEN_JIE_ZHANGFEI, GEN_SUNSHANGXIANG, card_keep_value,
-    equip_cards, equip_quality, is_kongcheng, is_weimu_immune, mix_seed, my_seat, role_hostility,
-    seat_has_discardable_card, seat_view,
+    card_keep_value, equip_cards, equip_quality, is_kongcheng, is_weimu_immune, mix_seed, my_seat,
+    role_hostility, seat_has_active_skill, seat_has_discardable_card, seat_view,
 };
 
 struct Candidate {
@@ -224,7 +223,7 @@ fn evaluate_playable_card(
         }
         CardKind::Lightning => {
             // Only cast Lightning if we would have to discard excess cards anyway and no strong ally sits immediately after us.
-            let over_limit = view.my_hand.len() > my_sv.hp.max(1) as usize;
+            let over_limit = view.my_hand.len() > usize::from(my_sv.max_hand_size).max(1);
             if over_limit {
                 consider(
                     12,
@@ -321,7 +320,7 @@ fn evaluate_playable_card(
         }
         CardKind::Duel => {
             let my_slashes = view.my_hand.iter().filter(|c| c.kind.is_slash()).count() as i32;
-            let is_lvbu = my_sv.general == Some(GEN_JIE_LVBU) && !my_sv.skills_sealed;
+            let is_lvbu = seat_has_active_skill(my_sv, SkillId::Wushuang);
             if let Some((best_score, target)) = hint
                 .valid_targets
                 .iter()
@@ -340,7 +339,7 @@ fn evaluate_playable_card(
                         if is_lvbu {
                             sc += 25;
                         }
-                        if tv.general == Some(GEN_JIE_LVBU) && !tv.skills_sealed && my_slashes < 2 {
+                        if seat_has_active_skill(tv, SkillId::Wushuang) && my_slashes < 2 {
                             sc -= 60;
                         }
                     }
@@ -541,7 +540,7 @@ fn evaluate_playable_card(
 
                     if cur.kind == CardKind::SilverLion && my_sv.hp < my_sv.max_hp {
                         98
-                    } else if my_sv.general == Some(GEN_SUNSHANGXIANG) && !my_sv.skills_sealed {
+                    } else if seat_has_active_skill(my_sv, SkillId::Xiaoji) {
                         92
                     } else if equip_kind == CardKind::QinggangSword
                         && cur.kind != CardKind::QinggangSword
@@ -627,7 +626,7 @@ fn slash_target_score(
     if matches!(slash_kind, CardKind::FireSlash | CardKind::ThunderSlash) && tv.chained {
         score += 35;
     }
-    if my_sv.general == Some(GEN_JIE_ZHANGFEI) && !my_sv.skills_sealed {
+    if seat_has_active_skill(my_sv, SkillId::Paoxiao) {
         score += 10;
     }
     score
@@ -716,7 +715,7 @@ fn evaluate_usable_skill(
             // Jie Huang Gai: discard 1 low-value card + lose 1 HP -> Zhaxiang draws 3 cards + extra Red Slash!
             let safe_hp = my_sv.hp >= 3
                 || (my_sv.hp == 2
-                    && my_sv.general == Some(GEN_JIE_HUANGGAI)
+                    && seat_has_active_skill(my_sv, SkillId::Zhaxiang)
                     && view.my_hand.iter().any(|c| c.kind == CardKind::Peach));
             if safe_hp && let Some(cost) = lowest_hand_or_equip_card(view, me) {
                 consider(
@@ -1206,7 +1205,8 @@ fn evaluate_usable_skill(
                 .collect();
             low.sort_by_key(|&(v, c)| (v, c.id.0));
             if low.len() >= 2
-                && (low[0].0 + low[1].0 < 95 || view.my_hand.len() > my_sv.hp.max(1) as usize)
+                && (low[0].0 + low[1].0 < 95
+                    || view.my_hand.len() > usize::from(my_sv.max_hand_size).max(1))
             {
                 let c0 = low[0].1;
                 let c1 = low[1].1;

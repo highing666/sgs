@@ -74,7 +74,10 @@ pub fn choose_action(view: &PlayerView, preset: AiPreset, seed: u64) -> Action {
         } => play::choose_play_phase(view, playable_cards, usable_skills, seed),
         PromptKind::RespondCard {
             respond_kind,
+            reason,
             required_cards,
+            selectable_cards,
+            usable_skills,
             min_count,
             max_count,
             allow_pass,
@@ -86,7 +89,10 @@ pub fn choose_action(view: &PlayerView, preset: AiPreset, seed: u64) -> Action {
             view,
             &respond::RespondPromptCtx {
                 respond_kind: *respond_kind,
+                reason: *reason,
                 required_cards,
+                selectable_cards,
+                usable_skills,
                 min_count: *min_count,
                 max_count: *max_count,
                 allow_pass: *allow_pass,

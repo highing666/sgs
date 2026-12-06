@@ -4,8 +4,9 @@
 
 use sgs_core::{
     Action, CardAssignment, CardId, CardKind, CardView, ChooseOptionReason, EquipSlot,
-    HiddenHandSlot, JudgeCardView, Phase, PlayerView, PromptOption, Seat, SelectCardsReason,
-    SelectTargetsReason, SkillId, Suit, TriggerSkillOption, ZoneCardPick, card_def,
+    EquipZoneCardView, HiddenHandSlot, JudgeCardView, Phase, PlayerView, PromptOption,
+    PromptOptionKey, Seat, SelectCardsReason, SelectTargetsReason, SkillId, Suit,
+    TriggerSkillOption, ZoneCardPick, card_def,
 };
 
 use crate::eval::{
@@ -16,7 +17,7 @@ use crate::eval::{
 pub(crate) struct ChooseZonePromptCtx<'a> {
     pub target: Seat,
     pub hand_slots: &'a [HiddenHandSlot],
-    pub equips: &'a [CardView],
+    pub equips: &'a [EquipZoneCardView],
     pub judge_zone: &'a [JudgeCardView],
     pub allow_hand: bool,
     pub allow_equip: bool,
@@ -57,17 +58,16 @@ pub(crate) fn choose_zone_card(view: &PlayerView, ctx: &ChooseZonePromptCtx<'_>)
     if h >= 0 && allow_equip && !equips.is_empty() {
         let best_equip = equips
             .iter()
-            .filter_map(|c| {
-                let slot = c.kind.equip_slot()?;
-                let mut q = equip_quality(c.kind);
-                if c.kind == CardKind::SilverLion && tv.hp < tv.max_hp {
+            .map(|eq| {
+                let mut q = equip_quality(eq.card.kind);
+                if eq.card.kind == CardKind::SilverLion && tv.hp < tv.max_hp {
                     // Stripping SilverLion heals the wounded enemy! Avoid if hand pick is available.
                     q = -100;
                 }
-                if slot == EquipSlot::Armor || slot == EquipSlot::DefensiveHorse {
+                if eq.slot == EquipSlot::Armor || eq.slot == EquipSlot::DefensiveHorse {
                     q += 12;
                 }
-                Some((q, slot))
+                (q, eq.slot)
             })
             .max_by_key(|&(q, _)| q);
 
@@ -91,9 +91,9 @@ pub(crate) fn choose_zone_card(view: &PlayerView, ctx: &ChooseZonePromptCtx<'_>)
     }
 
     // 4. Fallback to any legal equip or judge card
-    if allow_equip && let Some(slot) = equips.iter().find_map(|c| c.kind.equip_slot()) {
+    if allow_equip && let Some(eq) = equips.first() {
         return Action::PickZoneCard {
-            pick: ZoneCardPick::Equip { slot },
+            pick: ZoneCardPick::Equip { slot: eq.slot },
         };
     }
     if allow_judge && !judge_zone.is_empty() {
@@ -414,7 +414,7 @@ pub(crate) fn choose_select_cards(view: &PlayerView, ctx: &SelectCardsPromptCtx<
             let should_skip = match view.active_phase {
                 Some(Phase::Judge) => my_sv.is_some_and(|s| !s.judge_zone.is_empty()),
                 Some(Phase::Discard) => {
-                    my_sv.is_some_and(|s| view.my_hand.len() > s.hp.max(0) as usize + 1)
+                    my_sv.is_some_and(|s| view.my_hand.len() > usize::from(s.max_hand_size) + 1)
                 }
                 _ => false,
             };
@@ -700,7 +700,11 @@ pub(crate) fn choose_trigger_skill(view: &PlayerView, options: &[TriggerSkillOpt
             }
             SkillId::Qiaobian => match view.active_phase {
                 Some(Phase::Judge) if !my_sv.judge_zone.is_empty() => 75,
-                Some(Phase::Discard) if view.my_hand.len() > my_sv.hp.max(0) as usize + 1 => 68,
+                Some(Phase::Discard)
+                    if view.my_hand.len() > usize::from(my_sv.max_hand_size) + 1 =>
+                {
+                    68
+                }
                 _ => -10,
             },
             SkillId::Fenwei => {
@@ -739,64 +743,61 @@ pub(crate) fn choose_option(
     let me = my_seat(view);
     let my_sv = me.map(|s| seat_view(view, s));
 
-    let has_index = |idx: u8| options.iter().any(|o| o.index == idx);
-    let find_key = |key: &str| options.iter().find(|o| o.key == key).map(|o| o.index);
+    let find_key = |key: PromptOptionKey| options.iter().find(|o| o.key == key).map(|o| o.index);
 
     let chosen_index = match reason {
         ChooseOptionReason::FanjianChoice => {
-            // 0: show + discard matching suit; 1: lose 1 HP.
             // NEVER suicide at 1 HP!
             let hp = my_sv.map_or(1, |s| s.hp);
             if hp <= 1 || view.my_hand.len() <= 2 {
-                if has_index(0) { 0 } else { first.index }
-            } else if hp >= 3 && view.my_hand.len() >= 4 && has_index(1) {
-                1
-            } else if has_index(0) {
-                0
+                find_key(PromptOptionKey::ShowAndDiscardSuit).unwrap_or(first.index)
+            } else if hp >= 3
+                && view.my_hand.len() >= 4
+                && let Some(idx) = find_key(PromptOptionKey::LoseHp)
+            {
+                idx
             } else {
-                first.index
+                find_key(PromptOptionKey::ShowAndDiscardSuit).unwrap_or(first.index)
             }
         }
         ChooseOptionReason::DoubleSwordsChoice => {
-            // 0: discard 1 hand card; 1: attacker draws 1 card.
             let min_val = view
                 .my_hand
                 .iter()
                 .map(|c| card_keep_value(view, *c))
                 .min()
                 .unwrap_or(100);
-            if min_val < 42 && has_index(0) {
-                0
-            } else if has_index(1) {
-                1
+            if min_val < 42
+                && let Some(idx) = find_key(PromptOptionKey::DiscardHandCard)
+            {
+                idx
             } else {
-                first.index
+                find_key(PromptOptionKey::AttackerDrawCard).unwrap_or(first.index)
             }
         }
         ChooseOptionReason::RendeVirtualBasic => {
             // Prefer Peach when wounded, then Slash variants, then Pass.
             if my_sv.is_some_and(|s| s.hp < s.max_hp)
-                && let Some(idx) = find_key("peach")
+                && let Some(idx) = find_key(PromptOptionKey::Peach)
             {
                 idx
-            } else if let Some(idx) = find_key("fire_slash")
-                .or_else(|| find_key("thunder_slash"))
-                .or_else(|| find_key("slash"))
+            } else if let Some(idx) = find_key(PromptOptionKey::FireSlash)
+                .or_else(|| find_key(PromptOptionKey::ThunderSlash))
+                .or_else(|| find_key(PromptOptionKey::Slash))
             {
                 idx
-            } else if let Some(idx) = find_key("pass") {
+            } else if let Some(idx) = find_key(PromptOptionKey::Pass) {
                 idx
             } else {
                 first.index
             }
         }
         ChooseOptionReason::YijueHeal => {
-            // 0: heal target; 1: decline. Guan Yu targets enemies with Yijue -> decline!
-            if has_index(1) { 1 } else { first.index }
+            // Guan Yu targets enemies with Yijue -> decline!
+            find_key(PromptOptionKey::Decline).unwrap_or(first.index)
         }
         ChooseOptionReason::YajiaoDiscard => {
-            // 0: discard revealed card; 1: keep on draw pile top.
-            if has_index(0) { 0 } else { first.index }
+            find_key(PromptOptionKey::Discard).unwrap_or(first.index)
         }
     };
 
