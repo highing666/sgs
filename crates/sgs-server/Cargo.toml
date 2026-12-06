@@ -15,7 +15,7 @@ required-features = ["ts-rs"]
 
 [features]
 default = []
-ts-rs = ["dep:ts-rs", "sgs-core/ts-rs"]
+ts-rs = ["dep:ts-rs", "sgs-core/ts-rs", "sgs-ai/ts-rs"]
 
 [dependencies]
 axum.workspace = true
@@ -23,9 +23,12 @@ clap.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 mime_guess.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sgs-ai = { path = "../sgs-ai" }
 sgs-core = { path = "../sgs-core" }
 socket2.workspace = true
 tokio.workspace = true

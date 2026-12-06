@@ -170,6 +170,20 @@ export type MemberId = string;
 
 export type AiPreset = "Fast" | "Standard" | "Master";
 
+export type DraftingPublicState = { 
+/**
+ * `true` during Stage 1 (`LordPick`); `false` during Stage 2 parallel `OthersPick`.
+ */
+is_lord_pick: boolean, 
+/**
+ * Revealed Lord `GeneralId` once Stage 1 completes (`None` while Lord is picking).
+ */
+lord_general: GeneralId | null, 
+/**
+ * Public bitmask of locked seats (bit `s` is set once `Seat(s)` has locked its general pick).
+ */
+locked_seats: number, };
+
 export type RoomPhase = "Lobby" | "Drafting" | "Playing" | "Finished";
 
 export type RoomSettings = { ai_preset: AiPreset, 
@@ -190,14 +204,18 @@ export type RoomMemberView = { member_id: MemberId, nickname: string, online: bo
 
 export type RoomPublicState = { room_id: RoomId, phase: RoomPhase, host_member_id: MemberId | null, max_humans: number, settings: RoomSettings, members: Array<RoomMemberView>, };
 
-export type ErrorCode = "InvalidMessage" | "InvalidNickname" | "NicknameTaken" | "RoomFull" | "MatchInProgress" | "InvalidSessionToken" | "SessionSuperseded" | "NotInRoom" | "NotHost" | "InvalidSettings" | "MemberNotFound" | "MemberNotOffline" | "TargetNotOnline" | "InvalidPasscode" | "NotLocalhost" | "InvalidPhase";
+export type ErrorCode = "InvalidMessage" | "InvalidNickname" | "NicknameTaken" | "RoomFull" | "MatchInProgress" | "InvalidSessionToken" | "SessionSuperseded" | "NotInRoom" | "NotHost" | "InvalidSettings" | "MemberNotFound" | "MemberNotOffline" | "TargetNotOnline" | "InvalidPasscode" | "NotLocalhost" | "InvalidPhase" | "ConfirmationRequired";
 
 export type RoomControl = { "type": "UpdateSettings", settings: RoomSettings, } | { "type": "KickOfflineMember", member_id: MemberId, } | { "type": "TransferHost", target_member_id: MemberId, } | { "type": "TakeoverHost", 
 /**
  * `None` uses localhost loopback privilege; `Some(code)` validates the startup one-time passcode.
  */
-passcode: string | null, } | { "type": "LeaveRoom" };
+passcode: string | null, } | { "type": "LeaveRoom" } | { "type": "StartMatch" } | { "type": "SetAiManaged", member_id: MemberId, enabled: boolean, } | { "type": "ReclaimSeat" } | { "type": "AbortMatch", 
+/**
+ * Must be `true` (enforces two-step confirmation before aborting a live match).
+ */
+confirmed: boolean, } | { "type": "Rematch" };
 
 export type ClientMessage = { "type": "Ping", seq: number, } | { "type": "JoinRoom", nickname: string, session_token: string | null, } | { "type": "RoomControl", control: RoomControl, } | { "type": "SubmitAction", prompt_id: PromptId, action: Action, };
 
-export type ServerMessage = { "type": "Welcome", protocol_version: number, server_version: string, is_loopback: boolean, } | { "type": "SessionAssigned", room_id: RoomId, member_id: MemberId, nickname: string, session_token: string, reconnected: boolean, } | { "type": "RoomSnapshot", room: RoomPublicState, } | { "type": "Pong", seq: number, } | { "type": "ActionRejected", prompt_id: PromptId, reason: string, } | { "type": "Error", code: ErrorCode, reason: string, };
+export type ServerMessage = { "type": "Welcome", protocol_version: number, server_version: string, is_loopback: boolean, } | { "type": "SessionAssigned", room_id: RoomId, member_id: MemberId, nickname: string, session_token: string, reconnected: boolean, } | { "type": "RoomSnapshot", room: RoomPublicState, } | { "type": "GameFrame", match_id: string, view: PlayerView, events: Array<ViewEvent>, drafting: DraftingPublicState | null, } | { "type": "ReplayReady", match_id: string, result: MatchResult, final_state_hash_hex: string, total_actions: number, } | { "type": "Pong", seq: number, } | { "type": "ActionRejected", prompt_id: PromptId, reason: string, } | { "type": "Error", code: ErrorCode, reason: string, };
