@@ -7,6 +7,7 @@ import type {
   PlayerView,
   PromptId,
   Seat,
+  SkillId,
   ViewEvent,
 } from "../generated/protocol";
 import { formatViewEvent } from "../i18n/events";
@@ -37,6 +38,8 @@ interface TableStoreState {
   lastPromptId: PromptId | null;
   selectedCardIds: CardId[];
   selectedTargets: Seat[];
+  activeSkillId: SkillId | null;
+  activeSkillOption: number | null;
 
   applyGameFrame: (
     matchId: string,
@@ -51,6 +54,8 @@ interface TableStoreState {
   toggleSelectedCard: (id: CardId, maxCount: number) => void;
   setSelectedTargets: (targets: Seat[]) => void;
   toggleSelectedTarget: (seat: Seat, maxCount: number) => void;
+  toggleActiveSkill: (skillId: SkillId, defaultOption?: number | null) => void;
+  setActiveSkillOption: (option: number | null) => void;
   clearSelection: () => void;
   resetTable: () => void;
 }
@@ -80,6 +85,8 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
   lastPromptId: null,
   selectedCardIds: [],
   selectedTargets: [],
+  activeSkillId: null,
+  activeSkillOption: null,
 
   applyGameFrame: (matchId, view, events, drafting) => {
     const prev = get();
@@ -114,6 +121,8 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
       lastPromptId: currentPromptId,
       selectedCardIds: promptChanged ? [] : prev.selectedCardIds,
       selectedTargets: promptChanged ? [] : prev.selectedTargets,
+      activeSkillId: promptChanged ? null : prev.activeSkillId,
+      activeSkillOption: promptChanged ? null : prev.activeSkillOption,
       actionError: promptChanged ? null : prev.actionError,
     });
   },
@@ -133,7 +142,10 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
       return;
     }
     if (maxCount <= 1) {
-      set({ selectedCardIds: [id], selectedTargets: [] });
+      set({
+        selectedCardIds: [id],
+        selectedTargets: get().activeSkillId ? get().selectedTargets : [],
+      });
       return;
     }
     if (prev.length < maxCount) {
@@ -158,7 +170,35 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
     }
   },
 
-  clearSelection: () => set({ selectedCardIds: [], selectedTargets: [] }),
+  toggleActiveSkill: (skillId, defaultOption = null) => {
+    const prev = get().activeSkillId;
+    if (prev === skillId) {
+      set({
+        activeSkillId: null,
+        activeSkillOption: null,
+        selectedCardIds: [],
+        selectedTargets: [],
+      });
+      return;
+    }
+    set({
+      activeSkillId: skillId,
+      activeSkillOption: defaultOption,
+      selectedCardIds: [],
+      selectedTargets: [],
+    });
+  },
+
+  setActiveSkillOption: (option) =>
+    set({ activeSkillOption: option, selectedTargets: [] }),
+
+  clearSelection: () =>
+    set({
+      selectedCardIds: [],
+      selectedTargets: [],
+      activeSkillId: null,
+      activeSkillOption: null,
+    }),
 
   resetTable: () =>
     set({
@@ -172,5 +212,7 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
       lastPromptId: null,
       selectedCardIds: [],
       selectedTargets: [],
+      activeSkillId: null,
+      activeSkillOption: null,
     }),
 }));
