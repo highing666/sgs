@@ -41,6 +41,7 @@ check-e2e:
 check-deep:
 	cargo test --workspace --all-features
 	cargo run --release -p sgs-sim -- smoke
+	$(MAKE) check-e2e
 
 build-release:
 	$(MAKE) gen-ts

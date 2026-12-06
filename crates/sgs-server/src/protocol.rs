@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 pub use sgs_ai::AiPreset;
 pub use sgs_core::PromptId;
-use sgs_core::{Action, GeneralId, MatchResult, PlayerView, Seat, ViewEvent};
+use sgs_core::{
+    Action, ActiveDecisionView, CardView, GeneralId, GodView, MatchResult, MatchStatus, Phase,
+    PlayerView, ProcessingCardView, Role, SEAT_COUNT, Seat, SeatGodView, ViewEvent,
+};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_ROOM_ID: &str = "default";
@@ -224,6 +227,164 @@ pub enum ServerMessage {
     },
 }
 
+// =============================================================================
+// Native Replay HTTP API DTOs (M3-5, zero bigint, lossless 64-bit hex hashes)
+// =============================================================================
+
+/// Structured error codes returned by `/api/*` HTTP endpoints (always 4xx JSON, never SPA HTML).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum ReplayErrorCode {
+    NotFound,
+    InvalidRequest,
+    InvalidMatchId,
+    PayloadTooLarge,
+    ReplayNotFound,
+    InvalidReplayJson,
+    VersionMismatch,
+    RulesetMismatch,
+    VerificationFailed,
+    FrameOutOfBounds,
+    InvalidViewQuery,
+}
+
+/// Structured JSON error envelope returned by `/api/*` endpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct ApiErrorResponse {
+    pub code: ReplayErrorCode,
+    pub reason: String,
+}
+
+/// Request body for `POST /api/replay/load`.
+/// Accepts either a persisted `match_id` in `--replays-dir` or a raw UTF-8 command-sourced
+/// `Replay` JSON string (`replay_json`) so JS never parses/re-stringifies 64-bit hashes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum ReplayLoadRequest {
+    ByMatchId { match_id: String },
+    ByReplayJson { replay_json: String },
+}
+
+/// High-level metadata summary of a verified `Replay`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct ReplaySummary {
+    pub match_id: Option<String>,
+    pub engine_version: String,
+    pub ruleset_id: String,
+    /// Deterministic 64-bit initial seed formatted as `0x0123456789abcdef` (lossless in JS).
+    pub initial_seed_hex: String,
+    pub result: MatchResult,
+    pub total_actions: u32,
+    pub total_rounds: u16,
+    pub total_turns: u16,
+    pub draft_picks: [GeneralId; SEAT_COUNT as usize],
+    pub roles: [Role; SEAT_COUNT as usize],
+}
+
+/// Clickable battle-log index entry linking domain events back to their exact frame index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct ReplayEventIndexEntry {
+    pub frame_idx: u32,
+    pub round: u16,
+    pub turn_count: u16,
+    pub active_turn_seat: Seat,
+    pub active_phase: Option<Phase>,
+    pub events: Vec<ViewEvent>,
+}
+
+/// Response body for `POST /api/replay/load`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct ReplayLoadResponse {
+    pub replay_id: String,
+    pub summary: ReplaySummary,
+    pub total_frames: u32,
+    pub hash_verified: bool,
+    /// Verified 64-bit `final_state_hash` formatted as `0x0123456789abcdef` (lossless in JS).
+    pub final_state_hash: String,
+    pub events_index: Vec<ReplayEventIndexEntry>,
+}
+
+/// Unredacted full-state view DTO for Replay HTTP responses, carrying lossless hex `state_hash`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct ReplayGodView {
+    #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
+    pub match_id: u64,
+    #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
+    pub frame_seq: u64,
+    /// Exact 64-bit `state_hash` formatted as `0x0123456789abcdef` (lossless in JS).
+    pub state_hash: String,
+    pub turn_count: u16,
+    pub round: u16,
+    pub status: MatchStatus,
+    pub result: Option<MatchResult>,
+    pub active_turn_seat: Seat,
+    pub active_phase: Option<Phase>,
+    pub draw_pile: Vec<CardView>,
+    pub discard_pile: Vec<CardView>,
+    pub processing_zone: Vec<ProcessingCardView>,
+    pub active_decision: Option<ActiveDecisionView>,
+    pub seats: [SeatGodView; SEAT_COUNT as usize],
+}
+
+impl ReplayGodView {
+    pub fn from_core(gv: GodView) -> Self {
+        Self {
+            match_id: gv.match_id,
+            frame_seq: gv.frame_seq,
+            state_hash: format_state_hash_hex(gv.state_hash),
+            turn_count: gv.turn_count,
+            round: gv.round,
+            status: gv.status,
+            result: gv.result,
+            active_turn_seat: gv.active_turn_seat,
+            active_phase: gv.active_phase,
+            draw_pile: gv.draw_pile,
+            discard_pile: gv.discard_pile,
+            processing_zone: gv.processing_zone,
+            active_decision: gv.active_decision,
+            seats: gv.seats,
+        }
+    }
+}
+
+/// Discriminated view payload inside `ReplayFrameResponse`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "view_mode")]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum ReplayFrameView {
+    God {
+        god_view: Box<ReplayGodView>,
+    },
+    Seat {
+        seat: Seat,
+        player_view: Box<PlayerView>,
+    },
+}
+
+/// Response body for `GET /api/replay/{replay_id}/frame/{idx}?view=god|seat:0..7`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct ReplayFrameResponse {
+    pub replay_id: String,
+    pub frame_idx: u32,
+    pub total_frames: u32,
+    /// Exact 64-bit `state_hash` for this frame formatted as `0x0123456789abcdef`.
+    pub state_hash: String,
+    pub view: ReplayFrameView,
+    pub events: Vec<ViewEvent>,
+}
+
+/// Format any 64-bit deterministic hash / seed as canonical lowercase `0x`-prefixed 16-hex-digit string.
+pub fn format_state_hash_hex(value: u64) -> String {
+    format!("0x{value:016x}")
+}
+
 #[cfg(feature = "ts-rs")]
 pub fn render_protocol_ts() -> String {
     use ts_rs::TS;
@@ -243,6 +404,15 @@ pub fn render_protocol_ts() -> String {
         RoomControl::decl(),
         ClientMessage::decl(),
         ServerMessage::decl(),
+        ReplayErrorCode::decl(),
+        ApiErrorResponse::decl(),
+        ReplayLoadRequest::decl(),
+        ReplaySummary::decl(),
+        ReplayEventIndexEntry::decl(),
+        ReplayLoadResponse::decl(),
+        ReplayGodView::decl(),
+        ReplayFrameView::decl(),
+        ReplayFrameResponse::decl(),
     ]);
 
     let rendered: Vec<String> = declarations
@@ -302,6 +472,15 @@ mod ts_export_tests {
             "\"Rematch\"",
             "\"GameFrame\"",
             "\"ReplayReady\"",
+            "export type ReplayErrorCode =",
+            "export type ApiErrorResponse =",
+            "export type ReplayLoadRequest =",
+            "export type ReplaySummary =",
+            "export type ReplayEventIndexEntry =",
+            "export type ReplayLoadResponse =",
+            "export type ReplayGodView =",
+            "export type ReplayFrameView =",
+            "export type ReplayFrameResponse =",
         ] {
             assert!(ts.contains(expected), "missing `{expected}`:\n{ts}");
         }

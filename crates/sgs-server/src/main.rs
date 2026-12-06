@@ -74,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         admin_passcode: Some(admin_passcode),
         fixed_seed: cli.fixed_seed,
         ai_min_step_delay_override_ms: cli.ai_min_step_delay_ms,
-        human_turn_timeout_override: None,
+        ..Default::default()
     });
 
     axum::serve(
