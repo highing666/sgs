@@ -14,8 +14,9 @@ pub(crate) mod wu_offense;
 
 use crate::deck::general_def;
 use crate::engine::FrameReturn;
+use crate::engine::decision::{Decision, ValidatedPick};
 use crate::events::EventSink;
-use crate::protocol::{Action, ActionError, PromptKind, RespondKind, UsableSkillHint};
+use crate::protocol::{Action, ActionError, RespondKind, UsableSkillHint};
 use crate::skills::{
     SkillBucket, SkillId, Timing, limited_skill_bit, phase_once_skill_bit, skill_meta,
 };
@@ -431,51 +432,23 @@ pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, sink: &mut 
     }
 }
 
-pub(crate) fn skill_action_prompt(
+pub(crate) fn skill_action_decision(
     state: &GameState,
     frame: &SkillActionFrame,
-) -> Option<PromptKind> {
+) -> Option<Decision> {
     match &frame.state {
-        SkillActionState::Wei(st) => wei::skill_action_prompt(state, frame.owner, st),
-        SkillActionState::ShuCombat(st) => shu_combat::skill_action_prompt(state, frame.owner, st),
-        SkillActionState::ShuStrategy(st) => shu_strategy::skill_action_prompt(st),
-        SkillActionState::WuOffense(st) => wu_offense::skill_action_prompt(state, frame.owner, st),
-        SkillActionState::WuEconomy(st) => wu_economy::skill_action_prompt(state, frame.owner, st),
-        SkillActionState::Qun(st) => qun::skill_action_prompt(state, frame.owner, st),
-    }
-}
-
-pub(crate) fn skill_action_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match &frame.state {
-        SkillActionState::Wei(st) => wei::skill_action_prompt_label(st),
-        SkillActionState::ShuCombat(st) => shu_combat::skill_action_prompt_label(st),
-        SkillActionState::ShuStrategy(st) => shu_strategy::skill_action_prompt_label(st),
-        SkillActionState::WuOffense(st) => wu_offense::skill_action_prompt_label(st),
-        SkillActionState::WuEconomy(st) => wu_economy::skill_action_prompt_label(st),
-        SkillActionState::Qun(st) => qun::skill_action_prompt_label(st),
-    }
-}
-
-pub(crate) fn validate_skill_action(
-    state: &GameState,
-    frame: &SkillActionFrame,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match &frame.state {
-        SkillActionState::Wei(st) => wei::validate_skill_action(state, frame.owner, st, action),
+        SkillActionState::Wei(st) => wei::skill_action_decision(state, frame.owner, st),
         SkillActionState::ShuCombat(st) => {
-            shu_combat::validate_skill_action(state, frame.owner, st, action)
+            shu_combat::skill_action_decision(state, frame.owner, st)
         }
         SkillActionState::ShuStrategy(st) => {
-            shu_strategy::validate_skill_action(state, frame.owner, st, action)
+            shu_strategy::skill_action_decision(state, frame.owner, st)
         }
-        SkillActionState::WuOffense(st) => {
-            wu_offense::validate_skill_action(state, frame.owner, st, action)
-        }
+        SkillActionState::WuOffense(st) => wu_offense::skill_action_decision(frame.owner, st),
         SkillActionState::WuEconomy(st) => {
-            wu_economy::validate_skill_action(state, frame.owner, st, action)
+            wu_economy::skill_action_decision(state, frame.owner, st)
         }
-        SkillActionState::Qun(st) => qun::validate_skill_action(state, frame.owner, st, action),
+        SkillActionState::Qun(st) => qun::skill_action_decision(state, frame.owner, st),
     }
 }
 
@@ -483,6 +456,7 @@ pub(crate) fn apply_skill_action<S: EventSink>(
     state: &mut GameState,
     actor: Seat,
     action: Action,
+    validated_pick: ValidatedPick,
     sink: &mut S,
 ) {
     let Some(&top) = state.stack.last() else {
@@ -493,7 +467,7 @@ pub(crate) fn apply_skill_action<S: EventSink>(
     };
     match frame.state {
         SkillActionState::Wei(st) => {
-            wei::apply_skill_action(state, actor, frame.owner, st, action, sink)
+            wei::apply_skill_action(state, actor, frame.owner, st, action, validated_pick, sink)
         }
         SkillActionState::ShuCombat(st) => {
             shu_combat::apply_skill_action(state, frame.owner, st, action, sink)

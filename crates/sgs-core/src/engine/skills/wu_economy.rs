@@ -5,6 +5,7 @@
 //! - 太史慈 (`Tianyi` [active + passive])
 
 use crate::engine::FrameReturn;
+use crate::engine::decision::{CardPool, Decision};
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
     is_phase_once_used, mark_phase_once_used, push_skill_action, replace_top_skill_action,
@@ -12,9 +13,7 @@ use crate::engine::skills::{
 };
 use crate::engine::tricks_single::{can_pindian, push_pindian};
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{
-    Action, ActionError, CardView, PromptKind, SelectTargetsReason, SkillSource, UsableSkillHint,
-};
+use crate::protocol::{Action, ActionError, SelectTargetsReason, SkillSource, UsableSkillHint};
 use crate::queries::alive_seats_in_order;
 use crate::skills::{SkillId, Timing};
 use crate::state::{
@@ -202,61 +201,38 @@ pub(crate) fn step_skill_action<S: EventSink>(
     }
 }
 
-pub(crate) fn skill_action_prompt(
+pub(crate) fn skill_action_decision(
     state: &GameState,
     owner: Seat,
     skill_state: &WuEconomySkillState,
-) -> Option<PromptKind> {
+) -> Option<Decision> {
     match skill_state {
         WuEconomySkillState::LianyingSelectTargets { max_targets } => {
-            Some(lianying_prompt(state, owner, *max_targets))
+            let eligible = alive_seats_in_order(state, owner);
+            let max_count = (*max_targets).min(eligible.len() as u8);
+            Some(
+                Decision::select_targets(eligible, 1, max_count, SelectTargetsReason::Lianying)
+                    .allow_pass(true),
+            )
         }
         WuEconomySkillState::HaoshiAwaitDistribute {
             eligible,
             assign_count,
-        } => Some(haoshi_prompt(state, owner, eligible, *assign_count)),
+        } => Some(
+            Decision::distribute_cards(
+                CardPool::hand(owner),
+                *eligible,
+                *assign_count,
+                *assign_count,
+            )
+            .max_targets(1),
+        ),
         WuEconomySkillState::LianyingDrawNext { .. }
         | WuEconomySkillState::JieyinHeal { .. }
         | WuEconomySkillState::HaoshiDraw { .. }
         | WuEconomySkillState::HaoshiCheckDistribute
         | WuEconomySkillState::DimengSwapHands { .. }
         | WuEconomySkillState::TianyiAwaitPindian => None,
-    }
-}
-
-pub(crate) fn skill_action_prompt_label(skill_state: &WuEconomySkillState) -> Option<&'static str> {
-    match skill_state {
-        WuEconomySkillState::LianyingSelectTargets { .. } => Some("SelectTargets"),
-        WuEconomySkillState::HaoshiAwaitDistribute { .. } => Some("DistributeCards"),
-        WuEconomySkillState::LianyingDrawNext { .. }
-        | WuEconomySkillState::JieyinHeal { .. }
-        | WuEconomySkillState::HaoshiDraw { .. }
-        | WuEconomySkillState::HaoshiCheckDistribute
-        | WuEconomySkillState::DimengSwapHands { .. }
-        | WuEconomySkillState::TianyiAwaitPindian => None,
-    }
-}
-
-pub(crate) fn validate_skill_action(
-    state: &GameState,
-    owner: Seat,
-    skill_state: &WuEconomySkillState,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match skill_state {
-        WuEconomySkillState::LianyingSelectTargets { max_targets } => {
-            lianying_validate(state, owner, *max_targets, action)
-        }
-        WuEconomySkillState::HaoshiAwaitDistribute {
-            eligible,
-            assign_count,
-        } => haoshi_validate(state, owner, eligible, *assign_count, action),
-        WuEconomySkillState::LianyingDrawNext { .. }
-        | WuEconomySkillState::JieyinHeal { .. }
-        | WuEconomySkillState::HaoshiDraw { .. }
-        | WuEconomySkillState::HaoshiCheckDistribute
-        | WuEconomySkillState::DimengSwapHands { .. }
-        | WuEconomySkillState::TianyiAwaitPindian => Err(ActionError::NoActivePrompt),
     }
 }
 
@@ -402,47 +378,6 @@ fn lianying_step_draw_next<S: EventSink>(
     }
     state.stack.pop();
     false
-}
-
-fn lianying_prompt(state: &GameState, owner: Seat, max_targets: u8) -> PromptKind {
-    let eligible_targets = alive_seats_in_order(state, owner);
-    let max_count = max_targets.min(eligible_targets.len() as u8);
-    PromptKind::SelectTargets {
-        min_count: 1,
-        max_count,
-        allow_pass: true,
-        eligible_targets: eligible_targets.as_slice().to_vec(),
-        reason: SelectTargetsReason::Lianying,
-    }
-}
-
-fn lianying_validate(
-    state: &GameState,
-    owner: Seat,
-    max_targets: u8,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match action {
-        Action::Pass => Ok(()),
-        Action::ConfirmTargets { targets } => {
-            let alive_count = alive_seats_in_order(state, owner).len();
-            let max_count = usize::from(max_targets).min(alive_count);
-            if targets.is_empty() || targets.len() > max_count {
-                return Err(ActionError::InvalidTargetSelection(
-                    "count out of range".into(),
-                ));
-            }
-            for (i, &t) in targets.iter().enumerate() {
-                if targets[..i].contains(&t) || !state.players[t.index()].alive {
-                    return Err(ActionError::InvalidTargetSelection(format!(
-                        "invalid target {t:?}"
-                    )));
-                }
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
 }
 
 fn lianying_apply(state: &mut GameState, owner: Seat, action: Action) {
@@ -741,75 +676,6 @@ fn haoshi_step_await_distribute(state: &mut GameState, owner: Seat) -> bool {
     }
     state.open_decision(owner);
     true
-}
-
-fn haoshi_prompt(
-    state: &GameState,
-    owner: Seat,
-    eligible: &FixedVec<Seat, 8>,
-    assign_count: u8,
-) -> PromptKind {
-    PromptKind::DistributeCards {
-        cards: state
-            .zones
-            .hand(owner)
-            .iter()
-            .copied()
-            .map(CardView::from_card_id)
-            .collect(),
-        eligible_targets: eligible.as_slice().to_vec(),
-        max_targets: 1,
-        min_assign: assign_count,
-        max_assign: assign_count,
-    }
-}
-
-fn haoshi_validate(
-    state: &GameState,
-    owner: Seat,
-    eligible: &FixedVec<Seat, 8>,
-    assign_count: u8,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match action {
-        Action::SubmitDistribution { assignments } => {
-            if assignments.len() != usize::from(assign_count) {
-                return Err(ActionError::CardCountOutOfRange {
-                    min: assign_count,
-                    max: assign_count,
-                    actual: assignments.len() as u8,
-                });
-            }
-            let mut seen = CardMask::EMPTY;
-            let mut distinct_targets_mask: u8 = 0;
-            for a in assignments {
-                if seen.contains(a.card_id) {
-                    return Err(ActionError::DuplicateCard(a.card_id));
-                }
-                if state.zones.zone_of(a.card_id) != Zone::Hand(owner) {
-                    return Err(ActionError::InvalidCardSelection(format!(
-                        "card {:?} is not in {owner:?}'s hand",
-                        a.card_id
-                    )));
-                }
-                seen.insert(a.card_id);
-                if !eligible.contains(&a.target) || !state.players[a.target.index()].alive {
-                    return Err(ActionError::InvalidTargetSelection(format!(
-                        "{:?} is not an eligible Haoshi target",
-                        a.target
-                    )));
-                }
-                distinct_targets_mask |= 1u8 << a.target.0;
-            }
-            if distinct_targets_mask.count_ones() > 1 {
-                return Err(ActionError::InvalidTargetSelection(
-                    "Haoshi must assign all cards to a single minimum-hand target".into(),
-                ));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
 }
 
 fn haoshi_apply(state: &mut GameState, owner: Seat, action: Action) {

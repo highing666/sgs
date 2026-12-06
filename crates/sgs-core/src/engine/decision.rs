@@ -44,9 +44,6 @@ pub(crate) enum CardPool {
         include_equip: bool,
         mask: CardMask,
     },
-    /// General `CardMask`-backed set (iterates in ascending `CardId` order).
-    #[allow(dead_code)] // Available for arbitrary predicate pools in #48 skill migrations.
-    Mask(CardMask),
     /// Small ordered inline pool (up to 8 cards; e.g. `AmazingGrace`, `Guanxing`, `Jizhi`).
     Ordered(FixedVec<CardId, 8>),
 }
@@ -59,7 +56,6 @@ impl CardPool {
     }
 
     /// Full `Hand(seat)` plus all 4 `EquipmentZone(seat, *)` slots with O(1) zone checks.
-    #[allow(dead_code)] // Used by skill modules once migrated onto Decision (#48).
     #[inline]
     pub(crate) const fn hand_and_equip(seat: Seat) -> Self {
         Self::HandAndEquip {
@@ -129,20 +125,7 @@ impl CardPool {
         }
     }
 
-    /// General `CardMask`-backed pool built inline from any `CardId` iterator.
-    #[allow(dead_code)] // Used by skill modules once migrated onto Decision (#48).
-    pub(crate) fn from_iter(iter: impl IntoIterator<Item = CardId>) -> Self {
-        let mut mask = CardMask::EMPTY;
-        for c in iter {
-            if c.index() < CARD_COUNT {
-                mask.insert(c);
-            }
-        }
-        Self::Mask(mask)
-    }
-
     /// Small ordered inline pool from a slice (capacity 8).
-    #[allow(dead_code)] // Used by skill modules once migrated onto Decision (#48).
     pub(crate) fn ordered(cards: &[CardId]) -> Self {
         let mut out = FixedVec::new();
         for &c in cards {
@@ -161,7 +144,6 @@ impl CardPool {
     }
 
     /// Single-card ordered inline pool.
-    #[allow(dead_code)] // Used by skill modules once migrated onto Decision (#48).
     pub(crate) fn single(card_id: CardId) -> Self {
         let mut out = FixedVec::new();
         out.push(card_id);
@@ -186,7 +168,7 @@ impl CardPool {
                 }
                 _ => false,
             },
-            Self::MaskedSeat { mask, .. } | Self::Mask(mask) => mask.contains(card_id),
+            Self::MaskedSeat { mask, .. } => mask.contains(card_id),
             Self::Ordered(cards) => cards.contains(&card_id),
         }
     }
@@ -210,7 +192,7 @@ impl CardPool {
                 }
                 count
             }
-            Self::MaskedSeat { mask, .. } | Self::Mask(mask) => mask.count() as usize,
+            Self::MaskedSeat { mask, .. } => mask.count() as usize,
             Self::Ordered(cards) => cards.len(),
         }
     }
@@ -255,18 +237,6 @@ impl CardPool {
                         {
                             f(c);
                         }
-                    }
-                }
-            }
-            Self::Mask(mask) => {
-                for (word_idx, mut word) in mask.words().into_iter().enumerate() {
-                    while word != 0 {
-                        let bit = word.trailing_zeros() as usize;
-                        let raw = word_idx * 64 + bit;
-                        if let Some(id) = CardId::new(raw as u8) {
-                            f(id);
-                        }
-                        word &= word - 1;
                     }
                 }
             }
@@ -326,21 +296,9 @@ pub(crate) struct DyingDecisionCtx {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ValidatedPick {
     None,
-    HandCard {
-        #[allow(dead_code)] // Available to pick consumers that inspect slot metadata (#48).
-        slot: HiddenHandSlot,
-        card_id: CardId,
-    },
-    EquipCard {
-        #[allow(dead_code)] // Consumed by Qiaobian equip-move in #48.
-        slot: EquipSlot,
-        card_id: CardId,
-    },
-    JudgeCard {
-        #[allow(dead_code)] // Available to pick consumers that inspect filtered index (#48).
-        index: u8,
-        judge_card: JudgeCard,
-    },
+    HandCard { card_id: CardId },
+    EquipCard { slot: EquipSlot, card_id: CardId },
+    JudgeCard { judge_card: JudgeCard },
 }
 
 impl ValidatedPick {
@@ -389,11 +347,9 @@ pub(crate) enum Decision {
         judge_cards: FixedVec<JudgeCard, 4>,
         reason: ChooseZoneReason,
     },
-    #[allow(dead_code)] // Constructed by Guanxing once migrated onto Decision (#48).
     GuanxingArrange {
         pool: CardPool,
     },
-    #[allow(dead_code)] // Constructed by Yiji/Haoshi once migrated onto Decision (#48).
     DistributeCards {
         pool: CardPool,
         eligible_targets: FixedVec<Seat, 8>,
@@ -409,7 +365,6 @@ pub(crate) enum Decision {
         reason: crate::protocol::SelectCardsReason,
         is_combinatorial: bool,
     },
-    #[allow(dead_code)] // Constructed by skill target selections once migrated (#48).
     SelectTargets {
         eligible_targets: FixedVec<Seat, 8>,
         min_count: u8,
@@ -558,8 +513,7 @@ impl Decision {
     }
 
     /// Populate eligible equipment slots from `mask`, setting `allow_equip` true iff at least
-    /// one masked slot is currently occupied on `target` (used by `Qiaobian` in #48).
-    #[allow(dead_code)] // Used by Qiaobian once migrated onto Decision (#48).
+    /// one masked slot is currently occupied on `target`.
     pub(crate) fn with_filtered_equips(mut self, state: &GameState, mask: u8) -> Self {
         if let Self::ChooseZoneCard {
             target,
@@ -595,8 +549,7 @@ impl Decision {
         self
     }
 
-    /// Include a pre-filtered ordered list of `JudgeCard`s (used by `Qiaobian` in #48).
-    #[allow(dead_code)] // Used by Qiaobian once migrated onto Decision (#48).
+    /// Include a pre-filtered ordered list of `JudgeCard`s.
     pub(crate) fn with_filtered_judge(mut self, cards: FixedVec<JudgeCard, 4>) -> Self {
         if let Self::ChooseZoneCard {
             allow_judge,
@@ -610,13 +563,11 @@ impl Decision {
         self
     }
 
-    #[allow(dead_code)] // Used by Guanxing once migrated onto Decision (#48).
     #[inline]
     pub(crate) const fn guanxing_arrange(pool: CardPool) -> Self {
         Self::GuanxingArrange { pool }
     }
 
-    #[allow(dead_code)] // Used by Yiji/Haoshi once migrated onto Decision (#48).
     #[inline]
     pub(crate) const fn distribute_cards(
         pool: CardPool,
@@ -633,7 +584,6 @@ impl Decision {
         }
     }
 
-    #[allow(dead_code)] // Used by Yiji/Haoshi once migrated onto Decision (#48).
     #[inline]
     pub(crate) const fn max_targets(mut self, max: u8) -> Self {
         if let Self::DistributeCards { max_targets, .. } = &mut self {
@@ -661,7 +611,6 @@ impl Decision {
     }
 
     /// Construct a `SelectTargets` decision with safe defaults (`allow_pass: false`).
-    #[allow(dead_code)] // Used by skill modules once migrated onto Decision (#48).
     #[inline]
     pub(crate) const fn select_targets(
         eligible_targets: FixedVec<Seat, 8>,
@@ -715,7 +664,6 @@ impl Decision {
         Self::ChooseTriggerSkill { timing, options }
     }
 
-    #[allow(dead_code)] // Used by Rende once migrated onto Decision (#48).
     #[inline]
     pub(crate) const fn choose_option(
         reason: ChooseOptionReason,
@@ -1038,7 +986,7 @@ impl Decision {
                                 "invalid hidden hand slot {slot:?}"
                             )));
                         };
-                        Ok(ValidatedPick::HandCard { slot, card_id })
+                        Ok(ValidatedPick::HandCard { card_id })
                     }
                     ZoneCardPick::Equip { slot } => {
                         if !allow_equip {
@@ -1074,7 +1022,7 @@ impl Decision {
                                 "judge card at index {index} is no longer in {target:?}'s judge zone"
                             )));
                         }
-                        Ok(ValidatedPick::JudgeCard { index, judge_card })
+                        Ok(ValidatedPick::JudgeCard { judge_card })
                     }
                 },
                 _ => Err(ActionError::WrongActionForPrompt),
@@ -1570,8 +1518,7 @@ impl ActiveDecision {
 
 /// Inspect the active decision without allocating a wire `Prompt`.
 ///
-/// Covers all 16 core continuation frames; returns `None` when no decision is active or
-/// when the top frame is an unmigrated `Frame::SkillAction` (bridged until #48).
+/// Covers all 16 core continuation frames and all 6 General skill modules.
 pub(crate) fn inspect(state: &GameState) -> Option<ActiveDecision> {
     if !state.pending.is_active() {
         return None;
@@ -1600,12 +1547,6 @@ pub(crate) fn validate(state: &GameState, action: &Action) -> Result<ValidatedPi
     let Some(top) = state.stack.last() else {
         return Err(ActionError::NoActivePrompt);
     };
-    // Temporary expand-phase bridge for `Frame::SkillAction` until #48 migrates all 6
-    // faction skill modules onto `Decision`.
-    if let Frame::SkillAction(f) = &top.frame {
-        skills::validate_skill_action(state, f, action)?;
-        return Ok(ValidatedPick::None);
-    }
     let decision = frame_decision(state, seat, &top.frame).ok_or(ActionError::NoActivePrompt)?;
     decision.validate_action(state, seat, action)
 }
@@ -1620,7 +1561,7 @@ pub(crate) fn enumerate_legal(state: &GameState, out: &mut Vec<Action>) {
 }
 
 // =============================================================================
-// Single-Source Mapping for All 16 Core Continuation Frames
+// Single-Source Mapping for All Interactive Continuation Frames
 // =============================================================================
 
 fn frame_decision(state: &GameState, seat: Seat, frame: &Frame) -> Option<Decision> {
@@ -1783,6 +1724,7 @@ fn frame_decision(state: &GameState, seat: Seat, frame: &Frame) -> Option<Decisi
         Frame::LordChain(f) if f.stage == LordChainStage::AskTrigger => Some(
             Decision::single_trigger_skill(Timing::CardUsing, f.skill_id),
         ),
+        Frame::SkillAction(f) => skills::skill_action_decision(state, f),
         _ => None,
     }
 }

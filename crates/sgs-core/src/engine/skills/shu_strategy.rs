@@ -5,20 +5,21 @@
 //! - 庞统 (`Lianhuan` [VIRTUAL_CONVERSIONS], `Niepan`)
 
 use crate::deck::card_def;
+use crate::engine::decision::{CardPool, Decision};
 use crate::engine::movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
 use crate::engine::skills::{
     mark_limited_skill_used, push_skill_action, replace_top_skill_action, subject_dying_frame,
     subject_frame, subject_phase_frame,
 };
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{Action, ActionError, CardView, PromptKind, SelectCardsReason};
+use crate::protocol::{Action, SelectCardsReason};
 use crate::skills::{SkillId, Timing};
 use crate::state::{
     Frame, GameState, MOVE_BATCH_MAX_CARDS, ShuStrategySkillState, SkillActionFrame,
     SkillActionState,
 };
 use crate::types::{
-    CardCategory, CardId, CardKind, CardMask, EquipSlot, FixedVec, MoveReason, Phase, Seat, Zone,
+    CardCategory, CardId, CardKind, EquipSlot, FixedVec, MoveReason, Phase, Seat, Zone,
 };
 
 // =============================================================================
@@ -102,45 +103,30 @@ pub(crate) fn step_skill_action<S: EventSink>(
     }
 }
 
-pub(crate) fn skill_action_prompt(skill_state: &ShuStrategySkillState) -> Option<PromptKind> {
-    match skill_state {
-        ShuStrategySkillState::Guanxing { pool } => guanxing_prompt(pool),
-        ShuStrategySkillState::JizhiAwaitDiscard { card } => Some(jizhi_prompt(*card)),
-        ShuStrategySkillState::JizhiDraw
-        | ShuStrategySkillState::NiepanDiscardAll
-        | ShuStrategySkillState::NiepanResetAndDraw
-        | ShuStrategySkillState::NiepanHeal => None,
-    }
-}
-
-pub(crate) fn skill_action_prompt_label(
-    skill_state: &ShuStrategySkillState,
-) -> Option<&'static str> {
-    match skill_state {
-        ShuStrategySkillState::Guanxing { .. } => Some("GuanxingArrange"),
-        ShuStrategySkillState::JizhiAwaitDiscard { .. } => Some("SelectCards"),
-        ShuStrategySkillState::JizhiDraw
-        | ShuStrategySkillState::NiepanDiscardAll
-        | ShuStrategySkillState::NiepanResetAndDraw
-        | ShuStrategySkillState::NiepanHeal => None,
-    }
-}
-
-pub(crate) fn validate_skill_action(
+pub(crate) fn skill_action_decision(
     state: &GameState,
     owner: Seat,
     skill_state: &ShuStrategySkillState,
-    action: &Action,
-) -> Result<(), ActionError> {
+) -> Option<Decision> {
     match skill_state {
-        ShuStrategySkillState::Guanxing { pool } => guanxing_validate(pool, action),
+        ShuStrategySkillState::Guanxing { pool } => Some(Decision::guanxing_arrange(
+            CardPool::ordered(pool.as_slice()),
+        )),
         ShuStrategySkillState::JizhiAwaitDiscard { card } => {
-            jizhi_validate(state, owner, *card, action)
+            let pool = if state.zones.zone_of(*card) == Zone::Hand(owner) {
+                CardPool::single(*card)
+            } else {
+                CardPool::ordered(&[])
+            };
+            Some(
+                Decision::select_cards(pool, 1, 1, SelectCardsReason::JizhiDiscard)
+                    .allow_pass(true),
+            )
         }
         ShuStrategySkillState::JizhiDraw
         | ShuStrategySkillState::NiepanDiscardAll
         | ShuStrategySkillState::NiepanResetAndDraw
-        | ShuStrategySkillState::NiepanHeal => Err(ActionError::NoActivePrompt),
+        | ShuStrategySkillState::NiepanHeal => None,
     }
 }
 
@@ -195,38 +181,6 @@ fn guanxing_step(state: &mut GameState, owner: Seat, pool: &FixedVec<CardId, 8>)
     }
     state.open_decision(owner);
     true
-}
-
-fn guanxing_prompt(pool: &FixedVec<CardId, 8>) -> Option<PromptKind> {
-    Some(PromptKind::GuanxingArrange {
-        cards: pool.iter().copied().map(CardView::from_card_id).collect(),
-    })
-}
-
-fn guanxing_validate(pool: &FixedVec<CardId, 8>, action: &Action) -> Result<(), ActionError> {
-    match action {
-        Action::SubmitGuanxing { top, bottom } => {
-            if top.len() + bottom.len() != pool.len() {
-                return Err(ActionError::InvalidCardSelection(
-                    "guanxing card count mismatch".into(),
-                ));
-            }
-            let mut seen = CardMask::EMPTY;
-            for &c in top.iter().chain(bottom.iter()) {
-                if seen.contains(c) {
-                    return Err(ActionError::DuplicateCard(c));
-                }
-                if !pool.contains(&c) {
-                    return Err(ActionError::InvalidCardSelection(format!(
-                        "card {c:?} is not in guanxing pool"
-                    )));
-                }
-                seen.insert(c);
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
-    }
 }
 
 fn guanxing_apply(state: &mut GameState, pool: &FixedVec<CardId, 8>, action: Action) {
@@ -312,45 +266,6 @@ fn jizhi_step_await_discard(state: &mut GameState, owner: Seat, card_id: CardId)
     } else {
         state.stack.pop();
         false
-    }
-}
-
-fn jizhi_prompt(card_id: CardId) -> PromptKind {
-    PromptKind::SelectCards {
-        min_count: 1,
-        max_count: 1,
-        allow_pass: true,
-        selectable_cards: vec![card_id],
-        reason: SelectCardsReason::JizhiDiscard,
-        is_combinatorial: false,
-    }
-}
-
-fn jizhi_validate(
-    state: &GameState,
-    owner: Seat,
-    drawn_card: CardId,
-    action: &Action,
-) -> Result<(), ActionError> {
-    match action {
-        Action::Pass => Ok(()),
-        Action::ConfirmCards { cards } => {
-            if cards.len() != 1 {
-                return Err(ActionError::CardCountOutOfRange {
-                    min: 1,
-                    max: 1,
-                    actual: cards.len() as u8,
-                });
-            }
-            let card_id = cards[0];
-            if drawn_card != card_id || state.zones.zone_of(card_id) != Zone::Hand(owner) {
-                return Err(ActionError::InvalidCardSelection(format!(
-                    "card {card_id:?} is not the Jizhi-drawn basic card"
-                )));
-            }
-            Ok(())
-        }
-        _ => Err(ActionError::WrongActionForPrompt),
     }
 }
 
