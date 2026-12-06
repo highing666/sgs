@@ -6,6 +6,7 @@ use sgs_core::{
     Seat, SkillId,
 };
 
+use crate::candidates::trim_top_k_candidates;
 use crate::eval::{EvalContext, equip_quality, is_masochism_general, seat_view};
 
 /// Generate bounded legal candidate `Action`s for `PromptKind::RespondCard`.
@@ -82,23 +83,12 @@ pub(crate) fn generate_respond_candidates(
         out.push(Action::Pass);
     }
 
-    let cap = max_candidates.max(1);
-    if out.len() > cap {
-        let mut scored: Vec<(i32, usize, Action)> = out
-            .into_iter()
-            .enumerate()
-            .map(|(idx, a)| (score_respond_action(ctx, view, &a), idx, a))
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let mut trimmed: Vec<Action> = scored.into_iter().take(cap).map(|(_, _, a)| a).collect();
-        if *allow_pass && !trimmed.contains(&Action::Pass) && cap > 1 {
-            trimmed.pop();
-            trimmed.push(Action::Pass);
-        }
-        return trimmed;
-    }
-
-    out
+    trim_top_k_candidates(
+        out,
+        max_candidates,
+        allow_pass.then_some(Action::Pass),
+        |a| score_respond_action(ctx, view, a),
+    )
 }
 
 /// Score a candidate `Action` for `PromptKind::RespondCard` under `HeuristicPrior`.

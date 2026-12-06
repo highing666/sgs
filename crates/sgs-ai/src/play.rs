@@ -6,9 +6,8 @@ use sgs_core::{
     RangeBypassRule, SEAT_COUNT, Seat, SkillId, Suit, UsableSkillHint, card_def,
 };
 
-use crate::eval::{
-    EvalContext, equip_quality, general_has_skill, seat_has_active_skill, seat_view,
-};
+use crate::candidates::trim_top_k_candidates;
+use crate::eval::{EvalContext, equip_quality, seat_has_active_skill, seat_view};
 
 /// Push a deduplicated candidate `Action` into `out`.
 #[inline]
@@ -44,27 +43,9 @@ pub(crate) fn generate_play_phase_candidates(
     // Always include `EndPlayPhase` so `PolicyPrior` can choose to stop playing.
     push_unique(&mut out, Action::EndPlayPhase);
 
-    if out.len() > max_candidates.max(1) {
-        // Keep highest heuristic-priority candidates plus `EndPlayPhase` within the Top-K cap.
-        let mut ranked: Vec<(i32, usize, Action)> = out
-            .into_iter()
-            .enumerate()
-            .map(|(idx, act)| {
-                let sc = score_play_phase_action(ctx, view, playable_cards, usable_skills, &act);
-                (sc, idx, act)
-            })
-            .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let cap = max_candidates.max(1);
-        let mut trimmed: Vec<Action> = ranked.into_iter().take(cap).map(|(_, _, a)| a).collect();
-        if !trimmed.contains(&Action::EndPlayPhase) && cap > 1 {
-            trimmed.pop();
-            trimmed.push(Action::EndPlayPhase);
-        }
-        return trimmed;
-    }
-
-    out
+    trim_top_k_candidates(out, max_candidates, Some(Action::EndPlayPhase), |act| {
+        score_play_phase_action(ctx, view, playable_cards, usable_skills, act)
+    })
 }
 
 fn collect_card_candidates(
@@ -950,9 +931,7 @@ pub(crate) fn score_play_phase_action(
                         {
                             continue;
                         }
-                        if color == CardColor::Black
-                            && general_has_skill(sv.general, SkillId::Weimu)
-                        {
+                        if color == CardColor::Black && seat_has_active_skill(sv, SkillId::Weimu) {
                             continue;
                         }
                         let h = ctx.hostility(target);
@@ -1482,7 +1461,7 @@ fn luanji_net_score(ctx: &EvalContext, view: &PlayerView, me: Seat, color: CardC
         let sv = seat_view(view, t);
         if t == me
             || !sv.alive
-            || (color == CardColor::Black && general_has_skill(sv.general, SkillId::Weimu))
+            || (color == CardColor::Black && seat_has_active_skill(sv, SkillId::Weimu))
             || sv
                 .equips
                 .armor

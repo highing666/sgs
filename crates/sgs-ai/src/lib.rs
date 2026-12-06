@@ -177,7 +177,15 @@ impl AiSeat {
         lord_general: Option<GeneralId>,
         seed: u64,
     ) -> GeneralId {
-        choose_draft_general(my_role, candidates, lord_general, self.preset, seed)
+        candidates
+            .iter()
+            .copied()
+            .max_by(|&a, &b| {
+                let sa = eval::draft_general_score(my_role, a, lord_general, self.preset, seed);
+                let sb = eval::draft_general_score(my_role, b, lord_general, self.preset, seed);
+                sa.cmp(&sb).then_with(|| b.0.cmp(&a.0))
+            })
+            .unwrap_or(GeneralId(0))
     }
 
     /// Generate, score via `PolicyPrior`, and rank the Top-K legal candidates for `view.my_prompt`
@@ -231,24 +239,4 @@ impl AiSeat {
         let ranked = self.top_k_candidates(view, budget, seed);
         ranked.into_iter().next().map_or(Action::Pass, |c| c.action)
     }
-}
-
-/// Deterministic role-aware general selection for `DraftLord` / `DraftOther` (including
-/// parallel non-Lord drafting in `sgs-server`).
-pub fn choose_draft_general(
-    my_role: Role,
-    candidates: &[GeneralId],
-    lord_general: Option<GeneralId>,
-    preset: AiPreset,
-    seed: u64,
-) -> GeneralId {
-    candidates
-        .iter()
-        .copied()
-        .max_by(|&a, &b| {
-            let sa = eval::draft_general_score(my_role, a, lord_general, preset, seed);
-            let sb = eval::draft_general_score(my_role, b, lord_general, preset, seed);
-            sa.cmp(&sb).then_with(|| b.0.cmp(&a.0))
-        })
-        .unwrap_or(GeneralId(0))
 }

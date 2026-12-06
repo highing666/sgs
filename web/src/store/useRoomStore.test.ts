@@ -474,7 +474,7 @@ describe("createRoomStore (injectable transport seam)", () => {
       prompt_id: 5,
       reason: "卡牌不可用",
     });
-    expect(fake.table.setActionError).toHaveBeenCalledWith("卡牌不可用");
+    expect(fake.table.setActionError).toHaveBeenCalledWith(5, "卡牌不可用");
 
     ws.triggerServerMessage({
       type: "ReplayReady",
@@ -521,6 +521,7 @@ describe("createRoomStore (injectable transport seam)", () => {
     store.getState().disconnect();
     store.getState().submitAction(6, { type: "Pass" });
     expect(fake.table.setActionError).toHaveBeenLastCalledWith(
+      6,
       "当前连接未就绪，无法提交操作",
     );
   });

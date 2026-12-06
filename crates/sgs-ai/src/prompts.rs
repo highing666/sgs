@@ -10,6 +10,7 @@ use sgs_core::{
     SelectTargetsReason, SkillId, Suit, ZoneCardPick, card_def,
 };
 
+use crate::candidates::trim_top_k_candidates;
 use crate::eval::{
     EvalContext, equip_cards, equip_quality, is_masochism_general, seat_has_active_skill, seat_view,
 };
@@ -63,7 +64,7 @@ pub(crate) fn generate_choose_zone_candidates(
         out.push(Action::Pass);
     }
 
-    trim_candidates(out, max_candidates, |a| {
+    trim_top_k_candidates(out, max_candidates, None, |a| {
         score_choose_zone_action(ctx, view, a)
     })
 }
@@ -366,13 +367,12 @@ pub(crate) fn generate_select_cards_candidates(
         out.push(Action::Pass);
     }
 
-    let cap = max_candidates.max(1);
-    let mut trimmed = trim_candidates(out, cap, |a| score_select_cards_action(ctx, view, a));
-    if *allow_pass && !trimmed.contains(&Action::Pass) && cap > 1 {
-        trimmed.pop();
-        trimmed.push(Action::Pass);
-    }
-    trimmed
+    trim_top_k_candidates(
+        out,
+        max_candidates,
+        allow_pass.then_some(Action::Pass),
+        |a| score_select_cards_action(ctx, view, a),
+    )
 }
 
 pub(crate) fn score_select_cards_action(
@@ -692,13 +692,12 @@ pub(crate) fn generate_select_targets_candidates(
         out.push(Action::Pass);
     }
 
-    let cap = max_candidates.max(1);
-    let mut trimmed = trim_candidates(out, cap, |a| score_select_targets_action(ctx, view, a));
-    if *allow_pass && !trimmed.contains(&Action::Pass) && cap > 1 {
-        trimmed.pop();
-        trimmed.push(Action::Pass);
-    }
-    trimmed
+    trim_top_k_candidates(
+        out,
+        max_candidates,
+        allow_pass.then_some(Action::Pass),
+        |a| score_select_targets_action(ctx, view, a),
+    )
 }
 
 pub(crate) fn score_select_targets_action(
@@ -808,13 +807,9 @@ pub(crate) fn generate_trigger_skill_candidates(
     }
     out.push(Action::Pass);
 
-    let cap = max_candidates.max(1);
-    let mut trimmed = trim_candidates(out, cap, |a| score_trigger_skill_action(ctx, view, a));
-    if !trimmed.contains(&Action::Pass) && cap > 1 {
-        trimmed.pop();
-        trimmed.push(Action::Pass);
-    }
-    trimmed
+    trim_top_k_candidates(out, max_candidates, Some(Action::Pass), |a| {
+        score_trigger_skill_action(ctx, view, a)
+    })
 }
 
 pub(crate) fn score_trigger_skill_action(
@@ -1061,22 +1056,4 @@ fn score_prompt_option(
             _ => 0,
         },
     }
-}
-
-fn trim_candidates(
-    out: Vec<Action>,
-    max_candidates: usize,
-    scorer: impl Fn(&Action) -> i32,
-) -> Vec<Action> {
-    let cap = max_candidates.max(1);
-    if out.len() <= cap {
-        return out;
-    }
-    let mut ranked: Vec<(i32, usize, Action)> = out
-        .into_iter()
-        .enumerate()
-        .map(|(idx, a)| (scorer(&a), idx, a))
-        .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    ranked.into_iter().take(cap).map(|(_, _, a)| a).collect()
 }

@@ -1,4 +1,4 @@
-use sgs_ai::{AiPreset, AiSeat, SearchBudget, choose_draft_general};
+use sgs_ai::{AiPreset, AiSeat, SearchBudget};
 use sgs_core::{
     Action, CardKind, CardSpec, EquipSlot, GeneralId, MatchConfig, MatchStatus, NoopSink, Phase,
     PromptKind, Role, ScenarioBuilder, Seat, SeatDeterminizer, SkillId, StepOutcome, Suit,
@@ -39,8 +39,9 @@ fn draft_prefers_role_appropriate_generals_and_is_deterministic() {
         GeneralId(7),  // Zhang He
         GeneralId(12), // Jie Ma Chao
     ];
-    let pick1 = choose_draft_general(Role::Lord, &lord_candidates, None, AiPreset::Standard, 42);
-    let pick2 = choose_draft_general(Role::Lord, &lord_candidates, None, AiPreset::Standard, 42);
+    let lord_ai = AiSeat::new(Seat::LORD, AiPreset::Standard);
+    let pick1 = lord_ai.choose_draft(Role::Lord, &lord_candidates, None, 42);
+    let pick2 = lord_ai.choose_draft(Role::Lord, &lord_candidates, None, 42);
     assert_eq!(pick1, pick2);
     assert_eq!(pick1, GeneralId(17));
 

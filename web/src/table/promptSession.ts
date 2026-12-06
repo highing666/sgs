@@ -585,6 +585,26 @@ function moveItem<T>(list: readonly T[], index: number, delta: number): T[] {
   return next;
 }
 
+function toggleBoundedSelection<T>(
+  prev: readonly T[],
+  item: T,
+  maxCount: number,
+): readonly T[] {
+  if (prev.includes(item)) {
+    return prev.filter((x) => x !== item);
+  }
+  if (maxCount <= 0) {
+    return prev;
+  }
+  if (maxCount <= 1) {
+    return [item];
+  }
+  if (prev.length < maxCount) {
+    return [...prev, item];
+  }
+  return prev;
+}
+
 function computeDistributeAssignments(
   cards: readonly CardView[],
   assignmentsByCardId: Readonly<Record<CardId, Seat>>,
@@ -1179,7 +1199,7 @@ export function toggleCard(
     const activeHint = getActivePlaySkillHint(prompt, state);
     if (activeHint !== null) {
       const prev = state.selectedCardIds;
-      let nextCards: CardId[];
+      let nextCards: readonly CardId[];
       if (prev.includes(cardId)) {
         nextCards = prev.filter((id) => id !== cardId);
       } else {
@@ -1203,12 +1223,8 @@ export function toggleCard(
           view,
           state.selectedTargets,
         );
-        if (maxCount <= 0) return state;
-        if (maxCount <= 1) {
-          nextCards = [cardId];
-        } else if (prev.length < maxCount) {
-          nextCards = [...prev, cardId];
-        } else {
+        nextCards = toggleBoundedSelection(prev, cardId, maxCount);
+        if (nextCards === prev) {
           return state;
         }
       }
@@ -1252,39 +1268,31 @@ export function toggleCard(
       : prompt.kind.selectable_cards;
     const maxCount = activeConv ? activeConv.card_count : prompt.kind.max_count;
     const prev = state.selectedCardIds;
-    if (prev.includes(cardId)) {
-      return { ...state, selectedCardIds: prev.filter((id) => id !== cardId) };
-    }
-    if (!eligible.includes(cardId) || maxCount <= 0) {
+    if (!prev.includes(cardId) && !eligible.includes(cardId)) {
       return state;
     }
-    if (maxCount <= 1) {
-      return { ...state, selectedCardIds: [cardId] };
-    }
-    if (prev.length < maxCount) {
-      return { ...state, selectedCardIds: [...prev, cardId] };
-    }
-    return state;
+    const nextCards = toggleBoundedSelection(prev, cardId, maxCount);
+    return nextCards === prev
+      ? state
+      : { ...state, selectedCardIds: nextCards };
   }
 
   if (prompt.kind.type === "SelectCards") {
     const prev = state.selectedCardIds;
-    if (prev.includes(cardId)) {
-      return { ...state, selectedCardIds: prev.filter((id) => id !== cardId) };
-    }
     if (
-      !prompt.kind.selectable_cards.includes(cardId) ||
-      prompt.kind.max_count <= 0
+      !prev.includes(cardId) &&
+      !prompt.kind.selectable_cards.includes(cardId)
     ) {
       return state;
     }
-    if (prompt.kind.max_count <= 1) {
-      return { ...state, selectedCardIds: [cardId] };
-    }
-    if (prev.length < prompt.kind.max_count) {
-      return { ...state, selectedCardIds: [...prev, cardId] };
-    }
-    return state;
+    const nextCards = toggleBoundedSelection(
+      prev,
+      cardId,
+      prompt.kind.max_count,
+    );
+    return nextCards === prev
+      ? state
+      : { ...state, selectedCardIds: nextCards };
   }
 
   return state;
@@ -1374,37 +1382,25 @@ export function toggleTarget(
   }
 
   if (selectedPlayHint) {
-    const prev = state.selectedTargets;
-    if (prev.includes(seat)) {
-      return {
-        ...state,
-        selectedTargets: prev.filter((s) => s !== seat),
-      };
-    }
-    if (selectedPlayHint.max_targets <= 0) return state;
-    if (selectedPlayHint.max_targets === 1) {
-      return { ...state, selectedTargets: [seat] };
-    }
-    if (prev.length < selectedPlayHint.max_targets) {
-      return { ...state, selectedTargets: [...prev, seat] };
-    }
+    const nextTargets = toggleBoundedSelection(
+      state.selectedTargets,
+      seat,
+      selectedPlayHint.max_targets,
+    );
+    return nextTargets === state.selectedTargets
+      ? state
+      : { ...state, selectedTargets: nextTargets };
   }
 
   if (prompt.kind.type === "SelectTargets") {
-    const prev = state.selectedTargets;
-    if (prev.includes(seat)) {
-      return {
-        ...state,
-        selectedTargets: prev.filter((s) => s !== seat),
-      };
-    }
-    if (prompt.kind.max_count <= 0) return state;
-    if (prompt.kind.max_count === 1) {
-      return { ...state, selectedTargets: [seat] };
-    }
-    if (prev.length < prompt.kind.max_count) {
-      return { ...state, selectedTargets: [...prev, seat] };
-    }
+    const nextTargets = toggleBoundedSelection(
+      state.selectedTargets,
+      seat,
+      prompt.kind.max_count,
+    );
+    return nextTargets === state.selectedTargets
+      ? state
+      : { ...state, selectedTargets: nextTargets };
   }
 
   return state;

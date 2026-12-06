@@ -110,7 +110,7 @@ export function createRoomStore(
         transport.table.setReplayReady(effect.info);
         break;
       case "SetActionError":
-        transport.table.setActionError(effect.reason);
+        transport.table.setActionError(effect.promptId, effect.reason);
         break;
     }
   };
@@ -317,7 +317,7 @@ export function createRoomStore(
           action,
         })
       ) {
-        transport.table.setActionError("当前连接未就绪，无法提交操作");
+        transport.table.setActionError(promptId, "当前连接未就绪，无法提交操作");
       }
     },
 
@@ -329,7 +329,8 @@ const tableStoreIngress: TableIngressSink = {
   applyGameFrame: (matchId, view, events, drafting) =>
     useTableStore.getState().applyGameFrame(matchId, view, events, drafting),
   setReplayReady: (info) => useTableStore.getState().setReplayReady(info),
-  setActionError: (reason) => useTableStore.getState().setActionError(reason),
+  setActionError: (promptId, reason) =>
+    useTableStore.getState().setActionError(promptId, reason),
   clearActionError: () => useTableStore.getState().clearActionError(),
   resetTable: () => useTableStore.getState().resetTable(),
 };

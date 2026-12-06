@@ -3,8 +3,8 @@
 
 use sgs_core::{
     Action, CardColor, CardId, CardKind, CardView, EquipSlot, GENERAL_COUNT, GeneralId, Kingdom,
-    Phase, PlayerView, Role, SEAT_COUNT, Seat, SeatPublicView, SkillId, StableHasher, Suit,
-    ZoneCardPick, general_def,
+    Phase, PlayerView, Role, SEAT_COUNT, Seat, SeatPublicView, SkillBucket, SkillId, StableHasher,
+    Suit, ZoneCardPick, general_def, skill_meta,
 };
 
 use crate::AiPreset;
@@ -16,10 +16,22 @@ pub(crate) fn general_has_skill(general: Option<GeneralId>, skill_id: SkillId) -
     general.is_some_and(|gid| general_def(gid).skills.contains(&skill_id))
 }
 
-/// Whether `sv` has `skill_id` active (non-sealed) according to `sgs_core::GENERALS`.
+/// Whether `sv` has `skill_id` active according to `sgs_core::GENERALS` and `sgs_core::skill_meta`.
+/// Matches `sgs-core` `Skill Seal` semantics: sealing suppresses non-locked General skills only;
+/// `Locked Skill`s (such as `Weimu`, `Wushuang`, `Paoxiao`, and `Zhaxiang`) remain active.
 #[inline]
 pub(crate) fn seat_has_active_skill(sv: &SeatPublicView, skill_id: SkillId) -> bool {
-    !sv.skills_sealed && general_has_skill(sv.general, skill_id)
+    if !sv.alive {
+        return false;
+    }
+    let meta = skill_meta(skill_id);
+    if meta.is_lord && sv.role != Some(Role::Lord) {
+        return false;
+    }
+    if sv.skills_sealed && meta.bucket == SkillBucket::General && !meta.is_locked {
+        return false;
+    }
+    general_has_skill(sv.general, skill_id)
 }
 
 /// Deterministic SplitMix64 mixer for zero-dependency draft jitter.

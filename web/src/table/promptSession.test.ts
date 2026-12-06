@@ -368,6 +368,11 @@ describe("PromptSession — PlayPhase physical cards, Collateral 2-step, Recast,
     expect(state.selectedCardIds).toEqual([31]);
     expect(state.selectedTargets).toEqual([1]);
 
+    // Stale ActionRejected with mismatched prompt_id is ignored and does not overwrite current error
+    const afterStale = applyActionRejected(state, 700, "过期请求的错误");
+    expect(afterStale).toBe(state);
+    expect(afterStale.actionError).toBe("目标不合法：仁王盾免疫黑色杀");
+
     // User switches target to 7 and can confirm immediately
     state = toggleTarget(view1, state, 7);
     expect(state.selectedTargets).toEqual([7]);
@@ -1641,7 +1646,7 @@ describe("useTableStore delegation to PromptSession", () => {
     expect(useTableStore.getState().promptSession.guanxingBottom).toEqual([1]);
 
     // ActionRejected preserves Guanxing draft
-    useTableStore.getState().setActionError("服务端校验失败");
+    useTableStore.getState().setActionError(801, "服务端校验失败");
     expect(useTableStore.getState().promptSession.actionError).toBe(
       "服务端校验失败",
     );
@@ -1666,6 +1671,20 @@ describe("useTableStore delegation to PromptSession", () => {
     expect(useTableStore.getState().promptSession.promptId).toBe(802);
     expect(useTableStore.getState().promptSession.actionError).toBeNull();
     expect(useTableStore.getState().promptSession.guanxingTop).toEqual([]);
+
+    // Stale ActionRejected for old prompt 801 must be ignored without polluting prompt 802!
+    useTableStore.getState().setActionError(801, "过期的观星错误");
+    expect(useTableStore.getState().promptSession.actionError).toBeNull();
+
+    // Matching ActionRejected for current prompt 802 sets error, and a late stale 801 must not overwrite it.
+    useTableStore.getState().setActionError(802, "当前分配校验失败");
+    expect(useTableStore.getState().promptSession.actionError).toBe(
+      "当前分配校验失败",
+    );
+    useTableStore.getState().setActionError(801, "另一个过期错误");
+    expect(useTableStore.getState().promptSession.actionError).toBe(
+      "当前分配校验失败",
+    );
 
     useTableStore.getState().toggleDistributeAssignment(5, 2);
     expect(
