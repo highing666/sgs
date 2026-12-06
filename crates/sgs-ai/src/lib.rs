@@ -1,16 +1,28 @@
-//! Zero-cheating lightweight Heuristic AI for SGS (M3 baseline).
+//! Zero-cheating stateful AI engine for SGS (ADR-0002, ADR-0006).
 //!
-//! Compile-time information isolation: every decision entry point accepts ONLY the acting seat's
-//! projected `PlayerView` (or its explicit public draft pool), static `sgs-core` metadata,
-//! `AiPreset`, and a deterministic `seed: u64` — NEVER `&GameState`.
+//! Compile-time information isolation: every public entry point accepts ONLY the acting seat's
+//! projected `&PlayerView`, emit-time `&ViewEvent`s, an opaque `SeatDeterminizer`,
+//! `AiPreset`, `SearchBudget`, and a deterministic `seed: u64` — NEVER `&GameState`.
 
+mod candidates;
 mod eval;
+mod observed;
 mod play;
+mod prior;
 mod prompts;
 mod respond;
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
-use sgs_core::{Action, GeneralId, PlayerView, PromptKind, Role};
+use sgs_core::{Action, GeneralId, PlayerView, Role, Seat, SeatDeterminizer, ViewEvent};
+
+pub use candidates::generate_candidates;
+pub use eval::EvalContext;
+pub use prior::{HeuristicPrior, PolicyPrior, ScoredCandidate};
+
+use crate::eval::{action_tie_key, my_seat};
+use crate::observed::ObservedState;
 
 /// High-level AI strength preset configured in the Lobby.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -20,6 +32,205 @@ pub enum AiPreset {
     #[default]
     Standard,
     Master,
+}
+
+impl AiPreset {
+    /// Base Top-K candidate breadth associated with this preset.
+    #[inline]
+    pub const fn default_top_k(self) -> usize {
+        match self {
+            AiPreset::Fast => 6,
+            AiPreset::Standard => 12,
+            AiPreset::Master => 24,
+        }
+    }
+
+    /// Default simulation count for `SearchBudget::FixedSimulations`.
+    #[inline]
+    pub const fn default_simulations(self) -> u32 {
+        match self {
+            AiPreset::Fast => 16,
+            AiPreset::Standard => 64,
+            AiPreset::Master => 256,
+        }
+    }
+}
+
+/// Explicit per-decision compute budget passed into `AiSeat::decide` (ADR-0006).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SearchBudget {
+    /// Online room wall-clock cap (wired from `RoomSettings::ai_max_think_ms`).
+    TimeLimit(Duration),
+    /// Deterministic wall-clock-independent simulation count for offline `sgs-sim` runs.
+    FixedSimulations(u32),
+}
+
+impl SearchBudget {
+    /// Default deterministic budget derived from `preset`.
+    #[inline]
+    pub const fn default_for_preset(preset: AiPreset) -> Self {
+        Self::FixedSimulations(preset.default_simulations())
+    }
+
+    /// Effective Top-K candidate cap derived deterministically from `(preset, budget)`
+    /// without consulting wall-clock time.
+    #[inline]
+    fn effective_top_k(self, preset: AiPreset) -> usize {
+        let base = preset.default_top_k();
+        match self {
+            SearchBudget::FixedSimulations(sims) => {
+                if sims == 0 {
+                    base.min(4)
+                } else {
+                    base.min((sims as usize).max(4))
+                }
+            }
+            SearchBudget::TimeLimit(limit) => {
+                if limit.is_zero() {
+                    base.min(4)
+                } else {
+                    base
+                }
+            }
+        }
+    }
+}
+
+/// Stateful, `Send` per-`Seat` zero-cheating AI agent supporting incremental `ViewEvent`
+/// observation, deterministic mid-match history rebuild, Top-K candidate generation,
+/// and pluggable `PolicyPrior` scoring.
+pub struct AiSeat {
+    seat: Seat,
+    preset: AiPreset,
+    observed: ObservedState,
+    prior: Box<dyn PolicyPrior>,
+}
+
+impl core::fmt::Debug for AiSeat {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AiSeat")
+            .field("seat", &self.seat)
+            .field("preset", &self.preset)
+            .field("observed_events", &self.observed.event_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AiSeat {
+    /// Create a new stateful `AiSeat` using the default `HeuristicPrior`.
+    pub fn new(seat: Seat, preset: AiPreset) -> Self {
+        Self {
+            seat,
+            preset,
+            observed: ObservedState::new(),
+            prior: Box::new(HeuristicPrior),
+        }
+    }
+
+    /// Create a new stateful `AiSeat` with a custom `PolicyPrior` adapter (e.g., tests or Phase 2 neural prior).
+    pub fn with_prior(seat: Seat, preset: AiPreset, prior: Box<dyn PolicyPrior>) -> Self {
+        Self {
+            seat,
+            preset,
+            observed: ObservedState::new(),
+            prior,
+        }
+    }
+
+    #[inline]
+    pub const fn seat(&self) -> Seat {
+        self.seat
+    }
+
+    #[inline]
+    pub const fn preset(&self) -> AiPreset {
+        self.preset
+    }
+
+    #[inline]
+    pub fn set_preset(&mut self, preset: AiPreset) {
+        self.preset = preset;
+    }
+
+    /// Number of `ViewEvent`s currently absorbed by this `AiSeat`.
+    #[inline]
+    pub const fn observed_events(&self) -> usize {
+        self.observed.event_count()
+    }
+
+    /// Incrementally update public observation state from one viewer-scoped `ViewEvent`.
+    pub fn observe(&mut self, event: &ViewEvent) {
+        self.observed.observe(event);
+    }
+
+    /// Reset observation state and deterministically replay a seat's complete `ViewEvent` history
+    /// (zero-amnesia mid-match AI takeover per ADR-0006).
+    pub fn rebuild_from_history(&mut self, events: &[ViewEvent]) {
+        self.observed.rebuild_from_history(events);
+    }
+
+    /// Deterministic role-aware general selection for `DraftLord` / `DraftOther`.
+    pub fn choose_draft(
+        &self,
+        my_role: Role,
+        candidates: &[GeneralId],
+        lord_general: Option<GeneralId>,
+        seed: u64,
+    ) -> GeneralId {
+        choose_draft_general(my_role, candidates, lord_general, self.preset, seed)
+    }
+
+    /// Generate, score via `PolicyPrior`, and rank the Top-K legal candidates for `view.my_prompt`
+    /// with deterministic action-identity tie-breaking.
+    pub fn top_k_candidates(
+        &self,
+        view: &PlayerView,
+        budget: SearchBudget,
+        seed: u64,
+    ) -> Vec<ScoredCandidate> {
+        let ctx = EvalContext::build(view, &self.observed, self.preset);
+        let top_k = budget.effective_top_k(self.preset);
+        // Generate a wider pool before prior scoring so custom priors see all primary candidates,
+        // then truncate to `top_k` after sorting by `(score, action_tie_key)`.
+        let gen_limit = top_k.max(24);
+        let raw = generate_candidates(&ctx, view, gen_limit);
+        let mut scored = self.prior.score_candidates(&ctx, view, &raw);
+        scored.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| action_tie_key(seed, &b.action).cmp(&action_tie_key(seed, &a.action)))
+        });
+        scored.truncate(top_k);
+        scored
+    }
+
+    /// Choose a legal `Action` for `view.my_prompt` using precomputed `EvalContext`,
+    /// Top-K candidate generation, `PolicyPrior`, and deterministic tie-breaking.
+    ///
+    /// `determinizer` is accepted here to establish the M4 SO-ISMCTS zero-cheat seam
+    /// without ever exposing `&GameState` to `sgs-ai`.
+    pub fn decide(
+        &mut self,
+        view: &PlayerView,
+        determinizer: Option<SeatDeterminizer>,
+        budget: SearchBudget,
+        seed: u64,
+    ) -> Action {
+        if let Some(det) = determinizer {
+            debug_assert_eq!(
+                det.viewer_seat(),
+                self.seat,
+                "SeatDeterminizer viewer_seat must match AiSeat::seat"
+            );
+        }
+
+        if view.my_prompt.is_none() {
+            return Action::Pass;
+        }
+
+        let ranked = self.top_k_candidates(view, budget, seed);
+        ranked.into_iter().next().map_or(Action::Pass, |c| c.action)
+    }
 }
 
 /// Deterministic role-aware general selection for `DraftLord` / `DraftOther` (including
@@ -42,136 +253,10 @@ pub fn choose_draft_general(
         .unwrap_or(GeneralId(0))
 }
 
-/// Zero-cheating Heuristic AI decision entry point covering all 11 frozen `PromptKind` variants
-/// and all 32 generals.
-///
-/// Accepts ONLY `&PlayerView` (never `&GameState`), `AiPreset`, and a deterministic `seed`.
+/// Temporary thin stateless compatibility shim delegating to [`AiSeat`] while `sgs-server`
+/// and `sgs-sim` are migrated to stateful `AiSeat` in the contract step (#65).
 pub fn choose_action(view: &PlayerView, preset: AiPreset, seed: u64) -> Action {
-    let Some(prompt) = view.my_prompt.as_ref() else {
-        return Action::Pass;
-    };
-    let my_role = view.my_role.unwrap_or(Role::Rebel);
-
-    match &prompt.kind {
-        PromptKind::DraftLord { candidates } => Action::PickGeneral {
-            general_id: choose_draft_general(Role::Lord, candidates, None, preset, seed),
-        },
-        PromptKind::DraftOther {
-            candidates,
-            lord_general,
-        } => Action::PickGeneral {
-            general_id: choose_draft_general(
-                my_role,
-                candidates,
-                Some(*lord_general),
-                preset,
-                seed,
-            ),
-        },
-        PromptKind::PlayPhase {
-            playable_cards,
-            usable_skills,
-        } => play::choose_play_phase(view, playable_cards, usable_skills, seed),
-        PromptKind::RespondCard {
-            respond_kind,
-            reason,
-            required_cards,
-            selectable_cards,
-            usable_skills,
-            min_count,
-            max_count,
-            allow_pass,
-            nullify_ctx,
-            dying_ctx,
-            source_seat,
-            target_seat,
-        } => respond::choose_respond_card(
-            view,
-            &respond::RespondPromptCtx {
-                respond_kind: *respond_kind,
-                reason: *reason,
-                required_cards,
-                selectable_cards,
-                usable_skills,
-                min_count: *min_count,
-                max_count: *max_count,
-                allow_pass: *allow_pass,
-                nullify_ctx: nullify_ctx.as_ref(),
-                dying_ctx: dying_ctx.as_ref(),
-                source_seat: *source_seat,
-                target_seat: *target_seat,
-            },
-        ),
-        PromptKind::ChooseZoneCard {
-            target,
-            hand_slots,
-            equips,
-            judge_zone,
-            allow_hand,
-            allow_equip,
-            allow_judge,
-            ..
-        } => prompts::choose_zone_card(
-            view,
-            &prompts::ChooseZonePromptCtx {
-                target: *target,
-                hand_slots,
-                equips,
-                judge_zone,
-                allow_hand: *allow_hand,
-                allow_equip: *allow_equip,
-                allow_judge: *allow_judge,
-                seed,
-            },
-        ),
-        PromptKind::GuanxingArrange { cards } => prompts::choose_guanxing(view, cards),
-        PromptKind::DistributeCards {
-            cards,
-            eligible_targets,
-            min_assign,
-            max_assign,
-            ..
-        } => prompts::choose_distribute_cards(
-            view,
-            cards,
-            eligible_targets,
-            *min_assign,
-            *max_assign,
-        ),
-        PromptKind::SelectCards {
-            min_count,
-            allow_pass,
-            selectable_cards,
-            reason,
-            ..
-        } => prompts::choose_select_cards(
-            view,
-            &prompts::SelectCardsPromptCtx {
-                min_count: *min_count,
-                allow_pass: *allow_pass,
-                selectable_cards,
-                reason: *reason,
-            },
-        ),
-        PromptKind::SelectTargets {
-            min_count,
-            max_count,
-            allow_pass,
-            eligible_targets,
-            reason,
-        } => prompts::choose_select_targets(
-            view,
-            *min_count,
-            *max_count,
-            *allow_pass,
-            eligible_targets,
-            *reason,
-        ),
-        PromptKind::ChooseTriggerSkill { options, .. } => {
-            prompts::choose_trigger_skill(view, options)
-        }
-        PromptKind::ChooseOption { reason, options } => {
-            prompts::choose_option(view, *reason, options)
-        }
-    }
+    let seat = my_seat(view).unwrap_or(Seat::LORD);
+    let mut ai = AiSeat::new(seat, preset);
+    ai.decide(view, None, SearchBudget::default_for_preset(preset), seed)
 }

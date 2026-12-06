@@ -1214,3 +1214,103 @@ fn t3_16_determinize_mid_guanxing_from_rival_resamples_draw_pile_and_refreshes_p
         "real top DrawPile cards must participate in hidden-zone resampling for rivals"
     );
 }
+
+#[test]
+fn t3_16_seat_determinizer_is_copy_send_sync_redacted_and_preserves_view_and_invariants_across_all_seats()
+ {
+    fn assert_copy_send_sync<T: Copy + Send + Sync>() {}
+    assert_copy_send_sync::<sgs_core::SeatDeterminizer>();
+
+    let mut runner = ScenarioBuilder::new(2216)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Rebel)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_dead(Seat(3))
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Peach),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Nullification),
+            ],
+        )
+        .seat_hand(Seat(2), &[CardSpec::kind(CardKind::ExNihilo)])
+        .seat_hand(Seat(4), &[CardSpec::kind(CardKind::Duel)])
+        .seat_hand(Seat(5), &[CardSpec::kind(CardKind::Snatch)])
+        .seat_hand(Seat(6), &[CardSpec::kind(CardKind::IronChain)])
+        .seat_hand(Seat(7), &[CardSpec::kind(CardKind::Alcohol)])
+        .seat_equip(Seat(0), CardSpec::kind(CardKind::EightDiagram))
+        .seat_judge(Seat(2), CardSpec::kind(CardKind::Indulgence), None)
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = runner.expect_prompt(Seat(0));
+    let truth = *runner.state();
+    assert!(truth.verify_invariants().is_ok());
+
+    let sampled_roles = [
+        Role::Rebel,    // Lord at Seat(0) is known -> must remain Lord
+        Role::Renegade, // hidden
+        Role::Rebel,    // hidden
+        Role::Loyalist, // dead Seat(3) is revealed Rebel -> must remain Rebel
+        Role::Loyalist, // hidden
+        Role::Loyalist, // hidden
+        Role::Rebel,    // hidden
+        Role::Rebel,    // hidden
+    ];
+
+    let mut rng = sgs_core::GameRng::from_u64_seed(99016);
+    for s in 0..SEAT_COUNT {
+        let viewer = Seat(s);
+        let det = sgs_core::SeatDeterminizer::from_state(&truth, viewer);
+        assert_eq!(det.viewer_seat(), viewer);
+
+        // Copy value semantics allow reusing the same handle across parallel/repeated samples.
+        let det_copy = det;
+        assert_eq!(det_copy.viewer_seat(), viewer);
+
+        // Redacted Debug MUST NEVER expose underlying GameState fields (zones, players, draw_pile, rng).
+        let debug_str = format!("{det:?}");
+        assert!(
+            debug_str.contains("SeatDeterminizer"),
+            "Debug should identify type: {debug_str}"
+        );
+        assert!(
+            debug_str.contains(&format!("{viewer:?}")),
+            "Debug should include viewer seat: {debug_str}"
+        );
+        for forbidden in ["zones", "players", "draw_pile", "rng", "stack", "seed"] {
+            assert!(
+                !debug_str.contains(forbidden),
+                "SeatDeterminizer Debug leaked internal field `{forbidden}`: {debug_str}"
+            );
+        }
+
+        let sampled = det.sample(sampled_roles, &HandNegEvidence::default(), &mut rng);
+        assert_eq!(
+            project_view(&sampled, ViewerScope::Seat(viewer)),
+            project_view(&truth, ViewerScope::Seat(viewer)),
+            "PlayerView diverged after SeatDeterminizer::sample for {viewer:?}"
+        );
+        assert!(
+            sampled.verify_invariants().is_ok(),
+            "invariants violated for {viewer:?}"
+        );
+        assert!(
+            verify_zero_leakage(&sampled).is_ok(),
+            "zero-leakage violated for {viewer:?}"
+        );
+        assert_ne!(sampled.rng, truth.rng);
+        assert_ne!(sampled.zones.draw_pile(), truth.zones.draw_pile());
+    }
+}
