@@ -6,7 +6,6 @@
 //! - 曹丕 (`Xingshang`, `Fangzhu`, `Songwei`)
 //! - 张郃 (`Qiaobian`)
 
-use crate::deck::card_def;
 use crate::engine::combat::push_damage;
 use crate::engine::equip;
 use crate::engine::judge::push_judge;
@@ -21,8 +20,8 @@ use crate::engine::triggers::trigger_skill_option;
 use crate::engine::{ChooseZoneRequest, FrameReturn, push_choose_zone_card};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, CardView, ChooseZoneReason, JudgeCardView, PromptKind, RespondKind,
-    SelectCardsReason, SelectTargetsReason, SkillSource, UsableSkillHint, ZoneCardPick,
+    Action, ActionError, CardView, ChooseZoneReason, JudgeCardView, PromptKind, SelectCardsReason,
+    SelectTargetsReason, SkillSource, UsableSkillHint, ZoneCardPick,
 };
 use crate::queries::{alive_seats_in_order, has_delayed_trick, in_attack_range};
 use crate::skills::{SkillId, Timing};
@@ -486,122 +485,6 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             }
         }
         _ => {}
-    }
-}
-
-pub(crate) fn collect_conversion_hints(
-    _state: &GameState,
-    _seat: Seat,
-    _hints: &mut Vec<UsableSkillHint>,
-) {
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_conversion_use(
-    _state: &GameState,
-    _actor: Seat,
-    _skill_id: SkillId,
-    _cards: &[CardId],
-    _targets: &[Seat],
-    _as_card: Option<CardKind>,
-    _recast: bool,
-) -> Option<Result<(), ActionError>> {
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_conversion_use<S: EventSink>(
-    _state: &mut GameState,
-    _actor: Seat,
-    _skill_id: SkillId,
-    _cards: &[CardId],
-    _targets: &[Seat],
-    _recast: bool,
-    _sink: &mut S,
-) -> bool {
-    false
-}
-
-pub(crate) fn enumerate_conversion_play(_state: &GameState, _seat: Seat, _out: &mut Vec<Action>) {}
-
-pub(crate) fn validate_conversion_response(
-    state: &GameState,
-    seat: Seat,
-    skill_id: SkillId,
-    respond_kind: RespondKind,
-    required_cards: &[CardKind],
-    cards: &[CardId],
-    as_card: Option<CardKind>,
-) -> Option<Result<(), ActionError>> {
-    if skill_id != SkillId::Qingguo {
-        return None;
-    }
-    if !matches!(respond_kind, RespondKind::Use | RespondKind::Respond)
-        || !required_cards.contains(&CardKind::Jink)
-        || !seat_has_active_skill(state, seat, SkillId::Qingguo)
-    {
-        return Some(Err(ActionError::InvalidSkillChoice(skill_id)));
-    }
-    if state.players[seat.index()].hand_cards_banned_until_turn_end {
-        return Some(Err(ActionError::InvalidCardSelection(
-            "hand cards are banned until TurnEnd".into(),
-        )));
-    }
-    if let Some(k) = as_card
-        && k != CardKind::Jink
-    {
-        return Some(Err(ActionError::InvalidCardSelection(format!(
-            "Qingguo only converts into Jink, got {k:?}"
-        ))));
-    }
-    if cards.len() != 1 {
-        return Some(Err(ActionError::CardCountOutOfRange {
-            min: 1,
-            max: 1,
-            actual: cards.len() as u8,
-        }));
-    }
-    let card_id = cards[0];
-    if state.zones.zone_of(card_id) != Zone::Hand(seat) {
-        return Some(Err(ActionError::InvalidCardSelection(format!(
-            "Qingguo requires a Hand card, got {card_id:?}"
-        ))));
-    }
-    if card_def(card_id).suit.color() != CardColor::Black {
-        return Some(Err(ActionError::InvalidCardSelection(format!(
-            "Qingguo requires a Black Hand card, got {card_id:?}"
-        ))));
-    }
-    Some(Ok(()))
-}
-
-pub(crate) fn enumerate_conversion_response(
-    state: &GameState,
-    seat: Seat,
-    respond_kind: RespondKind,
-    required_cards: &[CardKind],
-    out: &mut Vec<Action>,
-) {
-    if !matches!(respond_kind, RespondKind::Use | RespondKind::Respond)
-        || !required_cards.contains(&CardKind::Jink)
-        || !seat_has_active_skill(state, seat, SkillId::Qingguo)
-        || state.players[seat.index()].hand_cards_banned_until_turn_end
-    {
-        return;
-    }
-    let mut added = 0usize;
-    for &c in state.zones.hand(seat) {
-        if card_def(c).suit.color() == CardColor::Black {
-            out.push(Action::SubmitResponse {
-                cards: vec![c],
-                as_card: Some(CardKind::Jink),
-                skill_id: Some(SkillId::Qingguo),
-            });
-            added += 1;
-            if added >= 16 {
-                break;
-            }
-        }
     }
 }
 

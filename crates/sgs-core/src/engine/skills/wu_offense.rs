@@ -13,11 +13,11 @@ use crate::engine::skills::{
     subject_multi_trick_frame, subject_multi_trick_frame_mut, subject_phase_frame,
     subject_phase_frame_mut, subject_slash_frame, subject_slash_frame_mut,
 };
-use crate::engine::{FrameReturn, combat, judge, tricks_single};
+use crate::engine::{FrameReturn, combat, judge};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, ChooseOptionReason, PromptKind, PromptOption, RespondKind,
-    SelectCardsReason, SelectTargetsReason, SkillSource, UsableSkillHint,
+    Action, ActionError, ChooseOptionReason, PromptKind, PromptOption, SelectCardsReason,
+    SelectTargetsReason, SkillSource, UsableSkillHint,
 };
 use crate::queries::{
     alive_seats_in_order, has_delayed_trick, in_attack_range, is_valid_card_target,
@@ -59,16 +59,6 @@ fn liuli_eligible_targets(state: &GameState, owner: Seat, slash: &SlashFrame) ->
         let _ = out.try_push(t);
     }
     out
-}
-
-#[inline]
-fn is_qixi_card(state: &GameState, seat: Seat, card_id: CardId) -> bool {
-    let zone_ok = match state.zones.zone_of(card_id) {
-        Zone::Hand(s) => s == seat && !state.players[seat.index()].hand_cards_banned_until_turn_end,
-        Zone::EquipmentZone(s, _) => s == seat,
-        _ => false,
-    };
-    zone_ok && card_def(card_id).suit.color() == CardColor::Black
 }
 
 pub(crate) fn trigger_condition_met(
@@ -189,211 +179,6 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
         }
         _ => {}
     }
-}
-
-pub(crate) fn collect_conversion_hints(
-    state: &GameState,
-    seat: Seat,
-    hints: &mut Vec<UsableSkillHint>,
-) {
-    if seat_has_active_skill(state, seat, SkillId::Qixi) {
-        let mut any_black = None;
-        for &c in state.zones.hand(seat) {
-            if is_qixi_card(state, seat, c) {
-                any_black = Some(c);
-                break;
-            }
-        }
-        if any_black.is_none() {
-            for slot in EquipSlot::ALL {
-                if let Some(c) = state.zones.equip(seat, slot)
-                    && is_qixi_card(state, seat, c)
-                {
-                    any_black = Some(c);
-                    break;
-                }
-            }
-        }
-        if let Some(c) = any_black {
-            let play = CardPlay::from_virtual(CardKind::Dismantlement, &[c], Some(SkillId::Qixi));
-            if alive_seats_in_order(state, seat)
-                .iter()
-                .copied()
-                .any(|t| is_valid_card_target(state, seat, &play, t))
-            {
-                hints.push(UsableSkillHint {
-                    skill_id: SkillId::Qixi,
-                    source: SkillSource::General,
-                    equip_slot: None,
-                });
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_conversion_use(
-    state: &GameState,
-    actor: Seat,
-    skill_id: SkillId,
-    cards: &[CardId],
-    targets: &[Seat],
-    as_card: Option<CardKind>,
-    recast: bool,
-) -> Option<Result<(), ActionError>> {
-    match skill_id {
-        SkillId::Qixi => {
-            if !seat_has_active_skill(state, actor, SkillId::Qixi) {
-                return Some(Err(ActionError::InvalidSkillChoice(SkillId::Qixi)));
-            }
-            if recast {
-                return Some(Err(ActionError::InvalidCardSelection(
-                    "Qixi Dismantlement cannot be recasted".into(),
-                )));
-            }
-            if let Some(k) = as_card
-                && k != CardKind::Dismantlement
-            {
-                return Some(Err(ActionError::InvalidCardSelection(format!(
-                    "Qixi only converts into Dismantlement, got {k:?}"
-                ))));
-            }
-            if cards.len() != 1 {
-                return Some(Err(ActionError::CardCountOutOfRange {
-                    min: 1,
-                    max: 1,
-                    actual: cards.len() as u8,
-                }));
-            }
-            if !is_qixi_card(state, actor, cards[0]) {
-                return Some(Err(ActionError::InvalidCardSelection(format!(
-                    "Qixi requires a black Hand or EquipmentZone card, got {:?}",
-                    cards[0]
-                ))));
-            }
-            if targets.len() != 1 {
-                return Some(Err(ActionError::InvalidTargetSelection(format!(
-                    "Qixi Dismantlement requires 1 target, got {}",
-                    targets.len()
-                ))));
-            }
-            let play = CardPlay::from_virtual(CardKind::Dismantlement, cards, Some(SkillId::Qixi));
-            if !is_valid_card_target(state, actor, &play, targets[0]) {
-                return Some(Err(ActionError::InvalidTargetSelection(format!(
-                    "{:?} is not a valid Qixi Dismantlement target",
-                    targets[0]
-                ))));
-            }
-            Some(Ok(()))
-        }
-        SkillId::Guose => {
-            if recast {
-                return Some(Err(ActionError::InvalidCardSelection(
-                    "Guose Indulgence cannot be recasted".into(),
-                )));
-            }
-            if let Some(k) = as_card
-                && k != CardKind::Indulgence
-            {
-                return Some(Err(ActionError::InvalidCardSelection(format!(
-                    "Guose only converts into Indulgence, got {k:?}"
-                ))));
-            }
-            validate_active_skill(state, actor, SkillId::Guose, cards, targets, Some(0))
-        }
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_conversion_use<S: EventSink>(
-    state: &mut GameState,
-    actor: Seat,
-    skill_id: SkillId,
-    cards: &[CardId],
-    targets: &[Seat],
-    _recast: bool,
-    sink: &mut S,
-) -> bool {
-    match skill_id {
-        SkillId::Qixi => {
-            sink.emit(GameEvent::SkillTriggered {
-                seat: actor,
-                skill_id: SkillId::Qixi,
-                timing: Timing::CardUsing,
-            });
-            let play = CardPlay::from_virtual(CardKind::Dismantlement, cards, Some(SkillId::Qixi));
-            tricks_single::apply_play_phase_single_trick(state, actor, play, targets, sink);
-            true
-        }
-        SkillId::Guose => {
-            apply_active_skill(state, actor, SkillId::Guose, cards, targets, Some(0), sink)
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn enumerate_conversion_play(state: &GameState, seat: Seat, out: &mut Vec<Action>) {
-    if !seat_has_active_skill(state, seat, SkillId::Qixi) {
-        return;
-    }
-    let mut black_cards: Vec<CardId> = state
-        .zones
-        .hand(seat)
-        .iter()
-        .copied()
-        .filter(|&c| is_qixi_card(state, seat, c))
-        .collect();
-    for slot in EquipSlot::ALL {
-        if let Some(c) = state.zones.equip(seat, slot)
-            && is_qixi_card(state, seat, c)
-        {
-            black_cards.push(c);
-        }
-    }
-    if black_cards.is_empty() {
-        return;
-    }
-    let mut added = 0usize;
-    'outer: for &c in &black_cards {
-        let play = CardPlay::from_virtual(CardKind::Dismantlement, &[c], Some(SkillId::Qixi));
-        for &t in alive_seats_in_order(state, seat).iter() {
-            if is_valid_card_target(state, seat, &play, t) {
-                out.push(Action::UseCard {
-                    cards: vec![c],
-                    targets: vec![t],
-                    as_card: Some(CardKind::Dismantlement),
-                    recast: false,
-                    skill_id: Some(SkillId::Qixi),
-                });
-                added += 1;
-                if added >= 32 {
-                    break 'outer;
-                }
-            }
-        }
-    }
-}
-
-pub(crate) fn validate_conversion_response(
-    _state: &GameState,
-    _seat: Seat,
-    _skill_id: SkillId,
-    _respond_kind: RespondKind,
-    _required_cards: &[CardKind],
-    _cards: &[CardId],
-    _as_card: Option<CardKind>,
-) -> Option<Result<(), ActionError>> {
-    None
-}
-
-pub(crate) fn enumerate_conversion_response(
-    _state: &GameState,
-    _seat: Seat,
-    _respond_kind: RespondKind,
-    _required_cards: &[CardKind],
-    _out: &mut Vec<Action>,
-) {
 }
 
 pub(crate) fn collect_active_skill_hints(
