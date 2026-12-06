@@ -6,6 +6,9 @@ pub(crate) mod judge;
 pub(crate) mod movement;
 pub(crate) mod request_card;
 pub(crate) mod skills;
+pub(crate) mod subject;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) mod test_hooks;
 pub(crate) mod tricks_multi;
 pub(crate) mod tricks_single;
 pub(crate) mod triggers;
@@ -412,14 +415,13 @@ fn step_choose_zone_card<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
         ChooseZoneStage::Prompt => {
             let chooser = frame.chooser;
             let target = frame.target;
-            let mut equip_slot_mask = frame.equip_slot_mask;
-            if frame.move_reason == MoveReason::Discard && chooser != target {
-                for slot in EquipSlot::ALL {
-                    if skills::equip_protected_from_other_discard(state, chooser, target, slot) {
-                        equip_slot_mask &= !(1u8 << slot.index());
-                    }
-                }
-            }
+            let equip_slot_mask = crate::queries::effective_pickable_equip_mask(
+                state,
+                chooser,
+                target,
+                frame.equip_slot_mask,
+                frame.move_reason,
+            );
             let allow_hand = frame.allow_hand && !state.zones.hand(target).is_empty();
             let allow_equip = frame.allow_equip
                 && EquipSlot::ALL.iter().any(|&slot| {

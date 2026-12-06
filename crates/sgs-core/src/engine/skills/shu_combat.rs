@@ -12,7 +12,7 @@ use crate::engine::movement::{
 };
 use crate::engine::skills::{
     is_hand_or_equip, is_phase_once_used, mark_phase_once_used, push_skill_action,
-    seat_has_active_skill, subject_slash_frame, subject_slash_frame_mut,
+    seat_has_active_skill, subject_frame, subject_slash_frame, subject_slash_frame_mut,
 };
 use crate::engine::{FrameReturn, combat, equip, request_card};
 use crate::events::{EventSink, GameEvent};
@@ -21,7 +21,8 @@ use crate::protocol::{
     SelectCardsReason, SelectTargetsReason, SkillSource, UsableSkillHint,
 };
 use crate::queries::{
-    alive_seats_in_order, can_use_slash_in_play_phase, in_attack_range, is_valid_card_target,
+    ZoneFilter, alive_seats_in_order, can_use_slash_in_play_phase, in_attack_range,
+    is_valid_card_target, seat_has_pickable_card,
 };
 use crate::skills::{SkillId, Timing};
 use crate::state::{
@@ -134,12 +135,7 @@ fn yajiao_subject_card_kind(
     if seat == state.active_turn_seat {
         return None;
     }
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    if entry.interrupted {
-        return None;
-    }
-    match &entry.frame {
+    match subject_frame(state, subject_frame_idx)? {
         Frame::BasicEffect(f) if f.actor == seat && f.from_hand => Some(f.card_play.kind),
         Frame::Nullify(f) if f.last_user == Some(seat) && f.last_from_hand => {
             Some(CardKind::Nullification)
@@ -825,7 +821,13 @@ pub(crate) fn collect_active_skill_hints(
     }
     if seat_has_active_skill(state, seat, SkillId::Yijue)
         && !is_phase_once_used(state, seat, SkillId::Yijue)
-        && equip::seat_has_hand_or_equip(state, seat)
+        && seat_has_pickable_card(
+            state,
+            seat,
+            seat,
+            ZoneFilter::HAND_AND_EQUIP,
+            MoveReason::Discard,
+        )
         && alive_seats_in_order(state, seat)
             .iter()
             .any(|&t| t != seat && !state.zones.hand(t).is_empty())

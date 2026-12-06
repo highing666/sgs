@@ -11,9 +11,8 @@ use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::request_card::{CardRequest, push_request_card};
 use crate::engine::skills::{
     SlashLimitMod, find_lord_with_skill, is_phase_once_used, mark_limited_skill_used,
-    mark_phase_once_used, push_skill_action, seat_has_active_skill, seat_has_hand_or_equip,
-    slash_limit_modifier, subject_basic_effect_frame, subject_damage_frame, subject_judge_frame,
-    subject_phase_frame,
+    mark_phase_once_used, push_skill_action, seat_has_active_skill, slash_limit_modifier,
+    subject_basic_effect_frame, subject_damage_frame, subject_judge_frame, subject_phase_frame,
 };
 use crate::engine::tricks_multi;
 use crate::engine::{ChooseZoneRequest, FrameReturn, push_choose_zone_card};
@@ -23,7 +22,7 @@ use crate::protocol::{
     SkillSource, UsableSkillHint,
 };
 use crate::queries::{
-    alive_seats_in_order, distance, is_valid_card_target, seat_has_any_area_card,
+    ZoneFilter, alive_seats_in_order, distance, is_valid_card_target, seat_has_pickable_card,
 };
 use crate::skills::{SkillId, Timing};
 use crate::state::{
@@ -143,7 +142,13 @@ fn is_lijian_target_pair_valid(state: &GameState, actor: Seat, t1: Seat, t2: Sea
 fn can_use_lijian(state: &GameState, seat: Seat) -> bool {
     if !seat_has_active_skill(state, seat, SkillId::Lijian)
         || is_phase_once_used(state, seat, SkillId::Lijian)
-        || !seat_has_hand_or_equip(state, seat)
+        || !seat_has_pickable_card(
+            state,
+            seat,
+            seat,
+            ZoneFilter::HAND_AND_EQUIP,
+            MoveReason::Discard,
+        )
     {
         return false;
     }
@@ -248,7 +253,13 @@ pub(crate) fn trigger_condition_met(
                     && dmg.from_card.is_some_and(|cp| cp.kind.is_slash())
                     && dmg.target != seat
                     && state.players[dmg.target.index()].alive
-                    && seat_has_any_area_card(state, dmg.target)
+                    && seat_has_pickable_card(
+                        state,
+                        seat,
+                        dmg.target,
+                        ZoneFilter::ALL_AREAS,
+                        MoveReason::Obtain,
+                    )
             }),
         (SkillId::Biyue, Timing::PhaseEndStart) => subject_phase_frame(state, subject_frame_idx)
             .is_some_and(|pf| pf.seat == seat && pf.phase == Phase::End),
@@ -289,7 +300,13 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
         (SkillId::Liyu, Timing::DamageDealt) => {
             if let Some(dmg) = subject_damage_frame(state, subject_frame_idx)
                 && state.players[dmg.target.index()].alive
-                && seat_has_any_area_card(state, dmg.target)
+                && seat_has_pickable_card(
+                    state,
+                    seat,
+                    dmg.target,
+                    ZoneFilter::ALL_AREAS,
+                    MoveReason::Obtain,
+                )
             {
                 push_skill_action(
                     state,
@@ -1023,7 +1040,13 @@ pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, sink: &mut 
                 LIYU_STAGE_PICK_CARD => {
                     if !state.players[frame.owner.index()].alive
                         || !state.players[injured.index()].alive
-                        || !seat_has_any_area_card(state, injured)
+                        || !seat_has_pickable_card(
+                            state,
+                            frame.owner,
+                            injured,
+                            ZoneFilter::ALL_AREAS,
+                            MoveReason::Obtain,
+                        )
                     {
                         state.stack.pop();
                         return false;
