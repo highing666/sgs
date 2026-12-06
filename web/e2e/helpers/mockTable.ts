@@ -273,6 +273,7 @@ export async function openMockTable(
   baseUrl: string,
   initial: {
     phase?: RoomPublicState["phase"];
+    room?: RoomPublicState;
     view: PlayerView;
     events?: ViewEvent[];
     drafting?: DraftingPublicState | null;
@@ -326,7 +327,7 @@ export async function openMockTable(
     });
     sendInit({
       type: "RoomSnapshot",
-      room: makeRoomSnapshot(phase, viewerSeat),
+      room: initial.room ?? makeRoomSnapshot(phase, viewerSeat),
     });
     sendInit({
       type: "GameFrame",

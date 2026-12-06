@@ -257,14 +257,23 @@ pub struct ApiErrorResponse {
 }
 
 /// Request body for `POST /api/replay/load`.
-/// Accepts either a persisted `match_id` in `--replays-dir` or a raw UTF-8 command-sourced
-/// `Replay` JSON string (`replay_json`) so JS never parses/re-stringifies 64-bit hashes.
+/// Accepts a persisted `match_id` in `--replays-dir`, a raw UTF-8 command-sourced `Replay` JSON
+/// string (`replay_json`) so JS never parses/re-stringifies 64-bit hashes, or a direct `Replay`
+/// JSON object (`replay`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 pub enum ReplayLoadRequest {
-    ByMatchId { match_id: String },
-    ByReplayJson { replay_json: String },
+    ByMatchId {
+        match_id: String,
+    },
+    ByReplayJson {
+        replay_json: String,
+    },
+    ByReplay {
+        #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>"))]
+        replay: serde_json::Value,
+    },
 }
 
 /// High-level metadata summary of a verified `Replay`.

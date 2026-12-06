@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::events::{EventSink, NoopSink};
+use crate::events::{EventSink, GameEvent, NoopSink, RecordingSink};
 use crate::protocol::{Action, ActionError, Prompt};
 use crate::state::{GameState, InvariantError};
 use crate::types::{GeneralId, MatchConfig, MatchResult, PromptId, SEAT_COUNT, Seat};
@@ -132,6 +132,39 @@ impl Replay {
         &self,
         sink: &mut S,
     ) -> Result<ReplayTrace, ReplayError> {
+        self.verify_and_replay_inner(sink, |_, _, _| {})
+    }
+
+    /// Replay and verify while notifying `on_frame(frame_idx, state, events)` at every
+    /// resting decision boundary and once at the final finished frame.
+    ///
+    /// - `frame_idx == 0`: initial resting state before any recorded action (after initial
+    ///   `step_until_decision`), together with its emitted events.
+    /// - `frame_idx == k` (`1..=actions.len()`): resting state immediately after action `k - 1`
+    ///   has been applied and advanced to the next decision boundary (or `Finished`), together
+    ///   with that step's emitted events.
+    pub fn verify_and_replay_with_observer<F>(
+        &self,
+        mut on_frame: F,
+    ) -> Result<ReplayTrace, ReplayError>
+    where
+        F: FnMut(usize, &GameState, Vec<GameEvent>),
+    {
+        let mut sink = RecordingSink::new();
+        self.verify_and_replay_inner(&mut sink, |frame_idx, state, rec_sink| {
+            on_frame(frame_idx, state, rec_sink.take_events());
+        })
+    }
+
+    fn verify_and_replay_inner<S, F>(
+        &self,
+        sink: &mut S,
+        mut on_frame: F,
+    ) -> Result<ReplayTrace, ReplayError>
+    where
+        S: EventSink,
+        F: FnMut(usize, &GameState, &mut S),
+    {
         if self.engine_version != ENGINE_VERSION {
             return Err(ReplayError::VersionMismatch {
                 expected: ENGINE_VERSION.to_owned(),
@@ -160,8 +193,11 @@ impl Replay {
             .map_err(|error| ReplayError::InvariantViolation { step: 0, error })?;
         self.verify_checkpoints_at(0, &state)?;
 
+        let mut next_outcome = crate::engine::step_until_decision(&mut state, sink);
+        on_frame(0, &state, sink);
+
         for (step_idx, rec) in self.actions.iter().enumerate() {
-            match crate::engine::step_until_decision(&mut state, sink) {
+            match next_outcome {
                 crate::StepOutcome::NeedDecision(prompt) => {
                     if prompt.id != rec.prompt_id {
                         return Err(ReplayError::PromptIdMismatch {
@@ -190,6 +226,8 @@ impl Replay {
                             error,
                         })?;
                     self.verify_checkpoints_at((step_idx + 1) as u32, &state)?;
+                    next_outcome = crate::engine::step_until_decision(&mut state, sink);
+                    on_frame(step_idx + 1, &state, sink);
                 }
                 crate::StepOutcome::Finished(_) => {
                     return Err(ReplayError::ActionFailed {
@@ -200,7 +238,7 @@ impl Replay {
             }
         }
 
-        let actual_result = match crate::engine::step_until_decision(&mut state, sink) {
+        let actual_result = match next_outcome {
             crate::StepOutcome::Finished(r) => r,
             crate::StepOutcome::NeedDecision(_) => return Err(ReplayError::NotFinished),
         };

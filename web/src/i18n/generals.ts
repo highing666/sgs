@@ -24,7 +24,7 @@ export const GENERALS_DICT: readonly GeneralInfo[] = [
     maxHp: 4,
     isLordGeneral: true,
     skills: ["Jianxiong", "Hujia"],
-    brief: "奸雄：受伤收牌并摸1；护驾：令魏将代出【闪】",
+    brief: "奸雄：受到伤害收牌并摸1；护驾：令魏将代为打出【闪】",
   },
   {
     id: 1,
@@ -105,7 +105,7 @@ export const GENERALS_DICT: readonly GeneralInfo[] = [
     maxHp: 4,
     isLordGeneral: true,
     skills: ["Rende", "Jijiang"],
-    brief: "仁德：分牌满2张视为用基本牌；激将：令蜀将代出【杀】",
+    brief: "仁德：分牌满2张视为使用基本牌；激将：令蜀将代为打出【杀】",
   },
   {
     id: 9,
@@ -125,7 +125,7 @@ export const GENERALS_DICT: readonly GeneralInfo[] = [
     maxHp: 4,
     isLordGeneral: false,
     skills: ["Paoxiao"],
-    brief: "咆哮：出牌阶段无限出【杀】",
+    brief: "咆哮：出牌阶段使用【杀】无次数限制",
   },
   {
     id: 11,
@@ -145,7 +145,7 @@ export const GENERALS_DICT: readonly GeneralInfo[] = [
     maxHp: 4,
     isLordGeneral: false,
     skills: ["Mashu", "Tieqi"],
-    brief: "马术：距离-1；铁骑：出【杀】封技并强命判定",
+    brief: "马术：距离-1；铁骑：使用【杀】封技并强命判定",
   },
   {
     id: 13,
@@ -216,7 +216,7 @@ export const GENERALS_DICT: readonly GeneralInfo[] = [
     maxHp: 4,
     isLordGeneral: false,
     skills: ["Kurou", "Zhaxiang"],
-    brief: "苦肉：弃牌自损1血；诈降：失血摸3且红杀强命多刀",
+    brief: "苦肉：弃牌失去1点体力；诈降：失去体力摸3且红【杀】强命多刀",
   },
   {
     id: 20,
@@ -226,7 +226,7 @@ export const GENERALS_DICT: readonly GeneralInfo[] = [
     maxHp: 3,
     isLordGeneral: false,
     skills: ["Yingzi", "Fanjian"],
-    brief: "英姿：多摸1且上限看体力上限；反间：交牌逼弃同花色或失血",
+    brief: "英姿：多摸1且上限看体力上限；反间：交牌逼弃同花色或失去体力",
   },
   {
     id: 21,
@@ -276,7 +276,7 @@ export const GENERALS_DICT: readonly GeneralInfo[] = [
     maxHp: 4,
     isLordGeneral: false,
     skills: ["Tianyi"],
-    brief: "天义：拼点赢则多出杀、无距离且多指一目标",
+    brief: "天义：拼点赢则多使用【杀】、无距离且多指一目标",
   },
   // Qun (26..=31)
   {
@@ -327,7 +327,7 @@ export const GENERALS_DICT: readonly GeneralInfo[] = [
     maxHp: 3,
     isLordGeneral: true,
     skills: ["Leiji", "Guidao", "Huangtian"],
-    brief: "雷击：出闪判黑桃打2雷伤；鬼道：黑牌改判；黄天：群将交闪",
+    brief: "雷击：使用或打出【闪】判黑桃造成2点雷伤；鬼道：黑牌改判；黄天：群将交闪",
   },
   {
     id: 31,
@@ -337,7 +337,7 @@ export const GENERALS_DICT: readonly GeneralInfo[] = [
     maxHp: 3,
     isLordGeneral: false,
     skills: ["Wansha", "Luanwu", "Weimu"],
-    brief: "完杀：回合内禁他救桃；乱武：全场互杀或失血；帷幕：免疫黑锦囊",
+    brief: "完杀：回合内禁他用【桃】；乱武：全场使用【杀】或失去体力；帷幕：免疫黑锦囊",
   },
 ] as const;
 

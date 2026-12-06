@@ -12,7 +12,6 @@ import {
   CARD_KIND_NAMES,
   PHASE_NAMES,
   SUIT_META,
-  formatCardBrief,
   formatRank,
 } from "../i18n/cards";
 import { getGeneralInfo, getGeneralName } from "../i18n/generals";
@@ -40,10 +39,7 @@ import {
 import { GovernanceDrawer } from "./GovernanceDrawer";
 import { PromptPanel } from "./PromptPanel";
 import { SeatCard, type EquipSlotSkillBinding } from "./SeatCard";
-
-function seatAtOffset(viewerSeat: Seat, offset: number): Seat {
-  return (viewerSeat + offset) % 8;
-}
+import { TabletopRingArena } from "./TabletopRingArena";
 
 function describePromptBanner(prompt: Prompt): string {
   switch (prompt.kind.type) {
@@ -135,15 +131,6 @@ export function TabletopView() {
   const viewerSeat: Seat = view.viewer_seat ?? 0;
   const selfMember = room.members.find((m) => m.member_id === myMemberId) ?? null;
 
-  // Classic 8-seat ring rotated so viewer is always at bottom (offset 0).
-  const topSeats = [
-    seatAtOffset(viewerSeat, 5),
-    seatAtOffset(viewerSeat, 4),
-    seatAtOffset(viewerSeat, 3),
-  ];
-  const leftSeats = [seatAtOffset(viewerSeat, 6), seatAtOffset(viewerSeat, 7)];
-  const rightSeats = [seatAtOffset(viewerSeat, 2), seatAtOffset(viewerSeat, 1)];
-
   // Determine playable hints, equipment vs general skills, and targetable seats.
   const playHints: PlayableCardHint[] =
     myPrompt?.kind.type === "PlayPhase" ? myPrompt.kind.playable_cards : [];
@@ -188,7 +175,11 @@ export function TabletopView() {
   const usableEquipSkills: EquipSlotSkillBinding[] =
     myPrompt?.kind.type === "PlayPhase"
       ? equipmentPlaySkills
-          .filter((s) => s.equip_slot !== null)
+          .filter(
+            (s) =>
+              s.equip_slot !== null &&
+              (activeSkillId === null || activeSkillId === s.skill_id),
+          )
           .map((s) => ({
             slot: s.equip_slot!,
             skillId: s.skill_id,
@@ -196,7 +187,11 @@ export function TabletopView() {
           }))
       : myPrompt?.kind.type === "RespondCard"
         ? equipmentRespondConversions
-            .filter((c) => c.equipSlot !== null)
+            .filter(
+              (c) =>
+                c.equipSlot !== null &&
+                (activeSkillId === null || activeSkillId === c.skillId),
+            )
             .map((c) => ({
               slot: c.equipSlot!,
               skillId: c.skillId,
@@ -204,9 +199,17 @@ export function TabletopView() {
             }))
         : [];
 
+  const dimengZeroCardsRequired =
+    myPrompt?.kind.type === "PlayPhase" &&
+    activeSkillId === "Dimeng" &&
+    getDimengRequiredCardCount(view, selectedTargets) === 0;
+
   const selectableEquipCardIds = new Set<CardId>();
   if (myPrompt?.kind.type === "PlayPhase" && activeSkillId !== null) {
     for (const eqCard of getViewerEquipCards(view, viewerSeat)) {
+      if (dimengZeroCardsRequired && !selectedCardIds.includes(eqCard.id)) {
+        continue;
+      }
       if (
         isCardEligibleForPlaySkill(
           activeSkillId,
@@ -324,6 +327,9 @@ export function TabletopView() {
     if (!myPrompt) return false;
     if (myPrompt.kind.type === "PlayPhase") {
       if (activeSkillId !== null) {
+        if (dimengZeroCardsRequired && !selectedCardIds.includes(card.id)) {
+          return false;
+        }
         return isCardEligibleForPlaySkill(
           activeSkillId,
           card,
@@ -585,95 +591,20 @@ export function TabletopView() {
           </div>
         )}
 
-        {/* 8-seat classic ring tabletop */}
-        <div className="flex min-h-0 flex-1 flex-col justify-between gap-2 p-3">
-          {/* Top 3 seats */}
-          <div className="flex items-center justify-center gap-4">
-            {topSeats.map(renderSeatCard)}
-          </div>
-
-          {/* Middle row: Left 2 + Center Arena + Right 2 */}
-          <div className="flex min-h-0 flex-1 items-center justify-between gap-3">
-            <div className="flex flex-col justify-center gap-3">
-              {leftSeats.map(renderSeatCard)}
-            </div>
-
-            {/* Center: Processing Zone + Deck/Discard + Prompt Banner */}
-            <div className="flex max-h-full min-w-0 flex-1 flex-col items-center justify-center gap-2.5 overflow-y-auto rounded-2xl border border-stone-800/90 bg-stone-900/55 p-3">
-              <div className="flex items-center gap-4 text-xs text-stone-300">
-                <div className="rounded-lg border border-stone-700 bg-stone-950 px-3 py-1.5">
-                  摸牌堆{" "}
-                  <span className="font-mono font-bold text-amber-300">
-                    {view.draw_pile_count}
-                  </span>
-                </div>
-                <div className="rounded-lg border border-stone-700 bg-stone-950 px-3 py-1.5">
-                  弃牌堆{" "}
-                  <span className="font-mono font-bold text-stone-200">
-                    {view.discard_pile_count}
-                  </span>
-                  {view.discard_pile_top.length > 0 && (
-                    <span className="ml-2 text-stone-400">
-                      顶：
-                      {formatCardBrief(
-                        view.discard_pile_top[view.discard_pile_top.length - 1]
-                          .kind,
-                        view.discard_pile_top[view.discard_pile_top.length - 1]
-                          .suit,
-                        view.discard_pile_top[view.discard_pile_top.length - 1]
-                          .rank,
-                      )}
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Processing Zone */}
-              <div
-                data-testid="processing-zone"
-                className="flex min-h-20 w-full flex-wrap items-center justify-center gap-2 rounded-xl border border-stone-800 bg-stone-950/60 p-2.5"
-              >
-                {view.processing_zone.length === 0 ? (
-                  <span className="text-xs text-stone-500">处理区空闲</span>
-                ) : (
-                  view.processing_zone.map((pc) => {
-                    const sm = SUIT_META[pc.card.suit];
-                    const isVirtual =
-                      pc.virtual_as !== null && pc.virtual_as !== pc.card.kind;
-                    return (
-                      <div
-                        key={pc.card.id}
-                        data-testid={`processing-card-${pc.card.id}`}
-                        className="rounded-lg border border-amber-500/40 bg-stone-900 px-2.5 py-1.5 text-xs"
-                      >
-                        <span
-                          className={
-                            sm.isRed ? "text-rose-400" : "text-stone-200"
-                          }
-                        >
-                          {sm.symbol}
-                          {formatRank(pc.card.rank)}
-                        </span>{" "}
-                        {isVirtual && pc.virtual_as ? (
-                          <>
-                            <span className="text-stone-400">
-                              【{CARD_KIND_NAMES[pc.card.kind]}】
-                            </span>{" "}
-                            <span className="font-semibold text-amber-300">
-                              视为【{CARD_KIND_NAMES[pc.virtual_as]}】
-                            </span>
-                          </>
-                        ) : (
-                          <span className="font-semibold text-amber-200">
-                            【{CARD_KIND_NAMES[pc.virtual_as ?? pc.card.kind]}】
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-
+        {/* Shared 8-seat classic ring tabletop */}
+        <TabletopRingArena
+          anchorSeat={viewerSeat}
+          renderSeatCard={renderSeatCard}
+          drawPileCount={view.draw_pile_count}
+          discardPileCount={view.discard_pile_count}
+          discardTopCard={
+            view.discard_pile_top.length > 0
+              ? view.discard_pile_top[view.discard_pile_top.length - 1]
+              : null
+          }
+          processingZone={view.processing_zone}
+          centerFooter={
+            <>
               {/* Active decision / prompt status bar (strictly de-AI'd) */}
               <div
                 data-testid="prompt-banner"
@@ -704,7 +635,7 @@ export function TabletopView() {
                             ? selectedTargets.length === 0
                               ? "借刀杀人（第 1 步）：请点击一名装备武器的角色"
                               : selectedTargets.length === 1
-                                ? `借刀杀人（第 2 步）：请点击 ${selectedTargets[0] + 1}号位 要出【杀】攻击的目标`
+                                ? `借刀杀人（第 2 步）：请点击 ${selectedTargets[0] + 1}号位 要使用【杀】攻击的目标`
                                 : `借刀杀人：已指定 ${selectedTargets[0] + 1}号位 → ${selectedTargets[1] + 1}号位，点击确认使用`
                             : describePromptBanner(myPrompt)}
                     </span>
@@ -819,17 +750,9 @@ export function TabletopView() {
                   onSubmitAction={submitAction}
                 />
               )}
-            </div>
-
-            <div className="flex flex-col justify-center gap-3">
-              {rightSeats.map(renderSeatCard)}
-            </div>
-          </div>
-
-          {/* Bottom self row: Self SeatCard + Hand cards + Click-only Action Bar */}
-          <div className="flex items-end gap-3 rounded-2xl border border-stone-800 bg-stone-900/95 p-3">
-            {renderSeatCard(viewerSeat)}
-
+            </>
+          }
+          bottomPanel={
             <div className="flex min-w-0 flex-1 flex-col gap-2">
               {/* Click-only Action Controls Bar */}
               <div
@@ -1109,6 +1032,7 @@ export function TabletopView() {
                       <button
                         key={card.id}
                         data-testid={`hand-card-${card.id}`}
+                        data-selected={selected ? "true" : "false"}
                         type="button"
                         disabled={!selectable}
                         onClick={() =>
@@ -1142,8 +1066,8 @@ export function TabletopView() {
                 )}
               </div>
             </div>
-          </div>
-        </div>
+          }
+        />
       </div>
 
       {/* Right persistent scrollable Chinese battle log */}

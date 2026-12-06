@@ -762,3 +762,69 @@ async fn lru_cache_evicts_least_recently_used_on_ninth_replay() {
         );
     }
 }
+
+#[tokio::test]
+async fn load_accepts_direct_replay_json_object_and_rejects_invalid_replay_object() {
+    let dir = TempDir::new().unwrap();
+    let replay = generate_valid_replay(2026_0506);
+    let raw_replay_obj = replay.to_json().unwrap();
+    let expected_hash_hex = format!("0x{:016x}", replay.final_state_hash);
+
+    let app = build_router(ServerConfig {
+        replays_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    });
+
+    // 1. Valid `{ "replay": <raw command-sourced Replay JSON object> }`
+    let payload = format!("{{\"replay\":{raw_replay_obj}}}");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/replay/load")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let loaded: ReplayLoadResponse =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(loaded.hash_verified);
+    assert_eq!(loaded.final_state_hash, expected_hash_hex);
+    assert_eq!(loaded.total_frames as usize, replay.actions.len() + 1);
+    assert_eq!(loaded.summary.match_id, None);
+    assert_eq!(loaded.summary.draft_picks, replay.draft_picks);
+
+    // Frame 0 is immediately queryable from the cached replay.
+    let frame_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/replay/{}/frame/0?view=god", loaded.replay_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(frame_resp.status(), StatusCode::OK);
+
+    // 2. Malformed `{ "replay": { "bad": true } }` -> 400 InvalidReplayJson
+    let bad_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/replay/load")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{\"replay\":{\"bad\":true}}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    let err: ApiErrorResponse =
+        serde_json::from_slice(&bad_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err.code, ReplayErrorCode::InvalidReplayJson);
+}

@@ -1291,4 +1291,336 @@ test.describe("M3-4 Tabletop Visual Spec & All 11 PromptKind Click-Only Contract
     await expect(page.getByTestId("confirm-action-btn")).toBeDisabled();
     await expect(page.getByTestId("cancel-selection-btn")).toHaveCount(0);
   });
+
+  test("Spec-1: mid-match SessionSuperseded banner and GovernanceDrawer error feedback render during Playing & Finished", async ({
+    page,
+  }) => {
+    const view = makePlayerView({
+      viewer_seat: 1,
+      my_hand: [makeCard(201, "Slash", "Spade", 7)],
+      my_prompt: null,
+    });
+    const nonHostRoom = {
+      room_id: "room-contract-test",
+      phase: "Playing" as const,
+      host_member_id: "m-other-host",
+      max_humans: 8,
+      settings: {
+        ai_preset: "Standard" as const,
+        ai_max_think_ms: 500,
+        ai_min_step_delay_ms: 0,
+        human_turn_timeout_secs: null,
+      },
+      members: [
+        {
+          member_id: "m-other-host",
+          nickname: "原房主",
+          online: true,
+          is_host: true,
+          seat: 0,
+          ai_takeover: false,
+        },
+        {
+          member_id: "m-self",
+          nickname: "测试主公",
+          online: true,
+          is_host: false,
+          seat: 1,
+          ai_takeover: false,
+        },
+      ],
+    };
+
+    const harness = await openMockTable(page, staticServer.baseUrl, {
+      phase: "Playing",
+      room: nonHostRoom,
+      view,
+    });
+
+    await expect(page.getByTestId("tabletop-view")).toBeVisible();
+
+    // 1. Open GovernanceDrawer and submit a bad takeover passcode -> server returns InvalidPasscode.
+    await page.getByTestId("governance-drawer-btn").click();
+    await expect(page.getByTestId("governance-drawer")).toBeVisible();
+    await page.getByTestId("gov-passcode-input").fill("BAD-CODE");
+    await page.getByTestId("gov-passcode-takeover-btn").click();
+
+    harness.send({
+      type: "Error",
+      code: "InvalidPasscode",
+      reason: "一次性房主接管口令错误或已使用",
+    });
+
+    await expect(page.getByTestId("governance-error-banner")).toContainText(
+      "口令错误",
+    );
+
+    // Closing drawer still shows the global error banner until dismissed.
+    await page.getByTestId("close-governance-btn").click();
+    await expect(page.getByTestId("error-banner")).toContainText("口令错误");
+
+    // 2. Mid-match SessionSuperseded shows visible banner with retake action (not silent freeze).
+    harness.send({
+      type: "Error",
+      code: "SessionSuperseded",
+      reason: "该会话已在新标签页或新设备登录，当前连接已断开",
+    });
+    await expect(page.getByTestId("superseded-banner")).toBeVisible();
+    await expect(page.getByTestId("superseded-banner")).toContainText(
+      "该会话已在新标签页",
+    );
+
+    // 3. Remains visible if room transitions to Finished.
+    harness.send({
+      type: "RoomSnapshot",
+      room: { ...nonHostRoom, phase: "Finished" },
+    });
+    await expect(page.getByTestId("finished-view")).toBeVisible();
+    await expect(page.getByTestId("superseded-banner")).toBeVisible();
+  });
+
+  test("Spec-2: equipped Spear is selectable as Weapon card input when Zhiheng is active (does not hijack into Spear)", async ({
+    page,
+  }) => {
+    const view = makePlayerView(
+      {
+        viewer_seat: 0,
+        my_hand: [
+          makeCard(41, "Jink", "Heart", 5),
+          makeCard(42, "Peach", "Diamond", 12),
+        ],
+        my_prompt: {
+          id: 801,
+          seat: 0,
+          kind: {
+            type: "PlayPhase",
+            playable_cards: [],
+            usable_skills: [
+              { skill_id: "Spear", source: "Equipment", equip_slot: "Weapon" },
+              { skill_id: "Zhiheng", source: "General", equip_slot: null },
+            ],
+          },
+        },
+      },
+      {
+        0: {
+          general: 17,
+          equips: {
+            weapon: makeCard(50, "Spear", "Spade", 12),
+            armor: null,
+            offensive_horse: null,
+            defensive_horse: null,
+          },
+        },
+      },
+    );
+
+    const harness = await openMockTable(page, staticServer.baseUrl, { view });
+
+    // While idle, Weapon slot advertises Spear equipment skill trigger.
+    await expect(page.getByTestId("equip-skill-slot-Weapon")).toBeVisible();
+
+    // Activate Zhiheng -> Weapon slot MUST switch to card-selection mode for Spear card #50!
+    await page.getByTestId("general-skill-Zhiheng").click();
+    await expect(page.getByTestId("equip-skill-slot-Weapon")).toHaveCount(0);
+    await expect(page.getByTestId("equip-card-50")).toBeVisible();
+
+    // Select equipped Spear (#50) + hand card (#41) and confirm Zhiheng.
+    await page.getByTestId("equip-card-50").click();
+    await expect(page.getByTestId("equip-card-50")).toHaveAttribute(
+      "data-selected",
+      "true",
+    );
+    await page.getByTestId("hand-card-41").click();
+    await page.getByTestId("confirm-action-btn").click();
+
+    expect(await harness.waitForSubmitAction()).toEqual({
+      prompt_id: 801,
+      action: {
+        type: "UseActiveSkill",
+        skill_id: "Zhiheng",
+        cards: [50, 41],
+        targets: [],
+        option: null,
+      },
+    });
+  });
+
+  test("Spec-5: Dimeng with diff === 0 blocks card selection, and Spear allows out-of-range targets under Tianyi / Zhaxiang Red Slash", async ({
+    page,
+  }) => {
+    // Part A: Dimeng diff === 0 (seat 1 & seat 2 both have hand_count = 3).
+    const dimengView = makePlayerView(
+      {
+        viewer_seat: 0,
+        my_hand: [
+          makeCard(61, "Slash", "Spade", 7),
+          makeCard(62, "Jink", "Heart", 2),
+        ],
+        my_prompt: {
+          id: 901,
+          seat: 0,
+          kind: {
+            type: "PlayPhase",
+            playable_cards: [],
+            usable_skills: [
+              { skill_id: "Dimeng", source: "General", equip_slot: null },
+            ],
+          },
+        },
+      },
+      {
+        0: { general: 24 },
+        1: { hand_count: 3 },
+        2: { hand_count: 3 },
+      },
+    );
+
+    const harness = await openMockTable(page, staticServer.baseUrl, {
+      view: dimengView,
+    });
+
+    await page.getByTestId("general-skill-Dimeng").click();
+    await page.getByTestId("seat-card-1").click();
+    await page.getByTestId("seat-card-2").click();
+    await expect(page.getByTestId("confirm-action-btn")).toBeEnabled();
+
+    // Attempting to select a card when diff === 0 must NOT select any card.
+    await page.getByTestId("hand-card-61").click({ force: true });
+    await expect(page.getByTestId("hand-card-61")).toHaveAttribute(
+      "data-selected",
+      "false",
+    );
+    await expect(page.getByTestId("confirm-action-btn")).toBeEnabled();
+    await page.getByTestId("confirm-action-btn").click();
+
+    expect(await harness.waitForSubmitAction()).toEqual({
+      prompt_id: 901,
+      action: {
+        type: "UseActiveSkill",
+        skill_id: "Dimeng",
+        cards: [],
+        targets: [1, 2],
+        option: null,
+      },
+    });
+
+    // Part B1: Taishici (general 25, Tianyi) with Spear targeting out-of-range seat 4.
+    harness.clearSubmittedActions();
+    harness.pushFrame(
+      makePlayerView(
+        {
+          viewer_seat: 0,
+          my_hand: [
+            makeCard(71, "Jink", "Heart", 5),
+            makeCard(72, "Peach", "Spade", 9),
+          ],
+          my_prompt: {
+            id: 902,
+            seat: 0,
+            kind: {
+              type: "PlayPhase",
+              playable_cards: [],
+              usable_skills: [
+                {
+                  skill_id: "Spear",
+                  source: "Equipment",
+                  equip_slot: "Weapon",
+                },
+              ],
+            },
+          },
+        },
+        {
+          0: {
+            general: 25, // Taishici (Tianyi)
+            equips: {
+              weapon: makeCard(80, "Spear", "Spade", 12),
+              armor: null,
+              offensive_horse: null,
+              defensive_horse: null,
+            },
+          },
+          4: { distance_from_me: 4, in_my_attack_range: false },
+        },
+      ),
+    );
+
+    await page.getByTestId("equip-skill-slot-Weapon").click();
+    await page.getByTestId("hand-card-71").click();
+    await page.getByTestId("hand-card-72").click();
+    await page.getByTestId("seat-card-4").click();
+    await page.getByTestId("confirm-action-btn").click();
+
+    expect(await harness.waitForSubmitAction()).toEqual({
+      prompt_id: 902,
+      action: {
+        type: "UseCard",
+        cards: [71, 72],
+        targets: [4],
+        as_card: "Slash",
+        recast: false,
+        skill_id: "Spear",
+      },
+    });
+
+    // Part B2: JieHuanggai (general 19, Zhaxiang) with Spear + 2 Red cards targeting out-of-range seat 4.
+    harness.clearSubmittedActions();
+    harness.pushFrame(
+      makePlayerView(
+        {
+          viewer_seat: 0,
+          my_hand: [
+            makeCard(81, "Jink", "Heart", 4),
+            makeCard(82, "Peach", "Diamond", 12),
+          ],
+          my_prompt: {
+            id: 903,
+            seat: 0,
+            kind: {
+              type: "PlayPhase",
+              playable_cards: [],
+              usable_skills: [
+                {
+                  skill_id: "Spear",
+                  source: "Equipment",
+                  equip_slot: "Weapon",
+                },
+              ],
+            },
+          },
+        },
+        {
+          0: {
+            general: 19, // JieHuanggai (Zhaxiang)
+            equips: {
+              weapon: makeCard(85, "Spear", "Spade", 12),
+              armor: null,
+              offensive_horse: null,
+              defensive_horse: null,
+            },
+          },
+          4: { distance_from_me: 4, in_my_attack_range: false },
+        },
+      ),
+    );
+
+    await page.getByTestId("equip-skill-slot-Weapon").click();
+    await page.getByTestId("hand-card-81").click();
+    await page.getByTestId("hand-card-82").click();
+    await page.getByTestId("seat-card-4").click();
+    await page.getByTestId("confirm-action-btn").click();
+
+    expect(await harness.waitForSubmitAction()).toEqual({
+      prompt_id: 903,
+      action: {
+        type: "UseCard",
+        cards: [81, 82],
+        targets: [4],
+        as_card: "Slash",
+        recast: false,
+        skill_id: "Spear",
+      },
+    });
+  });
 });

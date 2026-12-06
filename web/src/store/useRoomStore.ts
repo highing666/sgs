@@ -261,9 +261,6 @@ export const useRoomStore = create<RoomStoreState>((set, get) => ({
 
         case "ActionRejected":
           useTableStore.getState().setActionError(msg.reason);
-          set({
-            errorNotice: { code: "InvalidPhase", reason: msg.reason },
-          });
           break;
 
         case "Pong":

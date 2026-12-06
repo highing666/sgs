@@ -6,12 +6,23 @@ use sgs_core::{
     RespondKind, Seat, SkillId,
 };
 
-use crate::AiPreset;
 use crate::eval::{
     GEN_HUATUO, GEN_JIE_GUANYU, GEN_JIE_ZHAOYUN, GEN_JIE_ZHENJI, GEN_WOLONG_ZHUGE, card_keep_value,
     equip_cards, equip_quality, hand_might_be_banned_by_yijue, is_masochism_general, my_seat,
     role_hostility, seat_view,
 };
+
+pub(crate) struct RespondPromptCtx<'a> {
+    pub respond_kind: RespondKind,
+    pub required_cards: &'a [CardKind],
+    pub min_count: u8,
+    pub max_count: u8,
+    pub allow_pass: bool,
+    pub nullify_ctx: Option<&'a NullifyContext>,
+    pub dying_ctx: Option<&'a DyingContext>,
+    pub source_seat: Option<Seat>,
+    pub target_seat: Option<Seat>,
+}
 
 #[derive(Clone)]
 struct ResponseOption {
@@ -19,46 +30,24 @@ struct ResponseOption {
     action: Action,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn choose_respond_card(
-    view: &PlayerView,
-    respond_kind: RespondKind,
-    required_cards: &[CardKind],
-    min_count: u8,
-    max_count: u8,
-    allow_pass: bool,
-    nullify_ctx: Option<&NullifyContext>,
-    dying_ctx: Option<&DyingContext>,
-    source_seat: Option<Seat>,
-    target_seat: Option<Seat>,
-    _preset: AiPreset,
-    _seed: u64,
-) -> Action {
+pub(crate) fn choose_respond_card(view: &PlayerView, ctx: &RespondPromptCtx<'_>) -> Action {
     let Some(me) = my_seat(view) else {
         return Action::Pass;
     };
 
     // Guard against Jie Guan Yu's `Yijue` black-card hand ban (`hand_cards_banned_until_turn_end`).
     // When active, hand cards & non-locked General skills cannot be submitted; Pass is always legal.
-    if hand_might_be_banned_by_yijue(view, me) && allow_pass {
+    if hand_might_be_banned_by_yijue(view, me) && ctx.allow_pass {
         return Action::Pass;
     }
 
-    let options = collect_legal_responses(
-        view,
-        me,
-        respond_kind,
-        required_cards,
-        min_count,
-        max_count,
-        dying_ctx,
-    );
+    let options = collect_legal_responses(view, me, ctx);
     if options.is_empty() {
         return Action::Pass;
     }
 
     // 1. Dying window: MUST save self; save strong allies; never save enemies!
-    if let Some(dying) = dying_ctx {
+    if let Some(dying) = ctx.dying_ctx {
         if dying.dying_seat == me {
             return pick_cheapest(options);
         }
@@ -66,7 +55,7 @@ pub(crate) fn choose_respond_card(
         if h <= -30 {
             return pick_cheapest(options);
         }
-        return if allow_pass {
+        return if ctx.allow_pass {
             Action::Pass
         } else {
             pick_cheapest(options)
@@ -74,12 +63,12 @@ pub(crate) fn choose_respond_card(
     }
 
     // 2. Nullification window
-    if let Some(ctx) = nullify_ctx {
-        let should_nullify = should_use_nullification(view, me, ctx, source_seat);
+    if let Some(nullify) = ctx.nullify_ctx {
+        let should_nullify = should_use_nullification(view, me, nullify, ctx.source_seat);
         if should_nullify {
             return pick_cheapest(options);
         }
-        return if allow_pass {
+        return if ctx.allow_pass {
             Action::Pass
         } else {
             pick_cheapest(options)
@@ -87,11 +76,14 @@ pub(crate) fn choose_respond_card(
     }
 
     // 3. Faction Lord chain response (`Hujia` / `Jijiang` asking allies on behalf of Lord)
-    if view.active_turn_seat == Seat::LORD && me != Seat::LORD && source_seat == Some(Seat::LORD) {
+    if view.active_turn_seat == Seat::LORD
+        && me != Seat::LORD
+        && ctx.source_seat == Some(Seat::LORD)
+    {
         // PlayPhase Jijiang asking Shu allies
-        if respond_kind == RespondKind::Respond
-            && required_cards.iter().any(|k| k.is_slash())
-            && target_seat != Some(me)
+        if ctx.respond_kind == RespondKind::Respond
+            && ctx.required_cards.iter().any(|k| k.is_slash())
+            && ctx.target_seat != Some(me)
         {
             return if role_hostility(view, Seat::LORD) <= -30 {
                 pick_cheapest(options)
@@ -102,15 +94,15 @@ pub(crate) fn choose_respond_card(
     }
 
     // 4. Collateral: source forces us to Slash `target_seat` or surrender our weapon.
-    if respond_kind == RespondKind::Use
-        && required_cards.iter().any(|k| k.is_slash())
-        && let Some(victim) = target_seat
+    if ctx.respond_kind == RespondKind::Use
+        && ctx.required_cards.iter().any(|k| k.is_slash())
+        && let Some(victim) = ctx.target_seat
         && victim != me
         && role_hostility(view, victim) <= -60
     {
         // Don't Slash our own Lord if we're Loyalist, unless our weapon is top-tier and Lord is healthy!
         if seat_view(view, victim).hp <= 2 {
-            return if allow_pass {
+            return if ctx.allow_pass {
                 Action::Pass
             } else {
                 pick_cheapest(options)
@@ -123,14 +115,14 @@ pub(crate) fn choose_respond_card(
     let cheapest = pick_cheapest_option(&options);
 
     // Always respond when at lethal HP (<= 1) or facing a drunk attacker.
-    let source_drunk = source_seat.is_some_and(|s| seat_view(view, s).drunk);
-    if my_sv.hp <= 1 || source_drunk || !allow_pass {
+    let source_drunk = ctx.source_seat.is_some_and(|s| seat_view(view, s).drunk);
+    if my_sv.hp <= 1 || source_drunk || !ctx.allow_pass {
         return cheapest.action.clone();
     }
 
     // Masochism generals at high HP (>= 3) may skip expensive 2-card Spear conversions,
     // while still using normal Jink/Slash responses.
-    let asking_jink = required_cards.contains(&CardKind::Jink);
+    let asking_jink = ctx.required_cards.contains(&CardKind::Jink);
     if asking_jink && is_masochism_general(my_sv.general) && my_sv.hp >= 3 && cheapest.cost >= 95 {
         return Action::Pass;
     }
@@ -197,12 +189,13 @@ fn should_use_nullification(
 fn collect_legal_responses(
     view: &PlayerView,
     me: Seat,
-    respond_kind: RespondKind,
-    required_cards: &[CardKind],
-    min_count: u8,
-    max_count: u8,
-    dying_ctx: Option<&DyingContext>,
+    ctx: &RespondPromptCtx<'_>,
 ) -> Vec<ResponseOption> {
+    let respond_kind = ctx.respond_kind;
+    let required_cards = ctx.required_cards;
+    let min_count = ctx.min_count;
+    let max_count = ctx.max_count;
+    let dying_ctx = ctx.dying_ctx;
     let mut out = Vec::new();
     let my_sv = seat_view(view, me);
 

@@ -141,6 +141,9 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
       set({ selectedCardIds: prev.filter((c) => c !== id) });
       return;
     }
+    if (maxCount <= 0) {
+      return;
+    }
     if (maxCount <= 1) {
       set({
         selectedCardIds: [id],
@@ -159,6 +162,9 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
     const prev = get().selectedTargets;
     if (prev.includes(seat)) {
       set({ selectedTargets: prev.filter((s) => s !== seat) });
+      return;
+    }
+    if (maxCount <= 0) {
       return;
     }
     if (maxCount <= 1) {

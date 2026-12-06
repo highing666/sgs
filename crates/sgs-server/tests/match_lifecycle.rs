@@ -555,7 +555,7 @@ async fn full_match_to_finished_persists_verifiable_replay_and_supports_rematch(
         .expect("on-disk Replay must verify bit-exact");
     assert_eq!(trace.result, result);
     assert_eq!(trace.total_steps, total_actions as usize);
-    assert_eq!(format!("{:016x}", trace.final_state_hash), hash_hex);
+    assert_eq!(format!("0x{:016x}", trace.final_state_hash), hash_hex);
 
     // Host clicks Rematch -> both online humans return to Lobby with preserved settings.
     send_msg(
@@ -1140,6 +1140,97 @@ async fn eight_seat_and_dead_pre_finish_zero_leakage_audit_across_full_match() {
         observed_dead_pre_finish_frames > 0,
         "audit must observe at least one real dead pre-finish frame during the 8-player match"
     );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn start_match_excludes_offline_lobby_members_and_starts_without_stalling() {
+    let tmp = TempDir::new().unwrap();
+    let (port, server) = spawn_test_server(ServerConfig {
+        replays_dir: tmp.path().to_path_buf(),
+        fixed_seed: Some(2026_0911),
+        ai_min_step_delay_override_ms: Some(0),
+        ..Default::default()
+    });
+    let url = format!("ws://127.0.0.1:{port}/ws");
+
+    let mut host = connect_ws(&url).await;
+    let mut offline_guest = connect_ws(&url).await;
+    let (host_id, _, _) = join_new(&mut host, "在线房主").await;
+    let (guest_id, _, _) = join_new(&mut offline_guest, "掉线成员").await;
+
+    let mut host_inbox = ClientInbox::default();
+    drain_until(&mut host, &mut host_inbox, |ib| {
+        ib.room.as_ref().is_some_and(|r| r.members.len() == 2)
+    })
+    .await;
+
+    // Guest drops connection in Lobby before StartMatch (stays offline, NOT kicked).
+    drop(offline_guest);
+    drain_until(&mut host, &mut host_inbox, |ib| {
+        ib.room.as_ref().is_some_and(|r| {
+            r.members
+                .iter()
+                .any(|m| m.member_id == guest_id && !m.online)
+        })
+    })
+    .await;
+
+    // Host starts the match -> offline member must be pruned and NOT seated!
+    send_msg(
+        &mut host,
+        &ClientMessage::RoomControl {
+            control: RoomControl::StartMatch,
+        },
+    )
+    .await;
+
+    drain_until(&mut host, &mut host_inbox, |ib| {
+        ib.room
+            .as_ref()
+            .is_some_and(|r| r.phase == RoomPhase::Drafting)
+            && ib.last_frame.is_some()
+    })
+    .await;
+
+    let room = host_inbox.room.as_ref().unwrap();
+    assert_eq!(
+        room.members.len(),
+        1,
+        "offline Lobby member must be pruned on StartMatch, got {:?}",
+        room.members
+    );
+    assert_eq!(room.members[0].member_id, host_id);
+    assert!(room.members[0].seat.is_some());
+
+    // Host completes its single draft pick -> match must immediately enter Playing (never stalled by offline guest).
+    let (_, view, _) = host_inbox.last_frame.as_ref().unwrap();
+    let prompt = view
+        .my_prompt
+        .as_ref()
+        .expect("online host must receive a draft prompt");
+    let chosen = match &prompt.kind {
+        PromptKind::DraftLord { candidates } | PromptKind::DraftOther { candidates, .. } => {
+            candidates[0]
+        }
+        other => panic!("expected draft prompt, got {other:?}"),
+    };
+    send_msg(
+        &mut host,
+        &ClientMessage::SubmitAction {
+            prompt_id: prompt.id,
+            action: Action::PickGeneral { general_id: chosen },
+        },
+    )
+    .await;
+
+    drain_until(&mut host, &mut host_inbox, |ib| {
+        ib.room
+            .as_ref()
+            .is_some_and(|r| r.phase == RoomPhase::Playing)
+    })
+    .await;
 
     server.abort();
 }

@@ -14,17 +14,13 @@ import {
   ROLE_BADGE_CLASSES,
   ROLE_NAMES,
   SUIT_META,
-  formatCardBrief,
   formatRank,
 } from "../i18n/cards";
 import { formatViewEvent } from "../i18n/events";
 import { getGeneralName } from "../i18n/generals";
 import { useReplayStore } from "../store/useReplayStore";
 import { SeatCard } from "./SeatCard";
-
-function seatAtOffset(anchorSeat: Seat, offset: number): Seat {
-  return (anchorSeat + offset) % 8;
-}
+import { TabletopRingArena } from "./TabletopRingArena";
 
 function adaptGodSeatToPublicView(
   sg: SeatGodView,
@@ -135,15 +131,6 @@ export function ReplayPlayerView() {
   const totalFrames = meta.total_frames;
   const isGodView = viewMode === "god";
   const anchorSeat: Seat = isGodView ? 0 : viewMode;
-
-  // Classic 8-seat ring rotated around anchor seat (identical geometry to TabletopView).
-  const topSeats = [
-    seatAtOffset(anchorSeat, 5),
-    seatAtOffset(anchorSeat, 4),
-    seatAtOffset(anchorSeat, 3),
-  ];
-  const leftSeats = [seatAtOffset(anchorSeat, 6), seatAtOffset(anchorSeat, 7)];
-  const rightSeats = [seatAtOffset(anchorSeat, 2), seatAtOffset(anchorSeat, 1)];
 
   const godView =
     currentFrame?.view.view_mode === "God" ? currentFrame.view.god_view : null;
@@ -377,117 +364,48 @@ export function ReplayPlayerView() {
           </div>
         )}
 
-        {/* 8-seat classic ring tabletop */}
-        <div className="flex min-h-0 flex-1 flex-col justify-between gap-2 p-3">
-          {/* Top 3 seats */}
-          <div className="flex items-center justify-center gap-4">
-            {topSeats.map(renderSeatCard)}
-          </div>
-
-          {/* Middle row: Left 2 + Center Arena + Right 2 */}
-          <div className="flex min-h-0 flex-1 items-center justify-between gap-3">
-            <div className="flex flex-col justify-center gap-3">
-              {leftSeats.map(renderSeatCard)}
-            </div>
-
-            {/* Center: Piles + Processing Zone + Frame Info */}
-            <div className="flex max-h-full min-w-0 flex-1 flex-col items-center justify-center gap-2 overflow-y-auto rounded-2xl border border-stone-800/90 bg-stone-900/55 p-3">
-              <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-stone-300">
-                <div className="rounded-lg border border-stone-700 bg-stone-950 px-3 py-1">
-                  摸牌堆{" "}
-                  <span className="font-mono font-bold text-amber-300">
-                    {drawPileCount}
-                  </span>
-                </div>
-                <div className="rounded-lg border border-stone-700 bg-stone-950 px-3 py-1">
-                  弃牌堆{" "}
-                  <span className="font-mono font-bold text-stone-200">
-                    {discardPileCount}
-                  </span>
-                  {discardTopCard && (
-                    <span className="ml-2 text-stone-400">
-                      顶：
-                      {formatCardBrief(
-                        discardTopCard.kind,
-                        discardTopCard.suit,
-                        discardTopCard.rank,
-                      )}
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* God View draw-pile top preview */}
-              {godView && godView.draw_pile.length > 0 && (
-                <div
-                  data-testid="god-draw-pile-preview"
-                  className="flex flex-wrap items-center justify-center gap-1 rounded-lg border border-amber-500/25 bg-stone-950/70 px-2.5 py-1 text-[11px] text-amber-200/90"
-                >
-                  <span className="text-stone-400">牌堆顶 5 张：</span>
-                  {godView.draw_pile.slice(0, 5).map((card) => (
-                    <CardPill key={card.id} card={card} />
-                  ))}
-                </div>
-              )}
-
-              {/* Processing Zone */}
+        {/* Shared 8-seat classic ring tabletop */}
+        <TabletopRingArena
+          anchorSeat={anchorSeat}
+          renderSeatCard={renderSeatCard}
+          drawPileCount={drawPileCount}
+          discardPileCount={discardPileCount}
+          discardTopCard={discardTopCard}
+          processingZone={processingZone}
+          processingZoneTestId="replay-processing-zone"
+          bottomContainerAlign="stretch"
+          centerHeaderExtra={
+            godView &&
+            godView.draw_pile.length > 0 && (
               <div
-                data-testid="replay-processing-zone"
-                className="flex min-h-16 w-full flex-wrap items-center justify-center gap-2 rounded-xl border border-stone-800 bg-stone-950/60 p-2"
+                data-testid="god-draw-pile-preview"
+                className="flex flex-wrap items-center justify-center gap-1 rounded-lg border border-amber-500/25 bg-stone-950/70 px-2.5 py-1 text-[11px] text-amber-200/90"
               >
-                {processingZone.length === 0 ? (
-                  <span className="text-xs text-stone-500">处理区空闲</span>
-                ) : (
-                  processingZone.map((pc) => {
-                    const sm = SUIT_META[pc.card.suit];
-                    return (
-                      <div
-                        key={pc.card.id}
-                        className="rounded-lg border border-amber-500/40 bg-stone-900 px-2 py-1 text-xs"
-                      >
-                        <span
-                          className={
-                            sm.isRed ? "text-rose-400" : "text-stone-200"
-                          }
-                        >
-                          {sm.symbol}
-                          {formatRank(pc.card.rank)}
-                        </span>{" "}
-                        <span className="font-semibold text-amber-200">
-                          【{CARD_KIND_NAMES[pc.virtual_as ?? pc.card.kind]}】
-                        </span>
-                      </div>
-                    );
-                  })
-                )}
+                <span className="text-stone-400">牌堆顶 5 张：</span>
+                {godView.draw_pile.slice(0, 5).map((card) => (
+                  <CardPill key={card.id} card={card} />
+                ))}
               </div>
-
-              <div className="w-full rounded-xl border border-stone-800 bg-stone-950/80 px-3 py-1.5 text-center text-xs text-stone-300">
-                {frameLoading ? (
-                  <span className="text-amber-300">正在加载帧数据...</span>
-                ) : activeDecision ? (
-                  <span>
-                    当前待决：{activeDecision.seat + 1}号位（
-                    {getGeneralName(meta.summary.draft_picks[activeDecision.seat])}
-                    ）· {activeDecision.prompt_label}
-                  </span>
-                ) : (
-                  <span className="text-emerald-300">
-                    终局帧：{MATCH_RESULT_NAMES[meta.summary.result]}
-                  </span>
-                )}
-              </div>
+            )
+          }
+          centerFooter={
+            <div className="w-full rounded-xl border border-stone-800 bg-stone-950/80 px-3 py-1.5 text-center text-xs text-stone-300">
+              {frameLoading ? (
+                <span className="text-amber-300">正在加载帧数据...</span>
+              ) : activeDecision ? (
+                <span>
+                  当前待决：{activeDecision.seat + 1}号位（
+                  {getGeneralName(meta.summary.draft_picks[activeDecision.seat])}
+                  ）· {activeDecision.prompt_label}
+                </span>
+              ) : (
+                <span className="text-emerald-300">
+                  终局帧：{MATCH_RESULT_NAMES[meta.summary.result]}
+                </span>
+              )}
             </div>
-
-            <div className="flex flex-col justify-center gap-3">
-              {rightSeats.map(renderSeatCard)}
-            </div>
-          </div>
-
-          {/* Bottom row: Anchor SeatCard + GodView All-8-Hands OR Single-Seat Hand */}
-          <div className="flex items-stretch gap-3 rounded-2xl border border-stone-800 bg-stone-900/95 p-3">
-            {renderSeatCard(anchorSeat)}
-
+          }
+          bottomPanel={
             <div className="flex min-w-0 flex-1 flex-col justify-between gap-2">
               {isGodView && godView ? (
                 <div
@@ -588,13 +506,13 @@ export function ReplayPlayerView() {
                 </div>
               )}
             </div>
-          </div>
-
-          {/* Playback Controls & Timeline Slider */}
-          <div
-            data-testid="replay-controls"
-            className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-800 bg-stone-900/95 px-3 py-2 text-xs"
-          >
+          }
+          bottomExtra={
+            /* Playback Controls & Timeline Slider */
+            <div
+              data-testid="replay-controls"
+              className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-800 bg-stone-900/95 px-3 py-2 text-xs"
+            >
             <div className="flex items-center gap-1.5">
               <button
                 data-testid="replay-first-btn"
@@ -682,8 +600,9 @@ export function ReplayPlayerView() {
                 </button>
               ))}
             </div>
-          </div>
-        </div>
+            </div>
+          }
+        />
       </div>
 
       {/* Right persistent clickable Chinese battle log */}

@@ -11,6 +11,8 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
   const room = useRoomStore((s) => s.room);
   const myMemberId = useRoomStore((s) => s.myMemberId);
   const isLoopback = useRoomStore((s) => s.isLoopback);
+  const errorNotice = useRoomStore((s) => s.errorNotice);
+  const clearError = useRoomStore((s) => s.clearError);
   const setAiManaged = useRoomStore((s) => s.setAiManaged);
   const reclaimSeat = useRoomStore((s) => s.reclaimSeat);
   const transferHost = useRoomStore((s) => s.transferHost);
@@ -56,6 +58,23 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
         </div>
 
         <div className="mt-4 flex-1 space-y-5 overflow-y-auto pr-1">
+          {errorNotice && (
+            <div
+              data-testid="governance-error-banner"
+              role="alert"
+              className="flex items-start justify-between gap-2 rounded-xl border border-rose-500/45 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-200"
+            >
+              <span>{errorNotice.reason}</span>
+              <button
+                type="button"
+                onClick={clearError}
+                className="shrink-0 text-rose-300 hover:text-white"
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
           {selfMember?.ai_takeover && (
             <div className="rounded-xl border border-amber-500/50 bg-amber-500/15 p-3.5">
               <p className="text-xs text-amber-100">
@@ -214,6 +233,7 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
               )}
               <div className="mt-2 flex gap-2">
                 <input
+                  data-testid="gov-passcode-input"
                   type="text"
                   value={passcode}
                   onChange={(e) => setPasscode(e.target.value)}
@@ -221,6 +241,7 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
                   className="min-w-0 flex-1 rounded-lg border border-stone-700 bg-stone-900 px-2.5 py-1.5 font-mono text-xs text-stone-100"
                 />
                 <button
+                  data-testid="gov-passcode-takeover-btn"
                   type="button"
                   onClick={() => takeoverHost(passcode.trim())}
                   className="rounded-lg bg-stone-700 px-3 py-1.5 text-xs font-medium text-stone-100 hover:bg-stone-600"

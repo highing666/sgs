@@ -3,31 +3,36 @@
 //! `SelectTargets`, `ChooseTriggerSkill`, and `ChooseOption`.
 
 use sgs_core::{
-    Action, CardAssignment, CardId, CardKind, CardView, ChooseOptionReason, ChooseZoneReason,
-    EquipSlot, HiddenHandSlot, JudgeCardView, Phase, PlayerView, PromptOption, Seat,
-    SelectCardsReason, SelectTargetsReason, SkillId, Suit, Timing, TriggerSkillOption,
-    ZoneCardPick, card_def,
+    Action, CardAssignment, CardId, CardKind, CardView, ChooseOptionReason, EquipSlot,
+    HiddenHandSlot, JudgeCardView, Phase, PlayerView, PromptOption, Seat, SelectCardsReason,
+    SelectTargetsReason, SkillId, Suit, TriggerSkillOption, ZoneCardPick, card_def,
 };
 
-use crate::AiPreset;
 use crate::eval::{
     card_id_keep_value, card_keep_value, equip_quality, is_masochism_general, mix_seed, my_seat,
     role_hostility, seat_view,
 };
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn choose_zone_card(
-    view: &PlayerView,
-    target: Seat,
-    hand_slots: &[HiddenHandSlot],
-    equips: &[CardView],
-    judge_zone: &[JudgeCardView],
-    allow_hand: bool,
-    allow_equip: bool,
-    allow_judge: bool,
-    _reason: ChooseZoneReason,
-    seed: u64,
-) -> Action {
+pub(crate) struct ChooseZonePromptCtx<'a> {
+    pub target: Seat,
+    pub hand_slots: &'a [HiddenHandSlot],
+    pub equips: &'a [CardView],
+    pub judge_zone: &'a [JudgeCardView],
+    pub allow_hand: bool,
+    pub allow_equip: bool,
+    pub allow_judge: bool,
+    pub seed: u64,
+}
+
+pub(crate) fn choose_zone_card(view: &PlayerView, ctx: &ChooseZonePromptCtx<'_>) -> Action {
+    let target = ctx.target;
+    let hand_slots = ctx.hand_slots;
+    let equips = ctx.equips;
+    let judge_zone = ctx.judge_zone;
+    let allow_hand = ctx.allow_hand;
+    let allow_equip = ctx.allow_equip;
+    let allow_judge = ctx.allow_judge;
+    let seed = ctx.seed;
     let h = role_hostility(view, target);
     let tv = seat_view(view, target);
 
@@ -153,7 +158,6 @@ pub(crate) fn choose_distribute_cards(
     view: &PlayerView,
     cards: &[CardView],
     eligible_targets: &[Seat],
-    max_targets: u8,
     min_assign: u8,
     max_assign: u8,
 ) -> Action {
@@ -208,7 +212,6 @@ pub(crate) fn choose_distribute_cards(
     }
 
     // Mandatory distribution (e.g. Haoshi): assign `min_n` cards to 1 target (always satisfies max_targets >= 1).
-    let _ = max_targets;
     let mut ranked = cards.to_vec();
     if best_h <= 0 {
         // Ally: give higher-value cards.
@@ -236,18 +239,18 @@ pub(crate) fn choose_distribute_cards(
     Action::SubmitDistribution { assignments }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn choose_select_cards(
-    view: &PlayerView,
-    min_count: u8,
-    max_count: u8,
-    allow_pass: bool,
-    selectable_cards: &[CardId],
-    reason: SelectCardsReason,
-    _preset: AiPreset,
-) -> Action {
-    let min_n = usize::from(min_count);
-    let _max_n = usize::from(max_count);
+pub(crate) struct SelectCardsPromptCtx<'a> {
+    pub min_count: u8,
+    pub allow_pass: bool,
+    pub selectable_cards: &'a [CardId],
+    pub reason: SelectCardsReason,
+}
+
+pub(crate) fn choose_select_cards(view: &PlayerView, ctx: &SelectCardsPromptCtx<'_>) -> Action {
+    let min_n = usize::from(ctx.min_count);
+    let allow_pass = ctx.allow_pass;
+    let selectable_cards = ctx.selectable_cards;
+    let reason = ctx.reason;
     if selectable_cards.len() < min_n {
         return if allow_pass {
             Action::Pass
@@ -592,11 +595,7 @@ pub(crate) fn choose_select_targets(
     }
 }
 
-pub(crate) fn choose_trigger_skill(
-    view: &PlayerView,
-    _timing: Timing,
-    options: &[TriggerSkillOption],
-) -> Action {
+pub(crate) fn choose_trigger_skill(view: &PlayerView, options: &[TriggerSkillOption]) -> Action {
     let Some(me) = my_seat(view) else {
         return Action::Pass;
     };
