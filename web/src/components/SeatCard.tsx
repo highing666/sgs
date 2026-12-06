@@ -16,12 +16,9 @@ import {
 } from "../i18n/cards";
 import { getGeneralInfo } from "../i18n/generals";
 import { SKILL_DICT } from "../i18n/skills";
+import type { EquipSlotSkillBinding } from "../table/promptSession";
 
-export interface EquipSlotSkillBinding {
-  slot: EquipSlot;
-  skillId: SkillId;
-  active: boolean;
-}
+export type { EquipSlotSkillBinding };
 
 export interface SeatCardProps {
   seatView: SeatPublicView;
