@@ -733,14 +733,13 @@ fn has_lost_silver_lion_in_batch(
     })
 }
 
-/// Collect `Equipment Zone` trigger candidates for `(seat, timing)` as `(local_slot, skill_id)`:
+/// Collect `Equipment Zone` trigger candidates for `(seat, ctx)` as `(local_slot, skill_id)`:
 /// - `0..4`: active `EquipSlot::ALL` slots
 /// - `4`: `SilverLion` lost from `EquipmentZone(seat, Armor)` in `Timing::AfterCardsMove`
 pub(crate) fn collect_trigger_candidates(
     state: &GameState,
     seat: Seat,
-    timing: Timing,
-    move_batch_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
 ) -> FixedVec<(usize, SkillId), 5> {
     let mut out = FixedVec::new();
     for slot in EquipSlot::ALL {
@@ -751,8 +750,8 @@ pub(crate) fn collect_trigger_candidates(
         }
     }
     // SilverLion leaves EquipmentZone before AfterCardsMove fires, so detect it from the move batch.
-    if timing == Timing::AfterCardsMove
-        && has_lost_silver_lion_in_batch(state, seat, move_batch_idx)
+    if ctx.timing == Timing::AfterCardsMove
+        && has_lost_silver_lion_in_batch(state, seat, ctx.move_batch_idx)
     {
         let _ = out.try_push((EquipSlot::ALL.len(), SkillId::SilverLion));
     }
@@ -764,15 +763,13 @@ pub(crate) fn trigger_condition_met(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
 ) -> bool {
-    match (skill_id, timing) {
-        (SkillId::Fan, Timing::CardUsing) => subject_slash_frame(state, subject_frame_idx)
+    match (skill_id, ctx.timing) {
+        (SkillId::Fan, Timing::CardUsing) => subject_slash_frame(state, ctx.subject_frame_idx)
             .is_some_and(|slash| slash.user == seat && slash.card_play.kind == CardKind::Slash),
         (SkillId::DoubleSwords, Timing::TargetSpecified) => {
-            subject_slash_frame(state, subject_frame_idx).is_some_and(|slash| {
+            subject_slash_frame(state, ctx.subject_frame_idx).is_some_and(|slash| {
                 slash.user == seat
                     && slash
                         .targets
@@ -785,10 +782,11 @@ pub(crate) fn trigger_condition_met(
             })
         }
         (SkillId::QinggangSword, Timing::TargetSpecified) => {
-            subject_slash_frame(state, subject_frame_idx).is_some_and(|slash| slash.user == seat)
+            subject_slash_frame(state, ctx.subject_frame_idx)
+                .is_some_and(|slash| slash.user == seat)
         }
-        (SkillId::IceSword, Timing::BeforeDamage) => subject_damage_frame(state, subject_frame_idx)
-            .is_some_and(|dmg| {
+        (SkillId::IceSword, Timing::BeforeDamage) => {
+            subject_damage_frame(state, ctx.subject_frame_idx).is_some_and(|dmg| {
                 !dmg.prevented
                     && dmg.amount > 0
                     && dmg.source == Some(seat)
@@ -802,9 +800,10 @@ pub(crate) fn trigger_condition_met(
                         ZoneFilter::HAND_AND_EQUIP,
                         MoveReason::Discard,
                     )
-            }),
-        (SkillId::KylinBow, Timing::DamageTaken) => subject_damage_frame(state, subject_frame_idx)
-            .is_some_and(|dmg| {
+            })
+        }
+        (SkillId::KylinBow, Timing::DamageTaken) => {
+            subject_damage_frame(state, ctx.subject_frame_idx).is_some_and(|dmg| {
                 !dmg.prevented
                     && dmg.amount > 0
                     && dmg.source == Some(seat)
@@ -818,9 +817,10 @@ pub(crate) fn trigger_condition_met(
                         ZoneFilter::HORSES,
                         MoveReason::Discard,
                     )
-            }),
+            })
+        }
         (SkillId::GudingBlade, Timing::DamageModify) => {
-            subject_damage_frame(state, subject_frame_idx).is_some_and(|dmg| {
+            subject_damage_frame(state, ctx.subject_frame_idx).is_some_and(|dmg| {
                 !dmg.prevented
                     && dmg.amount > 0
                     && dmg.source == Some(seat)
@@ -830,7 +830,7 @@ pub(crate) fn trigger_condition_met(
             })
         }
         (SkillId::VineArmor, Timing::DamageModify) => {
-            subject_damage_frame(state, subject_frame_idx).is_some_and(|dmg| {
+            subject_damage_frame(state, ctx.subject_frame_idx).is_some_and(|dmg| {
                 !dmg.prevented
                     && dmg.amount > 0
                     && dmg.target == seat
@@ -839,13 +839,15 @@ pub(crate) fn trigger_condition_met(
             })
         }
         (SkillId::SilverLion, Timing::DamageTaken) => {
-            subject_damage_frame(state, subject_frame_idx).is_some_and(|dmg| {
+            subject_damage_frame(state, ctx.subject_frame_idx).is_some_and(|dmg| {
                 !dmg.prevented && dmg.amount > 1 && dmg.target == seat && !dmg.ignore_armor
             })
         }
         (SkillId::SilverLion, Timing::AfterCardsMove) => {
             let p = &state.players[seat.index()];
-            p.alive && p.hp < p.max_hp && has_lost_silver_lion_in_batch(state, seat, move_batch_idx)
+            p.alive
+                && p.hp < p.max_hp
+                && has_lost_silver_lion_in_batch(state, seat, ctx.move_batch_idx)
         }
         _ => false,
     }
@@ -856,15 +858,13 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     state: &mut GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
     sink: &mut S,
 ) {
     match skill_id {
         SkillId::Fan => {
             let mut converted_cards = FixedVec::<CardId, 4>::new();
-            if let Some(slash) = subject_slash_frame_mut(state, subject_frame_idx)
+            if let Some(slash) = subject_slash_frame_mut(state, ctx.subject_frame_idx)
                 && slash.card_play.kind == CardKind::Slash
             {
                 slash.card_play.kind = CardKind::FireSlash;
@@ -877,7 +877,7 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             }
         }
         SkillId::DoubleSwords => {
-            if let Some(slash) = subject_slash_frame(state, subject_frame_idx)
+            if let Some(slash) = subject_slash_frame(state, ctx.subject_frame_idx)
                 && let Some(&target) = slash.targets.get(usize::from(slash.target_idx))
                 && state.players[target.index()].alive
             {
@@ -885,19 +885,19 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             }
         }
         SkillId::QinggangSword => {
-            if let Some(slash) = subject_slash_frame_mut(state, subject_frame_idx) {
+            if let Some(slash) = subject_slash_frame_mut(state, ctx.subject_frame_idx) {
                 slash.ignore_armor = true;
             }
         }
         SkillId::IceSword => {
-            if let Some(dmg) = subject_damage_frame_mut(state, subject_frame_idx) {
+            if let Some(dmg) = subject_damage_frame_mut(state, ctx.subject_frame_idx) {
                 let target = dmg.target;
                 dmg.prevented = true;
                 push_ice_sword(state, seat, target);
             }
         }
         SkillId::KylinBow => {
-            if let Some(dmg) = subject_damage_frame(state, subject_frame_idx)
+            if let Some(dmg) = subject_damage_frame(state, ctx.subject_frame_idx)
                 && state.players[dmg.target.index()].alive
                 && seat_has_pickable_card(
                     state,
@@ -924,18 +924,18 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             }
         }
         SkillId::GudingBlade => {
-            if let Some(dmg) = subject_damage_frame_mut(state, subject_frame_idx) {
+            if let Some(dmg) = subject_damage_frame_mut(state, ctx.subject_frame_idx) {
                 dmg.amount = dmg.amount.saturating_add(1);
             }
         }
         SkillId::VineArmor => {
-            if let Some(dmg) = subject_damage_frame_mut(state, subject_frame_idx) {
+            if let Some(dmg) = subject_damage_frame_mut(state, ctx.subject_frame_idx) {
                 dmg.amount = dmg.amount.saturating_add(1);
             }
         }
-        SkillId::SilverLion => match timing {
+        SkillId::SilverLion => match ctx.timing {
             Timing::DamageTaken => {
-                if let Some(dmg) = subject_damage_frame_mut(state, subject_frame_idx)
+                if let Some(dmg) = subject_damage_frame_mut(state, ctx.subject_frame_idx)
                     && dmg.amount > 1
                 {
                     dmg.amount = 1;

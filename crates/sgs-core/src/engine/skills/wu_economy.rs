@@ -33,22 +33,20 @@ pub(crate) fn trigger_condition_met(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
 ) -> bool {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Qianxun, Timing::BeforeTrickEffect) => {
-            qianxun_condition_met(state, seat, subject_frame_idx)
+            qianxun_condition_met(state, seat, ctx.subject_frame_idx)
         }
         (SkillId::Lianying, Timing::AfterCardsMove) => {
-            lianying_lost_hand_count(state, seat, move_batch_idx) > 0
+            lianying_lost_hand_count(state, seat, ctx.move_batch_idx) > 0
         }
         (SkillId::Xiaoji, Timing::AfterCardsMove) => {
-            xiaoji_lost_equip_count(state, seat, move_batch_idx) > 0
+            xiaoji_lost_equip_count(state, seat, ctx.move_batch_idx) > 0
         }
         (SkillId::Haoshi, Timing::PhaseDrawCount) => {
-            subject_draw_phase_frame(state, seat, subject_frame_idx)
+            subject_draw_phase_frame(state, seat, ctx.subject_frame_idx)
                 .is_some_and(|pf| pf.draw_count > 0)
         }
         _ => false,
@@ -59,13 +57,11 @@ pub(crate) fn trigger_max_repeats(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    move_batch_idx: Option<u8>,
-    _subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
 ) -> u8 {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Xiaoji, Timing::AfterCardsMove) => {
-            xiaoji_lost_equip_count(state, seat, move_batch_idx).max(1)
+            xiaoji_lost_equip_count(state, seat, ctx.move_batch_idx).max(1)
         }
         _ => 1,
     }
@@ -75,12 +71,10 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     state: &mut GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
     sink: &mut S,
 ) {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Qianxun, Timing::BeforeTrickEffect) => {
             let mut moves: FixedVec<(CardId, Zone, Option<CardKind>), CARD_COUNT> = FixedVec::new();
             for &c in state.zones.hand(seat) {
@@ -91,13 +85,13 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
             }
         }
         (SkillId::Lianying, Timing::AfterCardsMove) => {
-            lianying_execute_trigger(state, seat, move_batch_idx);
+            lianying_execute_trigger(state, seat, ctx.move_batch_idx);
         }
         (SkillId::Xiaoji, Timing::AfterCardsMove) => {
             push_draw_cards(state, seat, 2, sink);
         }
         (SkillId::Haoshi, Timing::PhaseDrawCount) => {
-            haoshi_execute_trigger(state, seat, subject_frame_idx);
+            haoshi_execute_trigger(state, seat, ctx.subject_frame_idx);
         }
         _ => {}
     }

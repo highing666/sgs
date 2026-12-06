@@ -22,8 +22,8 @@ use crate::state::{
     EQUIP_SLOT_ALL_MASK, Frame, GameState, PhaseStage, PindianStage, SingleTrickStage, StackEntry,
 };
 use crate::types::{
-    CardId, CardKind, CardPlay, EquipSlot, MatchResult, MatchStatus, MoveReason, Phase, Seat,
-    SpecialPileKind, Zone,
+    CardId, CardKind, CardPlay, EquipSlot, EquipSlotMask, MatchResult, MatchStatus, MoveReason,
+    Phase, Seat, SpecialPileKind, Zone,
 };
 use crate::view::{current_prompt, populate_blind_hand_map};
 
@@ -413,14 +413,14 @@ fn step_choose_zone_card<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
                 state,
                 chooser,
                 target,
-                frame.equip_slot_mask,
+                EquipSlotMask::from_bits(frame.equip_slot_mask),
                 frame.move_reason,
             );
             let allow_hand = frame.allow_hand && !state.zones.hand(target).is_empty();
             let allow_equip = frame.allow_equip
+                && !equip_slot_mask.is_empty()
                 && EquipSlot::ALL.iter().any(|&slot| {
-                    (equip_slot_mask & (1 << slot.index())) != 0
-                        && state.zones.equip(target, slot).is_some()
+                    equip_slot_mask.contains(slot) && state.zones.equip(target, slot).is_some()
                 });
             let allow_judge = frame.allow_judge && !state.zones.judge_zone(target).is_empty();
 
@@ -431,7 +431,7 @@ fn step_choose_zone_card<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
             }
 
             // Persist the effective available zones on the frame so prompt & validation stay exact.
-            frame.equip_slot_mask = equip_slot_mask;
+            frame.equip_slot_mask = equip_slot_mask.bits();
             frame.allow_hand = allow_hand;
             frame.allow_equip = allow_equip;
             frame.allow_judge = allow_judge;
@@ -616,10 +616,10 @@ pub fn validate_action(
     if state.status == MatchStatus::Finished {
         return Err(ActionError::MatchAlreadyFinished);
     }
-    let Some(active) = decision::inspect(state) else {
-        return Err(ActionError::NoActivePrompt);
-    };
-    if active.prompt_id != prompt.id || active.seat != prompt.seat {
+    if !state.pending.is_active()
+        || state.pending.prompt_id != prompt.id
+        || state.pending.seat != prompt.seat
+    {
         return Err(ActionError::NoActivePrompt);
     }
     decision::validate(state, action).map(|_| ())
@@ -633,10 +633,10 @@ pub fn legal_actions(state: &GameState, prompt: &Prompt, out: &mut Vec<Action>) 
     if state.status == MatchStatus::Finished {
         return;
     }
-    let Some(active) = decision::inspect(state) else {
-        return;
-    };
-    if active.prompt_id != prompt.id || active.seat != prompt.seat {
+    if !state.pending.is_active()
+        || state.pending.prompt_id != prompt.id
+        || state.pending.seat != prompt.seat
+    {
         return;
     }
     decision::enumerate_legal(state, out);

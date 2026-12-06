@@ -6,7 +6,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sgs_core::{
     Action, CardId, CardKind, CardSpec, EquipSlot, GameState, GeneralId, HiddenHandSlot,
@@ -16,15 +16,37 @@ use sgs_core::{
 
 struct CountingAlloc;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
-static COUNTING: AtomicBool = AtomicBool::new(false);
+static ZERO_ALLOC_LOCK: Mutex<()> = Mutex::new(());
+static COUNTING_THREAD: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+#[inline]
+fn current_thread_tag() -> usize {
+    unsafe extern "C" {
+        fn pthread_self() -> usize;
+    }
+    // SAFETY: POSIX `pthread_self()` is async-signal-safe, lock-free, and never allocates.
+    unsafe { pthread_self() }
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn current_thread_tag() -> usize {
+    1
+}
+
+#[inline]
+fn record_alloc_if_measuring() {
+    let target = COUNTING_THREAD.load(Ordering::Relaxed);
+    if target != 0 && target == current_thread_tag() {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc_if_measuring();
         unsafe { System.alloc(layout) }
     }
 
@@ -33,16 +55,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc_if_measuring();
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc_if_measuring();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -50,11 +68,21 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+struct CountingResetGuard;
+
+impl Drop for CountingResetGuard {
+    fn drop(&mut self) {
+        COUNTING_THREAD.store(0, Ordering::SeqCst);
+    }
+}
+
 fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let _lock = ZERO_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ALLOC_COUNT.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    let _reset = CountingResetGuard;
+    COUNTING_THREAD.store(current_thread_tag(), Ordering::SeqCst);
     let out = f();
-    COUNTING.store(false, Ordering::SeqCst);
+    COUNTING_THREAD.store(0, Ordering::SeqCst);
     let count = ALLOC_COUNT.load(Ordering::SeqCst);
     (out, count)
 }
@@ -98,7 +126,6 @@ fn build_hot_path_state() -> (GameState, CardId, CardId, CardId, CardId) {
 
 #[test]
 fn noop_sink_erases_event_allocations_on_hot_path() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Pure engine stepping from EndPlayPhase through Discard -> End -> next seat
     //    Prepare -> Judge -> Draw -> PlayPhase (without building PlayPhase prompt)
     //    Wait: step_until_decision builds a Prompt at the very end when returning
@@ -270,7 +297,6 @@ fn noop_sink_erases_event_allocations_on_hot_path() {
 
 #[test]
 fn noop_sink_erases_event_allocations_on_request_card_apply_action() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Regression guardrail: `apply_action` on `RequestCard` (`RespondKind::Use` for both
     // `Jink` and `Collateral` `Slash` with `target_seat = Some(...)`) must perform strictly
     // 0 heap allocations under `NoopSink` (catching any eager `Vec` constructed outside
@@ -376,8 +402,6 @@ fn noop_sink_erases_event_allocations_on_request_card_apply_action() {
 
 #[test]
 fn noop_sink_erases_event_allocations_with_all_general_skills_enabled() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
     // 1. All 8 seats assigned real generals across Wei/Shu/Wu/Qun with `general_skills_enabled_mask == 0xFF`.
     //    Verify strictly 0 heap allocations on:
     //    (a) `apply_action(UseCard)` with general conversion skill (界关羽【武圣】),
@@ -695,7 +719,6 @@ fn drive_turn<S: sgs_core::EventSink>(
 
 #[test]
 fn decision_validate_and_choose_zone_pick_are_zero_alloc() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Public-seam zero-allocation guardrail for the unified `Decision` seam:
     // 1. `ChooseZoneCard` (`Dismantlement`) across Hand / Equip / Judge zones:
     //    `validate_action` and `apply_action` (consuming `ValidatedPick`) must allocate 0 times.
@@ -823,7 +846,6 @@ fn decision_validate_and_choose_zone_pick_are_zero_alloc() {
 
 #[test]
 fn skill_action_qiaobian_validated_pick_and_decision_validation_are_zero_alloc() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Public-seam TDD guardrail for #48 (`Frame::SkillAction` migrated onto `Decision` + `ValidatedPick`):
     // Seat(0) = Zhang He (`Qiaobian`) with Indulgence already in Seat(0)'s JudgeZone;
     // Seat(1) has [0: Indulgence (unmovable!), 1: SupplyShortage (movable to Seat(0)!)] + Chitu equip.

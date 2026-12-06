@@ -30,20 +30,18 @@ pub(crate) fn trigger_condition_met(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
 ) -> bool {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Guanxing, Timing::PhasePrepareStart) => {
-            subject_phase_frame(state, subject_frame_idx)
+            subject_phase_frame(state, ctx.subject_frame_idx)
                 .is_some_and(|p| p.seat == seat && p.phase == Phase::Prepare)
                 && (!state.zones.draw_pile.is_empty() || !state.zones.discard_pile.is_empty())
         }
         (SkillId::Jizhi, Timing::CardUsing) => {
-            is_normal_trick_use_by(state, subject_frame_idx, seat)
+            is_normal_trick_use_by(state, ctx.subject_frame_idx, seat)
         }
-        (SkillId::Niepan, Timing::Dying) => subject_dying_frame(state, subject_frame_idx)
+        (SkillId::Niepan, Timing::Dying) => subject_dying_frame(state, ctx.subject_frame_idx)
             .is_some_and(|d| d.dying_seat == seat && state.players[seat.index()].hp <= 0),
         _ => false,
     }
@@ -53,12 +51,10 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     state: &mut GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    _subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
     sink: &mut S,
 ) {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Guanxing, Timing::PhasePrepareStart) => {
             guanxing_execute_trigger(state, seat, sink)
         }

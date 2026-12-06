@@ -666,3 +666,124 @@ fn validate_action_and_legal_actions_enforce_live_decision_truth_on_guanxing_and
         "detached synthetic Prompt must yield empty legal_actions"
     );
 }
+
+#[test]
+fn out_of_range_card_id_in_use_card_and_active_skill_returns_err_without_panicking() {
+    use sgs_core::{
+        ActionError, CARD_COUNT, CardKind, CardSpec, GeneralId, Phase, ScenarioBuilder, SkillId,
+        Suit, validate_action,
+    };
+
+    let oob_card = CardId(CARD_COUNT as u8);
+
+    // 1. PlayPhase: Guan Yu (`Wusheng` conversion) + physical `UseCard` + `UseActiveSkill`
+    let mut wusheng_runner = ScenarioBuilder::new(55601)
+        .seat_general(Seat(0), GeneralId(9)) // 界关羽 (Wusheng)
+        .seat_general(Seat(1), GeneralId(4)) // 界甄姬 (Qingguo)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::with_suit(CardKind::Jink, Suit::Heart)])
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let play_prompt = wusheng_runner.expect_prompt(Seat(0));
+    assert!(matches!(play_prompt.kind, PromptKind::PlayPhase { .. }));
+
+    // 1a. Conversion Action::UseCard with out-of-range CardId
+    let oob_conv_use_card = Action::UseCard {
+        cards: vec![oob_card],
+        targets: vec![Seat(1)],
+        as_card: Some(CardKind::Slash),
+        recast: false,
+        skill_id: Some(SkillId::Wusheng),
+    };
+    assert!(matches!(
+        validate_action(wusheng_runner.state(), &play_prompt, &oob_conv_use_card),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+    let mut state_clone = *wusheng_runner.state();
+    assert!(matches!(
+        apply_action(&mut state_clone, oob_conv_use_card, &mut NoopSink),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+
+    // 1b. Conversion Action::UseActiveSkill with out-of-range CardId
+    let oob_conv_active_skill = Action::UseActiveSkill {
+        skill_id: SkillId::Wusheng,
+        cards: vec![oob_card],
+        targets: vec![Seat(1)],
+        option: None,
+    };
+    assert!(matches!(
+        validate_action(wusheng_runner.state(), &play_prompt, &oob_conv_active_skill),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+    let mut state_clone = *wusheng_runner.state();
+    assert!(matches!(
+        apply_action(&mut state_clone, oob_conv_active_skill, &mut NoopSink),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+
+    // 1c. Physical Action::UseCard with out-of-range CardId
+    let oob_phys_use_card = Action::UseCard {
+        cards: vec![oob_card],
+        targets: vec![Seat(1)],
+        as_card: None,
+        recast: false,
+        skill_id: None,
+    };
+    assert!(matches!(
+        validate_action(wusheng_runner.state(), &play_prompt, &oob_phys_use_card),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+    let mut state_clone = *wusheng_runner.state();
+    assert!(matches!(
+        apply_action(&mut state_clone, oob_phys_use_card, &mut NoopSink),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+
+    // 2. Non-conversion active skill (Liu Bei `Rende`) with out-of-range CardId
+    let mut rende_runner = ScenarioBuilder::new(55602)
+        .seat_general(Seat(0), GeneralId(8)) // 界刘备 (Rende)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let rende_prompt = rende_runner.expect_prompt(Seat(0));
+    let oob_rende = Action::UseActiveSkill {
+        skill_id: SkillId::Rende,
+        cards: vec![oob_card],
+        targets: vec![Seat(1)],
+        option: None,
+    };
+    assert!(matches!(
+        validate_action(rende_runner.state(), &rende_prompt, &oob_rende),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+
+    // 3. Response conversion (Zhen Ji `Qingguo`) with out-of-range CardId
+    let red_jink = wusheng_runner.state().zones.hand(Seat(0))[0];
+    wusheng_runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![red_jink],
+            targets: vec![Seat(1)],
+            as_card: Some(CardKind::Slash),
+            recast: false,
+            skill_id: Some(SkillId::Wusheng),
+        },
+    );
+    let resp_prompt = wusheng_runner.expect_prompt(Seat(1));
+    assert!(matches!(resp_prompt.kind, PromptKind::RespondCard { .. }));
+    let oob_qingguo = Action::SubmitResponse {
+        cards: vec![oob_card],
+        as_card: Some(CardKind::Jink),
+        skill_id: Some(SkillId::Qingguo),
+    };
+    assert!(matches!(
+        validate_action(wusheng_runner.state(), &resp_prompt, &oob_qingguo),
+        Err(ActionError::InvalidCardSelection(_))
+    ));
+}

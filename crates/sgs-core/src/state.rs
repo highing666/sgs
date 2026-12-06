@@ -796,9 +796,8 @@ pub struct TriggerWindowFrame {
     pub subject_frame_idx: Option<u8>,
 }
 
-pub const EQUIP_SLOT_ALL_MASK: u8 = 0b1111;
-pub const EQUIP_SLOT_HORSES_MASK: u8 =
-    (1 << EquipSlot::OffensiveHorse.index()) | (1 << EquipSlot::DefensiveHorse.index());
+pub const EQUIP_SLOT_ALL_MASK: u8 = crate::types::EquipSlotMask::ALL.bits();
+pub const EQUIP_SLOT_HORSES_MASK: u8 = crate::types::EquipSlotMask::HORSES.bits();
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum ChooseZoneStage {

@@ -85,12 +85,10 @@ pub(crate) fn trigger_condition_met(
     state: &GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
 ) -> bool {
-    match (skill_id, timing) {
-        (SkillId::Liyu, Timing::DamageDealt) => subject_damage_frame(state, subject_frame_idx)
+    match (skill_id, ctx.timing) {
+        (SkillId::Liyu, Timing::DamageDealt) => subject_damage_frame(state, ctx.subject_frame_idx)
             .is_some_and(|dmg| {
                 !dmg.prevented
                     && dmg.amount > 0
@@ -107,14 +105,16 @@ pub(crate) fn trigger_condition_met(
                         MoveReason::Obtain,
                     )
             }),
-        (SkillId::Biyue, Timing::PhaseEndStart) => subject_phase_frame(state, subject_frame_idx)
-            .is_some_and(|pf| pf.seat == seat && pf.phase == Phase::End),
+        (SkillId::Biyue, Timing::PhaseEndStart) => {
+            subject_phase_frame(state, ctx.subject_frame_idx)
+                .is_some_and(|pf| pf.seat == seat && pf.phase == Phase::End)
+        }
         (SkillId::Leiji, Timing::CardUsing | Timing::CardResponded) => {
-            subject_basic_effect_frame(state, subject_frame_idx)
+            subject_basic_effect_frame(state, ctx.subject_frame_idx)
                 .is_some_and(|bef| bef.actor == seat && bef.card_play.kind == CardKind::Jink)
         }
         (SkillId::Guidao, Timing::JudgeRetrial) => {
-            subject_judge_frame(state, subject_frame_idx).is_some()
+            subject_judge_frame(state, ctx.subject_frame_idx).is_some()
                 && can_seat_retrial(state, seat)
                 && has_eligible_retrial_card(state, seat, true, true)
         }
@@ -126,14 +126,12 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
     state: &mut GameState,
     seat: Seat,
     skill_id: SkillId,
-    timing: Timing,
-    _move_batch_idx: Option<u8>,
-    subject_frame_idx: Option<u8>,
+    ctx: crate::engine::triggers::TriggerCtx,
     sink: &mut S,
 ) {
-    match (skill_id, timing) {
+    match (skill_id, ctx.timing) {
         (SkillId::Liyu, Timing::DamageDealt) => {
-            liyu_execute_trigger(state, seat, subject_frame_idx);
+            liyu_execute_trigger(state, seat, ctx.subject_frame_idx);
         }
         (SkillId::Biyue, Timing::PhaseEndStart) => {
             let draw_count = if state.zones.hand(seat).is_empty() {

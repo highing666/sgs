@@ -15,12 +15,12 @@ use crate::protocol::{
 };
 use crate::skills::{SkillId, Timing};
 use crate::state::{
-    AxeStage, BladeStage, ChooseZoneStage, DoubleSwordsStage, DraftStage, EQUIP_SLOT_ALL_MASK,
-    Frame, GameState, LordChainStage, SingleTrickStage, TriggerStage,
+    AxeStage, BladeStage, ChooseZoneStage, DoubleSwordsStage, DraftStage, Frame, GameState,
+    LordChainStage, SingleTrickStage, TriggerStage,
 };
 use crate::types::{
-    CARD_COUNT, CardColor, CardId, CardKind, CardMask, EquipSlot, FixedVec, GeneralId,
-    HiddenHandSlot, JudgeCard, MatchStatus, Phase, PromptId, SEAT_COUNT, Seat, Zone,
+    CARD_COUNT, CardColor, CardId, CardKind, CardMask, EquipSlot, EquipSlotMask, FixedVec,
+    GeneralId, HiddenHandSlot, JudgeCard, MatchStatus, Phase, PromptId, SEAT_COUNT, Seat, Zone,
 };
 use crate::view::resolve_blind_hand_slot;
 
@@ -36,7 +36,10 @@ pub(crate) enum CardPool {
     Hand(Seat),
     /// O(1) full `Hand(seat)` + `EquipmentZone(seat, slot)` for slots in `equip_slot_mask`.
     /// Iterates hand first, then `EquipSlot::ALL` filtered by `equip_slot_mask`.
-    HandAndEquip { seat: Seat, equip_slot_mask: u8 },
+    HandAndEquip {
+        seat: Seat,
+        equip_slot_mask: EquipSlotMask,
+    },
     /// `CardMask`-backed filtered subset of `Hand(seat)` (and optionally `EquipmentZone(seat, *)`).
     /// O(1) membership and count via `CardMask`; iterates in hand-then-`EquipSlot::ALL` order.
     MaskedSeat {
@@ -60,13 +63,13 @@ impl CardPool {
     pub(crate) const fn hand_and_equip(seat: Seat) -> Self {
         Self::HandAndEquip {
             seat,
-            equip_slot_mask: EQUIP_SLOT_ALL_MASK,
+            equip_slot_mask: EquipSlotMask::ALL,
         }
     }
 
-    /// Full `Hand(seat)` plus `EquipmentZone(seat, slot)` filtered by a 4-bit `equip_slot_mask`.
+    /// Full `Hand(seat)` plus `EquipmentZone(seat, slot)` filtered by `equip_slot_mask`.
     #[inline]
-    pub(crate) const fn hand_and_equip_mask(seat: Seat, equip_slot_mask: u8) -> Self {
+    pub(crate) const fn hand_and_equip_mask(seat: Seat, equip_slot_mask: EquipSlotMask) -> Self {
         Self::HandAndEquip {
             seat,
             equip_slot_mask,
@@ -163,9 +166,7 @@ impl CardPool {
                 equip_slot_mask,
             } => match state.zones.zone_of(card_id) {
                 Zone::Hand(s) => s == seat,
-                Zone::EquipmentZone(s, slot) => {
-                    s == seat && (equip_slot_mask & (1 << slot.index())) != 0
-                }
+                Zone::EquipmentZone(s, slot) => s == seat && equip_slot_mask.contains(slot),
                 _ => false,
             },
             Self::MaskedSeat { mask, .. } => mask.contains(card_id),
@@ -184,9 +185,7 @@ impl CardPool {
             } => {
                 let mut count = state.zones.hand(seat).len();
                 for slot in EquipSlot::ALL {
-                    if (equip_slot_mask & (1 << slot.index())) != 0
-                        && state.zones.equip(seat, slot).is_some()
-                    {
+                    if equip_slot_mask.contains(slot) && state.zones.equip(seat, slot).is_some() {
                         count += 1;
                     }
                 }
@@ -213,7 +212,7 @@ impl CardPool {
                     f(c);
                 }
                 for slot in EquipSlot::ALL {
-                    if (equip_slot_mask & (1 << slot.index())) != 0
+                    if equip_slot_mask.contains(slot)
                         && let Some(c) = state.zones.equip(seat, slot)
                     {
                         f(c);
@@ -343,7 +342,7 @@ pub(crate) enum Decision {
         allow_hand: bool,
         allow_equip: bool,
         allow_judge: bool,
-        equip_slot_mask: u8,
+        equip_slot_mask: EquipSlotMask,
         judge_cards: FixedVec<JudgeCard, 4>,
         reason: ChooseZoneReason,
     },
@@ -484,7 +483,7 @@ impl Decision {
             allow_hand: false,
             allow_equip: false,
             allow_judge: false,
-            equip_slot_mask: 0,
+            equip_slot_mask: EquipSlotMask::EMPTY,
             judge_cards: FixedVec::new(),
             reason,
         }
@@ -499,7 +498,7 @@ impl Decision {
     }
 
     #[inline]
-    pub(crate) const fn with_equip_mask(mut self, allow: bool, mask: u8) -> Self {
+    pub(crate) const fn with_equip_mask(mut self, allow: bool, mask: EquipSlotMask) -> Self {
         if let Self::ChooseZoneCard {
             allow_equip,
             equip_slot_mask,
@@ -507,14 +506,14 @@ impl Decision {
         } = &mut self
         {
             *allow_equip = allow;
-            *equip_slot_mask = if allow { mask } else { 0 };
+            *equip_slot_mask = if allow { mask } else { EquipSlotMask::EMPTY };
         }
         self
     }
 
     /// Populate eligible equipment slots from `mask`, setting `allow_equip` true iff at least
     /// one masked slot is currently occupied on `target`.
-    pub(crate) fn with_filtered_equips(mut self, state: &GameState, mask: u8) -> Self {
+    pub(crate) fn with_filtered_equips(mut self, state: &GameState, mask: EquipSlotMask) -> Self {
         if let Self::ChooseZoneCard {
             target,
             allow_equip,
@@ -522,11 +521,12 @@ impl Decision {
             ..
         } = &mut self
         {
-            let has_any = EquipSlot::ALL.iter().any(|&slot| {
-                (mask & (1 << slot.index())) != 0 && state.zones.equip(*target, slot).is_some()
-            });
+            let has_any = !mask.is_empty()
+                && EquipSlot::ALL
+                    .iter()
+                    .any(|&slot| mask.contains(slot) && state.zones.equip(*target, slot).is_some());
             *allow_equip = has_any;
-            *equip_slot_mask = if has_any { mask } else { 0 };
+            *equip_slot_mask = if has_any { mask } else { EquipSlotMask::EMPTY };
         }
         self
     }
@@ -778,7 +778,7 @@ impl Decision {
                 let equips = if allow_equip {
                     EquipSlot::ALL
                         .iter()
-                        .filter(|slot| (equip_slot_mask & (1 << slot.index())) != 0)
+                        .filter(|&&slot| equip_slot_mask.contains(slot))
                         .filter_map(|&slot| {
                             state.zones.equip(target, slot).map(CardView::from_card_id)
                         })
@@ -999,7 +999,7 @@ impl Decision {
                                 "equip slot {slot:?} is empty"
                             )));
                         };
-                        if (equip_slot_mask & (1 << slot.index())) == 0 {
+                        if !equip_slot_mask.contains(slot) {
                             return Err(ActionError::InvalidZonePick(format!(
                                 "equip slot {slot:?} is not eligible for this pick"
                             )));
@@ -1297,7 +1297,7 @@ impl Decision {
                 }
                 if allow_equip {
                     for slot in EquipSlot::ALL {
-                        if (equip_slot_mask & (1 << slot.index())) != 0
+                        if equip_slot_mask.contains(slot)
                             && state.zones.equip(target, slot).is_some()
                         {
                             out.push(Action::PickZoneCard {
@@ -1540,15 +1540,8 @@ pub(crate) fn validate(state: &GameState, action: &Action) -> Result<ValidatedPi
     if state.status == MatchStatus::Finished {
         return Err(ActionError::MatchAlreadyFinished);
     }
-    if !state.pending.is_active() {
-        return Err(ActionError::NoActivePrompt);
-    }
-    let seat = state.pending.seat;
-    let Some(top) = state.stack.last() else {
-        return Err(ActionError::NoActivePrompt);
-    };
-    let decision = frame_decision(state, seat, &top.frame).ok_or(ActionError::NoActivePrompt)?;
-    decision.validate_action(state, seat, action)
+    let active = inspect(state).ok_or(ActionError::NoActivePrompt)?;
+    active.decision.validate_action(state, active.seat, action)
 }
 
 /// Enumerate bounded deterministic legal `Action`s for the active `Decision`.
@@ -1600,7 +1593,7 @@ fn frame_decision(state: &GameState, seat: Seat, frame: &Frame) -> Option<Decisi
         Frame::ChooseZoneCard(f) if f.stage == ChooseZoneStage::Prompt => Some(
             Decision::choose_zone_card(f.target, f.reason)
                 .with_hand(f.allow_hand)
-                .with_equip_mask(f.allow_equip, f.equip_slot_mask)
+                .with_equip_mask(f.allow_equip, EquipSlotMask::from_bits(f.equip_slot_mask))
                 .with_all_judge(state, f.allow_judge),
         ),
         Frame::Dying(f) => {
@@ -1713,7 +1706,7 @@ fn frame_decision(state: &GameState, seat: Seat, frame: &Frame) -> Option<Decisi
             AxeStage::SelectDiscard => {
                 let pool = CardPool::hand_and_equip_mask(
                     f.user,
-                    EQUIP_SLOT_ALL_MASK & !(1 << EquipSlot::Weapon.index()),
+                    EquipSlotMask::ALL.without(EquipSlot::Weapon),
                 );
                 let is_combinatorial = pool.len(state) >= 6;
                 Decision::select_cards(pool, 2, 2, crate::protocol::SelectCardsReason::AxeForceHit)

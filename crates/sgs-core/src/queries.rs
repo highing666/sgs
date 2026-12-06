@@ -203,7 +203,7 @@ pub(crate) struct ZoneFilter {
     pub allow_hand: bool,
     pub allow_equip: bool,
     pub allow_judge: bool,
-    pub equip_slot_mask: u8,
+    pub equip_slot_mask: crate::types::EquipSlotMask,
 }
 
 impl ZoneFilter {
@@ -211,21 +211,21 @@ impl ZoneFilter {
         allow_hand: true,
         allow_equip: true,
         allow_judge: true,
-        equip_slot_mask: crate::state::EQUIP_SLOT_ALL_MASK,
+        equip_slot_mask: crate::types::EquipSlotMask::ALL,
     };
 
     pub(crate) const HAND_AND_EQUIP: Self = Self {
         allow_hand: true,
         allow_equip: true,
         allow_judge: false,
-        equip_slot_mask: crate::state::EQUIP_SLOT_ALL_MASK,
+        equip_slot_mask: crate::types::EquipSlotMask::ALL,
     };
 
     pub(crate) const HORSES: Self = Self {
         allow_hand: false,
         allow_equip: true,
         allow_judge: false,
-        equip_slot_mask: crate::state::EQUIP_SLOT_HORSES_MASK,
+        equip_slot_mask: crate::types::EquipSlotMask::HORSES,
     };
 }
 
@@ -236,16 +236,16 @@ pub(crate) fn effective_pickable_equip_mask(
     state: &GameState,
     chooser: Seat,
     target: Seat,
-    equip_slot_mask: u8,
+    equip_slot_mask: crate::types::EquipSlotMask,
     move_reason: MoveReason,
-) -> u8 {
+) -> crate::types::EquipSlotMask {
     let mut mask = equip_slot_mask;
     if move_reason == MoveReason::Discard && chooser != target {
         for slot in EquipSlot::ALL {
             if crate::engine::skills::equip_protected_from_other_discard(
                 state, chooser, target, slot,
             ) {
-                mask &= !(1u8 << slot.index());
+                mask.remove(slot);
             }
         }
     }
@@ -275,9 +275,11 @@ pub(crate) fn seat_has_pickable_card(
             zone_filter.equip_slot_mask,
             move_reason,
         );
-        if EquipSlot::ALL.iter().any(|&slot| {
-            (mask & (1u8 << slot.index())) != 0 && state.zones.equip(target, slot).is_some()
-        }) {
+        if !mask.is_empty()
+            && EquipSlot::ALL
+                .iter()
+                .any(|&slot| mask.contains(slot) && state.zones.equip(target, slot).is_some())
+        {
             return true;
         }
     }

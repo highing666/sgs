@@ -73,23 +73,21 @@ pub(crate) fn pinned_draw_pile_cards(
     viewer: ViewerScope,
 ) -> FixedVec<CardId, 8> {
     let mut out = FixedVec::new();
-    let Some((owner, pool)) = state
-        .stack
-        .iter()
-        .rev()
-        .find_map(|entry| match entry.frame {
+    let Some((owner, pool)) = state.stack.iter().rev().find_map(|entry| {
+        if entry.interrupted {
+            return None;
+        }
+        match entry.frame {
             Frame::SkillAction(SkillActionFrame {
                 owner,
                 state: SkillActionState::ShuStrategy(ShuStrategySkillState::Guanxing { pool }),
             }) => Some((owner, pool)),
             _ => None,
-        })
-    else {
+        }
+    }) else {
         return out;
     };
-    let visible = state.status == MatchStatus::Finished
-        || (viewer == ViewerScope::Seat(owner) && state.players[owner.index()].alive);
-    if !visible {
+    if !can_see_private_piles(state, viewer, owner) {
         return out;
     }
     let top_len = pool.len().min(state.zones.draw_pile.len());

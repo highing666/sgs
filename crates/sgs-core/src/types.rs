@@ -447,6 +447,58 @@ impl EquipSlot {
     }
 }
 
+/// Compact 4-bit mask for tracking subsets of `EquipSlot`s.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct EquipSlotMask(u8);
+
+impl EquipSlotMask {
+    pub(crate) const EMPTY: Self = Self(0);
+    pub(crate) const ALL: Self = Self(0b1111);
+    pub(crate) const HORSES: Self = Self(
+        Self::from_slot(EquipSlot::OffensiveHorse).0 | Self::from_slot(EquipSlot::DefensiveHorse).0,
+    );
+
+    #[inline]
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    #[inline]
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_slot(slot: EquipSlot) -> Self {
+        Self(1u8 << slot.index())
+    }
+
+    #[inline]
+    pub(crate) const fn contains(self, slot: EquipSlot) -> bool {
+        (self.0 & Self::from_slot(slot).0) != 0
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, slot: EquipSlot) {
+        self.0 |= Self::from_slot(slot).0;
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, slot: EquipSlot) {
+        self.0 &= !Self::from_slot(slot).0;
+    }
+
+    #[inline]
+    pub(crate) const fn without(self, slot: EquipSlot) -> Self {
+        Self(self.0 & !Self::from_slot(slot).0)
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// All card names in the 160-card OL Classic Junzheng deck.
 #[derive(
     Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
