@@ -5,6 +5,7 @@ use rand_core::RngCore;
 use crate::deck::card_def;
 use crate::protocol::ViewerScope;
 use crate::rng::gen_range_u64;
+use crate::skills::SkillId;
 use crate::state::{Frame, GameState};
 use crate::types::{CardColor, CardId, CardKind, FixedVec, Role, SEAT_COUNT, Seat, Zone};
 use crate::visibility;
@@ -172,13 +173,16 @@ fn swap_remove_fixed<const N: usize>(vec: &mut FixedVec<CardId, N>, index: usize
 
 /// Construct a self-consistent determinized world for SO-ISMCTS from `viewer`'s perspective:
 /// - Fixes all public zones, known roles (Lord, self, dead, revealed, or `Finished`),
-///   `viewer`'s own hand (when alive), and any visible `SpecialPile`.
-/// - Redistributes all unknown physical cards (other seats' hands + `DrawPile` + hidden
-///   `SpecialPile`s) using `neg_weights` and `sim_rng`, preserving exact zone counts and
+///   `viewer`'s own hand (when alive), any visible `SpecialPile`, and prompt-revealed top
+///   `DrawPile` cards visible to `viewer` (active `Guanxing` owned by `viewer`).
+/// - Redistributes all unknown physical cards (other seats' hands + non-pinned `DrawPile` +
+///   hidden `SpecialPile`s) using `neg_weights` and `sim_rng`, preserving exact zone counts and
 ///   160-card conservation.
 /// - Assigns `sampled_roles` to seats whose `Role` is hidden from `viewer`.
 /// - Reseeds the embedded `GameRng` from `sim_rng` so simulated future draws cannot peek at truth.
-/// - Rebuilds `pending_blind_map` if an active `ChooseZoneCard` targets a redistributed hand.
+/// - Rebuilds `pending_blind_map` if an active `ChooseZoneCard` targets a redistributed hand,
+///   remaps hidden in-hand `Pindian` choices, and refreshes hidden `Guanxing` pools to match the
+///   newly sampled top of `DrawPile`.
 ///
 /// Guarantees:
 /// 1. `project_view(&det, ViewerScope::Seat(viewer)) == project_view(state, ViewerScope::Seat(viewer))`
@@ -202,10 +206,13 @@ pub fn determinize(
     }
 
     // 2. Atomically gather and redistribute all unknown cards through `CardZones`
-    //    (preserving exact zone counts, arbitrary `SpecialPileKind`s, and 160-card conservation).
+    //    (preserving exact zone counts, arbitrary `SpecialPileKind`s, prompt-revealed top
+    //    `DrawPile` cards visible to `viewer`, and 160-card conservation).
+    let pinned_draw_pile = visibility::pinned_draw_pile_cards(state, scope);
     let hidden_hand_counts = out.zones.resample_hidden_zones(
         |seat| visibility::can_see_hand(state, scope, seat),
         |owner, kind| visibility::can_see_special_pile(state, scope, owner, kind),
+        pinned_draw_pile.as_slice(),
         |pool, seat, rng| {
             let chosen_idx =
                 sample_weighted_index(pool.as_slice(), &neg_weights.seats[seat.index()], rng);
@@ -228,32 +235,45 @@ pub fn determinize(
         );
     }
 
-    // 4. Remap any hidden in-hand Pindian card choices whose owning hand was redistributed
-    //    so rollouts neither leak the true card rank nor reference a card now in another zone.
+    // 4. Remap any hidden in-hand Pindian card choices whose owning hand was redistributed,
+    //    and refresh hidden Guanxing pools when `viewer` cannot see the revealed top DrawPile cards,
+    //    so rollouts neither leak true cards nor reference cards now in another zone.
     for entry in out.stack.iter_mut() {
-        if let Frame::Pindian(pf) = &mut entry.frame {
-            if let Some(orig_init) = pf.initiator_card
-                && state.zones.zone_of(orig_init) == Zone::Hand(pf.initiator)
-                && !visibility::can_see_hand(state, scope, pf.initiator)
-            {
-                let hand = out.zones.hand(pf.initiator);
-                pf.initiator_card = if hand.is_empty() {
-                    None
-                } else {
-                    Some(hand[gen_range_u64(sim_rng, hand.len())])
-                };
+        match &mut entry.frame {
+            Frame::Pindian(pf) => {
+                if let Some(orig_init) = pf.initiator_card
+                    && state.zones.zone_of(orig_init) == Zone::Hand(pf.initiator)
+                    && !visibility::can_see_hand(state, scope, pf.initiator)
+                {
+                    let hand = out.zones.hand(pf.initiator);
+                    pf.initiator_card = if hand.is_empty() {
+                        None
+                    } else {
+                        Some(hand[gen_range_u64(sim_rng, hand.len())])
+                    };
+                }
+                if let Some(orig_tgt) = pf.target_card
+                    && state.zones.zone_of(orig_tgt) == Zone::Hand(pf.target)
+                    && !visibility::can_see_hand(state, scope, pf.target)
+                {
+                    let hand = out.zones.hand(pf.target);
+                    pf.target_card = if hand.is_empty() {
+                        None
+                    } else {
+                        Some(hand[gen_range_u64(sim_rng, hand.len())])
+                    };
+                }
             }
-            if let Some(orig_tgt) = pf.target_card
-                && state.zones.zone_of(orig_tgt) == Zone::Hand(pf.target)
-                && !visibility::can_see_hand(state, scope, pf.target)
+            Frame::SkillAction(sf)
+                if sf.skill_id == SkillId::Guanxing && pinned_draw_pile.is_empty() =>
             {
-                let hand = out.zones.hand(pf.target);
-                pf.target_card = if hand.is_empty() {
-                    None
-                } else {
-                    Some(hand[gen_range_u64(sim_rng, hand.len())])
-                };
+                let keep = sf.pool.len().min(out.zones.draw_pile.len());
+                sf.pool.clear();
+                for &c in &out.zones.draw_pile.as_slice()[..keep] {
+                    let _ = sf.pool.try_push(c);
+                }
             }
+            _ => {}
         }
     }
 

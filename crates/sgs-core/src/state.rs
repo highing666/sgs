@@ -403,12 +403,14 @@ impl CardZones {
     }
 
     /// Atomically gather all hidden cards (unknown hands, hidden `SpecialPile`s of any kind,
-    /// and `DrawPile`), redistribute them while preserving exact zone counts and the 160-card
-    /// `card_zone` bijection, and return the count of redistributed hand cards per seat.
+    /// and non-pinned `DrawPile` cards), redistribute them while keeping `pinned_draw_pile` fixed
+    /// at the top of `DrawPile` and preserving exact zone counts and the 160-card `card_zone`
+    /// bijection, and return the count of redistributed hand cards per seat.
     pub(crate) fn resample_hidden_zones<R, FK, FS, FP>(
         &mut self,
         is_hand_known: FK,
         is_special_visible: FS,
+        pinned_draw_pile: &[CardId],
         mut pick_hand_card: FP,
         rng: &mut R,
     ) -> [usize; SEAT_COUNT as usize]
@@ -447,8 +449,21 @@ impl CardZones {
         }
         self.special_pile_cards = kept_special;
 
+        let mut pinned_mask = CardMask::EMPTY;
+        let mut pinned: FixedVec<CardId, 8> = FixedVec::new();
+        for &c in pinned_draw_pile {
+            if self.card_zone[c.index()] == Zone::DrawPile
+                && !pinned_mask.contains(c)
+                && pinned.try_push(c)
+            {
+                pinned_mask.insert(c);
+            }
+        }
+
         for &c in self.draw_pile.iter() {
-            pool.push(c);
+            if !pinned_mask.contains(c) {
+                pool.push(c);
+            }
         }
         self.draw_pile.clear();
 
@@ -475,6 +490,10 @@ impl CardZones {
             self.card_zone[card.index()] = Zone::SpecialPile(seat, kind);
         }
 
+        for &card in pinned.iter() {
+            self.draw_pile.push(card);
+            self.card_zone[card.index()] = Zone::DrawPile;
+        }
         while let Some(card) = pool.pop() {
             self.draw_pile.push(card);
             self.card_zone[card.index()] = Zone::DrawPile;

@@ -487,13 +487,8 @@ pub fn verify_zero_leakage(state: &GameState) -> Result<(), LeakError> {
                     }
                 }
                 PromptKind::GuanxingArrange { cards } => {
-                    // Guanxing reveals top DrawPile cards exclusively to `prompt.seat` (checked in step 2).
                     for c in cards {
-                        if !matches!(
-                            state.zones.zone_of(c.id),
-                            crate::Zone::DrawPile | crate::Zone::ProcessingZone
-                        ) && !visibility::can_see_card(state, scope, c.id)
-                        {
+                        if !visibility::can_see_card(state, scope, c.id) {
                             return Err(LeakError::HiddenHandCardLeaked {
                                 viewer: scope,
                                 card_id: c.id,
