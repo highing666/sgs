@@ -4,11 +4,11 @@ use std::path::Path;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
-use sgs_ai::{AiPreset, choose_action};
+use sgs_ai::{AiPreset, AiSeat, SearchBudget};
 use sgs_core::{
     GameState, MatchConfig, MatchStatus, RecordingSink, Replay, ReplayRecorder, SEAT_COUNT, Seat,
-    SpecialPileKind, StepOutcome, ViewEvent, ViewerScope, Zone, apply_action, project_events,
-    project_view, step_until_decision, verify_zero_leakage_with_events,
+    SeatDeterminizer, SpecialPileKind, StepOutcome, ViewEvent, ViewerScope, Zone, apply_action,
+    project_events, project_view, step_until_decision, verify_zero_leakage_with_events,
 };
 use sgs_server::protocol::{
     ApiErrorResponse, ReplayErrorCode, ReplayFrameResponse, ReplayFrameView, ReplayLoadRequest,
@@ -18,21 +18,50 @@ use sgs_server::{ServerConfig, build_router};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-/// Deterministically play a full 8-player Heuristic AI match in memory and produce a valid `Replay`.
+/// Deterministically play a full 8-player stateful `AiSeat` match in memory and produce a valid `Replay`.
 fn generate_valid_replay(seed: u64) -> Replay {
     let config = MatchConfig::standard_eight_player();
     let mut state = GameState::new_match(config, seed);
     let mut recorder = ReplayRecorder::new(config, seed, Some(50));
     let mut sink = RecordingSink::new();
+    let mut ai_seats: [AiSeat; SEAT_COUNT as usize] =
+        core::array::from_fn(|s| AiSeat::new(Seat(s as u8), AiPreset::Fast));
+    let budget = SearchBudget::default_for_preset(AiPreset::Fast);
+
+    let feed_events = |state: &GameState,
+                       sink: &mut RecordingSink,
+                       ai_seats: &mut [AiSeat; SEAT_COUNT as usize]| {
+        let raw = sink.events();
+        if !raw.is_empty() {
+            for s in 0..SEAT_COUNT {
+                let projected = project_events(state, ViewerScope::Seat(Seat(s)), raw);
+                for ev in &projected {
+                    ai_seats[usize::from(s)].observe(ev);
+                }
+            }
+            sink.clear();
+        }
+    };
 
     let result = loop {
         match step_until_decision(&mut state, &mut sink) {
-            StepOutcome::Finished(res) => break res,
+            StepOutcome::Finished(res) => {
+                feed_events(&state, &mut sink, &mut ai_seats);
+                break res;
+            }
             StepOutcome::NeedDecision(prompt) => {
+                feed_events(&state, &mut sink, &mut ai_seats);
                 let view = project_view(&state, ViewerScope::Seat(prompt.seat));
+                let determinizer = SeatDeterminizer::from_state(&state, prompt.seat);
                 let step_seed = seed ^ prompt.id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                let action = choose_action(&view, AiPreset::Fast, step_seed);
+                let action = ai_seats[prompt.seat.index()].decide(
+                    &view,
+                    Some(determinizer),
+                    budget,
+                    step_seed,
+                );
                 apply_action(&mut state, action.clone(), &mut sink).expect("ai action valid");
+                feed_events(&state, &mut sink, &mut ai_seats);
                 recorder.record_action(&prompt, &action, &state);
             }
         }

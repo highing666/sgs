@@ -3,10 +3,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sgs_ai::AiSeat;
+use sgs_core::SEAT_COUNT;
 use tokio::sync::mpsc;
 use tracing::{debug, error};
 
-use crate::match_session::persist_replay_to_disk;
+use crate::match_session::{AiEventSync, AiTaskSpec, persist_replay_to_disk};
 use crate::protocol::{Action, PromptId, RoomControl, ServerMessage};
 use crate::room_core::{RoomCore, RoomCoreConfig, RoomEffect};
 
@@ -20,14 +22,23 @@ pub(crate) enum WsCommand {
 
 pub(crate) type WsSender = mpsc::UnboundedSender<WsCommand>;
 
+#[derive(Default)]
+struct SeatAiRuntime {
+    generation: u64,
+    last_task_token: u64,
+    ai: Option<AiSeat>,
+}
+
 /// Thin async I/O adapter around the pure synchronous `RoomCore`.
 ///
 /// Invariant: `self.core` mutex is NEVER held across `.await`, WebSocket sends,
-/// AI computation, or filesystem persistence.
+/// AI computation, or filesystem persistence. Per-`Seat` stateful `AiSeat` instances
+/// live inside `self.ai_seats` and are driven strictly inside `tokio::task::spawn_blocking`.
 #[derive(Clone)]
 pub(crate) struct RoomHub {
     core: Arc<Mutex<RoomCore>>,
     conns: Arc<Mutex<HashMap<u64, WsSender>>>,
+    ai_seats: Arc<[Mutex<SeatAiRuntime>; SEAT_COUNT as usize]>,
     replays_dir: Arc<PathBuf>,
 }
 
@@ -48,6 +59,9 @@ impl RoomHub {
         Self {
             core: Arc::new(Mutex::new(core)),
             conns: Arc::new(Mutex::new(HashMap::new())),
+            ai_seats: Arc::new(std::array::from_fn(
+                |_| Mutex::new(SeatAiRuntime::default()),
+            )),
             replays_dir: Arc::new(replays_dir),
         }
     }
@@ -123,33 +137,75 @@ impl RoomHub {
                 }
                 RoomEffect::ScheduleAi(spec) => {
                     let hub = self.clone();
+                    let ai_seats = Arc::clone(&self.ai_seats);
                     tokio::spawn(async move {
+                        let key = spec.key();
+                        let AiTaskSpec {
+                            generation,
+                            task_token,
+                            seat,
+                            prompt_id,
+                            view,
+                            determinizer,
+                            event_sync,
+                            preset,
+                            budget,
+                            min_delay_ms,
+                            step_seed,
+                        } = *spec;
                         debug!(
-                            generation = spec.generation,
-                            task_token = spec.task_token,
-                            seat = ?spec.seat,
-                            prompt_id = ?spec.prompt_id,
-                            max_think_ms = spec.max_think_ms,
-                            "running off-mutex AI decision task"
+                            generation,
+                            task_token,
+                            seat = ?seat,
+                            prompt_id = ?prompt_id,
+                            preset = ?preset,
+                            budget = ?budget,
+                            "running off-mutex stateful AiSeat decision task"
                         );
                         let started = Instant::now();
-                        let view = spec.view.clone();
-                        let preset = spec.preset;
-                        let step_seed = spec.step_seed;
                         let chosen = match tokio::task::spawn_blocking(move || {
-                            sgs_ai::choose_action(&view, preset, step_seed)
+                            let mut runtime = ai_seats[seat.index()]
+                                .lock()
+                                .expect("ai seat mutex poisoned");
+
+                            if generation < runtime.generation
+                                || (generation == runtime.generation
+                                    && task_token <= runtime.last_task_token)
+                            {
+                                return None;
+                            }
+
+                            if generation != runtime.generation {
+                                runtime.generation = generation;
+                                runtime.last_task_token = 0;
+                                runtime.ai = None;
+                            }
+                            runtime.last_task_token = task_token;
+
+                            let ai = runtime.ai.get_or_insert_with(|| AiSeat::new(seat, preset));
+                            ai.set_preset(preset);
+                            match &event_sync {
+                                AiEventSync::Rebuild(history) => ai.rebuild_from_history(history),
+                                AiEventSync::Incremental(delta) => {
+                                    for ev in delta {
+                                        ai.observe(ev);
+                                    }
+                                }
+                            }
+                            Some(ai.decide(&view, Some(determinizer), budget, step_seed))
                         })
                         .await
                         {
-                            Ok(action) => action,
+                            Ok(Some(action)) => action,
+                            Ok(None) => return,
                             Err(err) => {
                                 error!(error = %err, "AI spawn_blocking task failed");
                                 return;
                             }
                         };
 
-                        if spec.min_delay_ms > 0 {
-                            let target = Duration::from_millis(u64::from(spec.min_delay_ms));
+                        if min_delay_ms > 0 {
+                            let target = Duration::from_millis(u64::from(min_delay_ms));
                             if let Some(remaining) = target.checked_sub(started.elapsed())
                                 && !remaining.is_zero()
                             {
@@ -161,7 +217,7 @@ impl RoomHub {
 
                         let next_effects = {
                             let mut core = hub.core.lock().expect("room core mutex poisoned");
-                            core.on_ai_action_completed(&spec, chosen)
+                            core.on_ai_action_completed(key, chosen)
                         };
                         hub.execute_effects(next_effects);
                     });
@@ -215,12 +271,12 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
-    use sgs_core::{MatchStatus, Replay};
+    use sgs_core::{MatchStatus, PromptKind, Replay};
     use tempfile::TempDir;
     use tokio::time::timeout;
 
     use super::*;
-    use crate::protocol::{MemberId, RoomPhase};
+    use crate::protocol::{AiPreset, MemberId, RoomPhase, RoomSettings};
 
     async fn recv_cmd(rx: &mut mpsc::UnboundedReceiver<WsCommand>) -> WsCommand {
         timeout(Duration::from_secs(10), rx.recv())
@@ -302,5 +358,187 @@ mod tests {
         assert_eq!(trace.result, result);
         assert_eq!(trace.total_steps, total_actions as usize);
         assert_eq!(format!("0x{:016x}", trace.final_state_hash), hash_hex);
+    }
+
+    #[tokio::test]
+    async fn room_hub_drives_stateful_ai_seat_across_mid_match_takeover_and_rematch() {
+        let tmp = TempDir::new().unwrap();
+        let hub = RoomHub::new(
+            "TEST-5678".to_owned(),
+            tmp.path().to_path_buf(),
+            Some(2026_0520),
+            Some(0),
+            None,
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let conn_id = hub.register_connection(tx);
+        hub.join_room(conn_id, "刘备".to_owned(), None);
+
+        let member_id: MemberId = match recv_cmd(&mut rx).await {
+            WsCommand::Send(ServerMessage::SessionAssigned { member_id, .. }) => member_id,
+            other => panic!("expected SessionAssigned, got {other:?}"),
+        };
+        let _ = recv_cmd(&mut rx).await; // Lobby RoomSnapshot
+
+        hub.handle_room_control(
+            conn_id,
+            true,
+            RoomControl::UpdateSettings {
+                settings: RoomSettings {
+                    ai_preset: AiPreset::Fast,
+                    ai_max_think_ms: 1500,
+                    ai_min_step_delay_ms: 0,
+                    human_turn_timeout_secs: None,
+                },
+            },
+        );
+        let _ = recv_cmd(&mut rx).await; // Updated Lobby RoomSnapshot
+
+        // Match 1: human completes draft manually, waits for a Playing prompt (while 7 AI seats
+        // run via spawn_blocking stateful AiSeats), then hands over via mid-match SetAiManaged(true).
+        hub.handle_room_control(conn_id, true, RoomControl::StartMatch);
+        let mut human_seat = None;
+        let mut took_over = false;
+        let match1_replay = loop {
+            match recv_cmd(&mut rx).await {
+                WsCommand::Send(ServerMessage::GameFrame { view, .. }) => {
+                    if human_seat.is_none() {
+                        human_seat = view.viewer_seat;
+                    }
+                    if let Some(prompt) = &view.my_prompt {
+                        match &prompt.kind {
+                            PromptKind::DraftLord { candidates }
+                            | PromptKind::DraftOther { candidates, .. } => {
+                                hub.submit_action(
+                                    conn_id,
+                                    prompt.id,
+                                    Action::PickGeneral {
+                                        general_id: candidates[0],
+                                    },
+                                );
+                            }
+                            _ if !took_over => {
+                                took_over = true;
+                                hub.handle_room_control(
+                                    conn_id,
+                                    true,
+                                    RoomControl::SetAiManaged {
+                                        member_id: member_id.clone(),
+                                        enabled: true,
+                                    },
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                WsCommand::Send(ServerMessage::ReplayReady {
+                    match_id,
+                    result,
+                    final_state_hash_hex,
+                    total_actions,
+                }) => break (match_id, result, final_state_hash_hex, total_actions),
+                WsCommand::Send(_) => {}
+                WsCommand::SendAndClose(msg) => panic!("unexpected close: {msg:?}"),
+            }
+        };
+        assert!(
+            took_over,
+            "human must reach a Playing prompt and trigger mid-match SetAiManaged(true)"
+        );
+        let human_seat = human_seat.expect("human was assigned a seat");
+
+        // Verify the taken-over seat's RoomHub AiSeat actually absorbed match history & ran in gen 1.
+        let gen1_state = {
+            let rt = hub.ai_seats[human_seat.index()]
+                .lock()
+                .expect("ai seat mutex");
+            let ai = rt
+                .ai
+                .as_ref()
+                .expect("RoomHub must instantiate stateful AiSeat for taken-over seat");
+            (rt.generation, ai.preset(), ai.observed_events())
+        };
+        assert_eq!(gen1_state.1, AiPreset::Fast);
+        assert!(
+            gen1_state.2 > 0,
+            "stateful AiSeat must have observed emit-time ViewEvents from history"
+        );
+
+        let (m1_id, m1_res, m1_hash, m1_actions) = match1_replay;
+        let m1_json = fs::read_to_string(tmp.path().join(format!("{m1_id}.json"))).unwrap();
+        let m1_trace = Replay::from_json(&m1_json)
+            .expect("valid match 1 Replay JSON")
+            .verify_and_replay()
+            .expect("match 1 bit-exact replay");
+        assert_eq!(m1_trace.result, m1_res);
+        assert_eq!(m1_trace.total_steps, m1_actions as usize);
+        assert_eq!(format!("0x{:016x}", m1_trace.final_state_hash), m1_hash);
+
+        // Rematch + change AiPreset -> Standard -> start Match 2 (new generation resets AiSeats cleanly!).
+        hub.handle_room_control(conn_id, true, RoomControl::Rematch);
+        hub.handle_room_control(
+            conn_id,
+            true,
+            RoomControl::UpdateSettings {
+                settings: RoomSettings {
+                    ai_preset: AiPreset::Standard,
+                    ai_max_think_ms: 2500,
+                    ai_min_step_delay_ms: 0,
+                    human_turn_timeout_secs: None,
+                },
+            },
+        );
+        hub.handle_room_control(conn_id, true, RoomControl::StartMatch);
+        hub.handle_room_control(
+            conn_id,
+            true,
+            RoomControl::SetAiManaged {
+                member_id,
+                enabled: true,
+            },
+        );
+
+        let match2_replay = loop {
+            match recv_cmd(&mut rx).await {
+                WsCommand::Send(ServerMessage::ReplayReady {
+                    match_id,
+                    result,
+                    final_state_hash_hex,
+                    total_actions,
+                }) => break (match_id, result, final_state_hash_hex, total_actions),
+                WsCommand::Send(_) => {}
+                WsCommand::SendAndClose(msg) => panic!("unexpected close: {msg:?}"),
+            }
+        };
+
+        let (m2_id, m2_res, m2_hash, m2_actions) = match2_replay;
+        assert_ne!(m2_id, m1_id);
+        let m2_json = fs::read_to_string(tmp.path().join(format!("{m2_id}.json"))).unwrap();
+        let m2_trace = Replay::from_json(&m2_json)
+            .expect("valid match 2 Replay JSON")
+            .verify_and_replay()
+            .expect("match 2 bit-exact replay");
+        assert_eq!(m2_trace.result, m2_res);
+        assert_eq!(m2_trace.total_steps, m2_actions as usize);
+        assert_eq!(format!("0x{:016x}", m2_trace.final_state_hash), m2_hash);
+
+        // Verify Match 2 advanced generation and updated AiPreset to Standard across active AI seats.
+        let mut saw_gen2_standard = false;
+        for slot in hub.ai_seats.iter() {
+            let rt = slot.lock().expect("ai seat mutex");
+            if rt.generation > gen1_state.0
+                && let Some(ai) = &rt.ai
+                && ai.preset() == AiPreset::Standard
+                && ai.observed_events() > 0
+            {
+                saw_gen2_standard = true;
+            }
+        }
+        assert!(
+            saw_gen2_standard,
+            "Rematch + StartMatch must reset RoomHub AiSeats for the new generation and updated preset"
+        );
     }
 }

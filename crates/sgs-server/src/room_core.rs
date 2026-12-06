@@ -8,8 +8,8 @@ use rand_core::{RngCore, SeedableRng};
 use tracing::error;
 
 use crate::match_session::{
-    AiTaskSpec, MatchSession, MatchStepDelta, PlayingTask, ReplayPersistTask, ReplayReadyInfo,
-    TimeoutTaskSpec,
+    AiTaskKey, AiTaskSpec, MatchSession, MatchStepDelta, PlayingTask, ReplayPersistTask,
+    ReplayReadyInfo, TimeoutTaskSpec,
 };
 use crate::protocol::{
     Action, ErrorCode, MAX_HUMAN_MEMBERS, MemberId, PromptId, RoomControl, RoomId, RoomMemberView,
@@ -25,7 +25,7 @@ const PASSCODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub(crate) enum RoomEffect {
     Send { conn_id: u64, msg: ServerMessage },
     SendAndClose { conn_id: u64, msg: ServerMessage },
-    ScheduleAi(AiTaskSpec),
+    ScheduleAi(Box<AiTaskSpec>),
     ScheduleTimeout(TimeoutTaskSpec),
     PersistReplay(ReplayPersistTask),
 }
@@ -1036,11 +1036,7 @@ impl RoomCore {
         effects
     }
 
-    pub fn on_ai_action_completed(
-        &mut self,
-        spec: &AiTaskSpec,
-        candidate: Action,
-    ) -> Vec<RoomEffect> {
+    pub fn on_ai_action_completed(&mut self, key: AiTaskKey, candidate: Action) -> Vec<RoomEffect> {
         let mut effects = Vec::new();
         let room_id = self.default_room_id.clone();
         let timing = self.timing;
@@ -1058,14 +1054,7 @@ impl RoomCore {
             return effects;
         };
 
-        match session.complete_ai_action(
-            spec.generation,
-            spec.task_token,
-            spec.seat,
-            spec.prompt_id,
-            candidate,
-            &is_ai_managed,
-        ) {
+        match session.complete_ai_action(key, candidate, &is_ai_managed) {
             Ok(Some(delta)) => {
                 sync_room_phase_and_emit(room, delta, false, timing, &mut effects);
             }
@@ -1283,13 +1272,14 @@ pub fn generate_admin_passcode() -> String {
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use sgs_ai::choose_action;
+    use sgs_ai::{AiSeat, SearchBudget};
     use sgs_core::{
         GeneralId, MatchStatus, PlayerView, PromptKind, Role, Seat, SpecialPileKind, ViewEvent,
         Zone,
     };
 
     use super::*;
+    use crate::match_session::AiEventSync;
     use crate::protocol::{AiPreset, DraftingPublicState};
 
     fn test_config(fixed_seed: Option<u64>) -> RoomCoreConfig {
@@ -1360,9 +1350,10 @@ mod tests {
         replay_ready: HashMap<u64, Vec<ReplayReadyInfo>>,
         rejected: HashMap<u64, Vec<(PromptId, String)>>,
         errors: HashMap<u64, Vec<(ErrorCode, String)>>,
-        pending_ai: Vec<AiTaskSpec>,
+        pending_ai: Vec<Box<AiTaskSpec>>,
         pending_timeouts: Vec<TimeoutTaskSpec>,
         pending_replays: Vec<ReplayPersistTask>,
+        ai_seats: HashMap<u64, [Option<AiSeat>; 8]>,
     }
 
     impl TestHarness {
@@ -1447,12 +1438,36 @@ mod tests {
                 .and_then(|(_, _, _, d)| *d)
         }
 
+        fn decide_ai_spec(&mut self, spec: &AiTaskSpec) -> Action {
+            let slots = self
+                .ai_seats
+                .entry(spec.generation)
+                .or_insert_with(|| std::array::from_fn(|_| None));
+            let ai =
+                slots[spec.seat.index()].get_or_insert_with(|| AiSeat::new(spec.seat, spec.preset));
+            ai.set_preset(spec.preset);
+            match &spec.event_sync {
+                AiEventSync::Rebuild(history) => ai.rebuild_from_history(history),
+                AiEventSync::Incremental(delta) => {
+                    for ev in delta {
+                        ai.observe(ev);
+                    }
+                }
+            }
+            ai.decide(
+                &spec.view,
+                Some(spec.determinizer),
+                spec.budget,
+                spec.step_seed,
+            )
+        }
+
         fn pump_ai(&mut self, core: &mut RoomCore, max_steps: usize) -> usize {
             let mut steps = 0;
             while let Some(spec) = self.pending_ai.pop() {
                 assert!(steps < max_steps, "AI loop exceeded {max_steps} steps");
-                let candidate = choose_action(&spec.view, spec.preset, spec.step_seed);
-                let effects = core.on_ai_action_completed(&spec, candidate);
+                let candidate = self.decide_ai_spec(&spec);
+                let effects = core.on_ai_action_completed(spec.key(), candidate);
                 self.ingest(effects);
                 steps += 1;
             }
@@ -2228,7 +2243,7 @@ mod tests {
         assert_eq!(h.last_view(c1).unwrap().frame_seq, frame_seq_before);
 
         // Stale AI task completes -> MUST also be ignored!
-        let stale_ai_eff = core.on_ai_action_completed(&stale_ai, Action::Pass);
+        let stale_ai_eff = core.on_ai_action_completed(stale_ai.key(), Action::Pass);
         assert!(stale_ai_eff.is_empty(), "stale AI task must be ignored");
         assert_eq!(h.last_view(c1).unwrap().frame_seq, frame_seq_before);
 
@@ -2296,8 +2311,8 @@ mod tests {
             .pending_ai
             .pop()
             .expect("takeover schedules AI immediately");
-        let cand = choose_action(&ai_spec.view, ai_spec.preset, ai_spec.step_seed);
-        let eff = core.on_ai_action_completed(&ai_spec, cand);
+        let cand = h.decide_ai_spec(&ai_spec);
+        let eff = core.on_ai_action_completed(ai_spec.key(), cand);
         h.ingest(eff);
         assert!(h.last_view(c1).unwrap().frame_seq > seq_before);
 
@@ -2340,7 +2355,10 @@ mod tests {
         );
 
         if let Some(spec) = stale_pre_abort_ai {
-            assert!(core.on_ai_action_completed(&spec, Action::Pass).is_empty());
+            assert!(
+                core.on_ai_action_completed(spec.key(), Action::Pass)
+                    .is_empty()
+            );
         }
     }
 
@@ -2589,6 +2607,280 @@ mod tests {
         assert!(
             observed_dead_pre_finish_frames > 0,
             "audit must observe at least one real dead pre-finish frame"
+        );
+    }
+
+    #[test]
+    fn schedule_ai_wires_settings_determinizer_rebuild_on_takeover_and_incremental_on_next_turn() {
+        let mut core = RoomCore::new_deterministic(test_config(Some(2026_0515)), 42);
+        let mut h = TestHarness::default();
+
+        let (c1, m1, _, _) = join_new(&mut core, "主公测试");
+
+        // Configure non-default ai_preset and ai_max_think_ms in Lobby settings.
+        let custom_settings = RoomSettings {
+            ai_preset: AiPreset::Master,
+            ai_max_think_ms: 4250,
+            ai_min_step_delay_ms: 0,
+            human_turn_timeout_secs: None,
+        };
+        let eff = core.handle_room_control(
+            c1,
+            true,
+            RoomControl::UpdateSettings {
+                settings: custom_settings,
+            },
+        );
+        h.ingest(eff);
+
+        let eff = core.handle_room_control(c1, true, RoomControl::StartMatch);
+        h.ingest(eff);
+        complete_human_draft(&mut core, &mut h, &[c1]);
+
+        // Advance AI seats until human m1 gets an active Playing prompt; verify every AI task
+        // wired preset, TimeLimit(4250ms), determinizer pinned to spec.seat, and initial Rebuild
+        // followed by Incremental on subsequent turns of any AI seat.
+        let mut seat_ais: [Option<AiSeat>; 8] = std::array::from_fn(|_| None);
+        let mut seat_saw_rebuild = [false; 8];
+        while let Some(spec) = h.pending_ai.pop() {
+            assert_eq!(spec.preset, AiPreset::Master);
+            assert_eq!(
+                spec.budget,
+                SearchBudget::TimeLimit(Duration::from_millis(4250))
+            );
+            assert_eq!(spec.determinizer.viewer_seat(), spec.seat);
+
+            let idx = spec.seat.index();
+            let ai = seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.seat, spec.preset));
+            match &spec.event_sync {
+                AiEventSync::Rebuild(history) => {
+                    assert!(
+                        !seat_saw_rebuild[idx],
+                        "pure AI seat {:?} must only Rebuild on its first turn",
+                        spec.seat
+                    );
+                    assert!(
+                        !history.is_empty(),
+                        "initial Rebuild must contain opening deal events"
+                    );
+                    seat_saw_rebuild[idx] = true;
+                    ai.rebuild_from_history(history);
+                }
+                AiEventSync::Incremental(delta) => {
+                    assert!(
+                        seat_saw_rebuild[idx],
+                        "seat {:?} must Rebuild before receiving Incremental events",
+                        spec.seat
+                    );
+                    for ev in delta {
+                        ai.observe(ev);
+                    }
+                }
+            }
+            let cand = ai.decide(
+                &spec.view,
+                Some(spec.determinizer),
+                spec.budget,
+                spec.step_seed,
+            );
+            let eff = core.on_ai_action_completed(spec.key(), cand);
+            h.ingest(eff);
+        }
+
+        // Now m1 is at a Playing prompt. Record m1's seat and trigger mid-match SetAiManaged(true).
+        let m1_view = h.last_view(c1).expect("m1 frame");
+        assert!(m1_view.my_prompt.is_some(), "m1 must have an active prompt");
+        let m1_seat = m1_view.viewer_seat.expect("m1 seat");
+
+        let eff = core.handle_room_control(
+            c1,
+            true,
+            RoomControl::SetAiManaged {
+                member_id: m1.clone(),
+                enabled: true,
+            },
+        );
+        h.ingest(eff);
+
+        // First AI task after mid-match takeover MUST be Rebuild with full non-empty zero-leakage history!
+        let takeover_spec = h
+            .pending_ai
+            .pop()
+            .expect("SetAiManaged(true) must immediately schedule AI task");
+        assert_eq!(takeover_spec.seat, m1_seat);
+        assert_eq!(takeover_spec.preset, AiPreset::Master);
+        assert_eq!(
+            takeover_spec.budget,
+            SearchBudget::TimeLimit(Duration::from_millis(4250))
+        );
+        assert_eq!(takeover_spec.determinizer.viewer_seat(), m1_seat);
+
+        let takeover_history = match &takeover_spec.event_sync {
+            AiEventSync::Rebuild(hist) => hist.clone(),
+            AiEventSync::Incremental(_) => {
+                panic!("fresh mid-match SetAiManaged(true) MUST emit AiEventSync::Rebuild")
+            }
+        };
+        assert!(
+            !takeover_history.is_empty(),
+            "mid-match takeover Rebuild history must not be empty"
+        );
+        // Zero-leakage check on Rebuild history: no other seat's hidden card IDs may be exposed.
+        for ev in &takeover_history {
+            if let ViewEvent::CardsMoved {
+                cards, from, to, ..
+            } = ev
+            {
+                let touches_me = *from == Zone::Hand(m1_seat)
+                    || *to == Zone::Hand(m1_seat)
+                    || *from == Zone::SpecialPile(m1_seat, SpecialPileKind::Qianxun)
+                    || *to == Zone::SpecialPile(m1_seat, SpecialPileKind::Qianxun);
+                if !touches_me && is_hidden_zone(*from) && is_hidden_zone(*to) {
+                    assert!(
+                        cards.is_none(),
+                        "mid-match Rebuild history leaked hidden cards to {m1_seat:?}: {ev:?}"
+                    );
+                }
+            }
+        }
+
+        let mut m1_ai = AiSeat::new(m1_seat, takeover_spec.preset);
+        m1_ai.rebuild_from_history(&takeover_history);
+        let mut m1_observed_stream = takeover_history.clone();
+        let first_count = m1_ai.observed_events();
+        let cand = m1_ai.decide(
+            &takeover_spec.view,
+            Some(takeover_spec.determinizer),
+            takeover_spec.budget,
+            takeover_spec.step_seed,
+        );
+        let eff = core.on_ai_action_completed(takeover_spec.key(), cand);
+        h.ingest(eff);
+
+        // Advance until m1_seat gets a SECOND AI turn while still AI-managed -> MUST be Incremental!
+        let mut saw_m1_incremental = false;
+        for _ in 0..500 {
+            let Some(spec) = h.pending_ai.pop() else {
+                break;
+            };
+            if spec.seat == m1_seat {
+                match &spec.event_sync {
+                    AiEventSync::Incremental(delta) => {
+                        for ev in delta {
+                            m1_ai.observe(ev);
+                        }
+                        m1_observed_stream.extend(delta.iter().cloned());
+                        assert!(
+                            m1_ai.observed_events() >= first_count,
+                            "incremental events must append cleanly"
+                        );
+                        saw_m1_incremental = true;
+                        let cand = m1_ai.decide(
+                            &spec.view,
+                            Some(spec.determinizer),
+                            spec.budget,
+                            spec.step_seed,
+                        );
+                        let eff = core.on_ai_action_completed(spec.key(), cand);
+                        h.ingest(eff);
+                        break;
+                    }
+                    AiEventSync::Rebuild(_) => {
+                        panic!(
+                            "subsequent AI turn for {m1_seat:?} must use Incremental, not Rebuild"
+                        );
+                    }
+                }
+            } else {
+                let idx = spec.seat.index();
+                let ai = seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.seat, spec.preset));
+                match &spec.event_sync {
+                    AiEventSync::Rebuild(hist) => ai.rebuild_from_history(hist),
+                    AiEventSync::Incremental(delta) => {
+                        for ev in delta {
+                            ai.observe(ev);
+                        }
+                    }
+                }
+                let cand = ai.decide(
+                    &spec.view,
+                    Some(spec.determinizer),
+                    spec.budget,
+                    spec.step_seed,
+                );
+                let eff = core.on_ai_action_completed(spec.key(), cand);
+                h.ingest(eff);
+            }
+        }
+        assert!(
+            saw_m1_incremental,
+            "m1_seat must receive an Incremental AI turn after its initial takeover Rebuild"
+        );
+
+        // ReclaimSeat followed by another SetAiManaged(true) MUST trigger Rebuild again,
+        // and its prefix must match the exact Rebuild + Incremental stream observed so far!
+        let eff = core.handle_room_control(c1, true, RoomControl::ReclaimSeat);
+        h.ingest(eff);
+        let eff = core.handle_room_control(
+            c1,
+            true,
+            RoomControl::SetAiManaged {
+                member_id: m1,
+                enabled: true,
+            },
+        );
+        h.ingest(eff);
+
+        let mut saw_second_rebuild = false;
+        for _ in 0..500 {
+            let Some(spec) = h.pending_ai.pop() else {
+                break;
+            };
+            if spec.seat == m1_seat {
+                match &spec.event_sync {
+                    AiEventSync::Rebuild(hist) => {
+                        assert!(
+                            hist.len() >= m1_observed_stream.len(),
+                            "second Rebuild after ReclaimSeat must carry full history"
+                        );
+                        assert_eq!(
+                            &hist[..m1_observed_stream.len()],
+                            m1_observed_stream.as_slice(),
+                            "Rebuild + Incremental stream must match full emit-time history with zero gaps or duplicates"
+                        );
+                        saw_second_rebuild = true;
+                        break;
+                    }
+                    AiEventSync::Incremental(_) => {
+                        panic!(
+                            "ReclaimSeat + SetAiManaged(true) must force Rebuild, not Incremental"
+                        );
+                    }
+                }
+            } else {
+                let idx = spec.seat.index();
+                let ai = seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.seat, spec.preset));
+                match &spec.event_sync {
+                    AiEventSync::Rebuild(hist) => ai.rebuild_from_history(hist),
+                    AiEventSync::Incremental(delta) => {
+                        for ev in delta {
+                            ai.observe(ev);
+                        }
+                    }
+                }
+                let cand = ai.decide(
+                    &spec.view,
+                    Some(spec.determinizer),
+                    spec.budget,
+                    spec.step_seed,
+                );
+                let eff = core.on_ai_action_completed(spec.key(), cand);
+                h.ingest(eff);
+            }
+        }
+        assert!(
+            saw_second_rebuild || h.rooms[&c1].phase == RoomPhase::Finished,
+            "m1_seat must Rebuild after ReclaimSeat + SetAiManaged(true) unless match ended first"
         );
     }
 }
