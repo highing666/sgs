@@ -1,4 +1,4 @@
-.PHONY: gen-ts check-sandbox check-fast check-deep build-release worktree-setup worktree-add
+.PHONY: gen-ts check-sandbox check-fast test-e2e check-e2e check-deep build-release worktree-setup worktree-add
 
 # Default macOS CommandLineTools paths when running inside a sandbox where
 # /var/db/xcode_select_link is unreadable. No-op on Linux CI or custom toolchains.
@@ -22,6 +22,10 @@ check-sandbox:
 		echo "ERROR: engine/skills/ must route zone changes through push_move_cards (02-core-engine §2.3)" >&2; \
 		exit 1; \
 	fi
+	@if grep -rnE '(^|[^打])出(杀|【杀】|闪|【闪】)|自损|失血|掉血' web/src/i18n/ web/src/table/ web/src/components/; then \
+		echo "ERROR: web UI strings violate GLOSSARY.md terms (use 使用/打出 and 失去体力)" >&2; \
+		exit 1; \
+	fi
 	cargo clippy -p sgs-core --lib -- -D warnings
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -33,9 +37,18 @@ check-sandbox:
 check-fast: check-sandbox
 	cargo test -p sgs-server
 
+test-e2e:
+	cd web && npm run test:e2e
+
+check-e2e:
+	cd web && npm run build
+	cargo build -p sgs-server
+	$(MAKE) test-e2e
+
 check-deep:
 	cargo test --workspace --all-features
 	cargo run --release -p sgs-sim -- smoke
+	$(MAKE) check-e2e
 
 build-release:
 	$(MAKE) gen-ts

@@ -857,7 +857,9 @@ dependencies = [
 name = "sgs-ai"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "sgs-core",
+ "ts-rs",
 ]
 
 [[package]]
@@ -879,11 +881,15 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "getrandom 0.3.4",
  "http-body-util",
  "mime_guess",
+ "rand_chacha",
+ "rand_core",
  "rust-embed",
  "serde",
  "serde_json",
+ "sgs-ai",
  "sgs-core",
  "socket2",
  "tempfile",

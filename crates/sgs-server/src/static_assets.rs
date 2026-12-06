@@ -1,8 +1,11 @@
 use std::path::{Component, Path, PathBuf};
 
+use axum::Json;
 use axum::body::Body;
 use axum::http::{Response, StatusCode, Uri, header};
 use axum::response::IntoResponse;
+
+use crate::protocol::{ApiErrorResponse, ReplayErrorCode};
 
 #[derive(rust_embed::Embed)]
 #[folder = "$SGS_EMBED_WEB_DIR"]
@@ -11,7 +14,14 @@ struct EmbeddedAssets;
 pub async fn serve_spa(uri: Uri, web_dir: Option<PathBuf>) -> impl IntoResponse {
     let raw_path = uri.path();
     if raw_path == "/api" || raw_path.starts_with("/api/") {
-        return StatusCode::NOT_FOUND.into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorResponse {
+                code: ReplayErrorCode::NotFound,
+                reason: format!("API endpoint not found: {raw_path}"),
+            }),
+        )
+            .into_response();
     }
 
     let Some(rel_path) = sanitize_rel_path(raw_path) else {

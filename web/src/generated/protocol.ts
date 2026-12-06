@@ -148,8 +148,108 @@ export type ActionError = "NoActivePrompt" | "MatchAlreadyFinished" | "WrongActi
 
 export type GameEvent = { "type": "RoundStarted", round: number, } | { "type": "TurnStarted", seat: Seat, turn_count: number, } | { "type": "TurnSkippedByTurnedOver", seat: Seat, } | { "type": "TurnEnded", seat: Seat, } | { "type": "PhaseStarted", seat: Seat, phase: Phase, } | { "type": "PhaseSkipped", seat: Seat, phase: Phase, } | { "type": "PhaseEnded", seat: Seat, phase: Phase, } | { "type": "CardsMoved", cards: Array<CardId>, from: Zone, to: Zone, reason: MoveReason, } | { "type": "CardMoveSkipped", card_id: CardId, expected_from: Zone, actual_zone: Zone, reason: MoveReason, } | { "type": "DeckReshuffled", card_count: number, } | { "type": "DrawSkippedEmptyDeck", seat: Seat, requested: number, actual: number, } | { "type": "SkillTriggered", seat: Seat, skill_id: SkillId, timing: Timing, } | { "type": "CardUsed", seat: Seat, kind: CardKind, cards: Array<CardId>, targets: Array<Seat>, } | { "type": "CardResponded", seat: Seat, kind: CardKind, cards: Array<CardId>, } | { "type": "CardRecast", seat: Seat, card_id: CardId, } | { "type": "CardShown", seat: Seat, card_id: CardId, suit: Suit, rank: Rank, } | { "type": "PindianResult", initiator: Seat, target: Seat, initiator_card: CardId, initiator_rank: Rank, target_card: CardId, target_rank: Rank, initiator_won: boolean, } | { "type": "NullifyResolved", trick_kind: CardKind, target_seat: Seat | null, depth: number, was_nullified: boolean, } | { "type": "JudgeStarted", seat: Seat, card_id: CardId, suit: Suit, rank: Rank, } | { "type": "JudgeRetried", judge_seat: Seat, retrier: Seat, old_card: CardId, new_card: CardId, new_suit: Suit, new_rank: Rank, } | { "type": "JudgeResolved", seat: Seat, card_id: CardId, suit: Suit, rank: Rank, } | { "type": "DamageDealt", source: Seat | null, target: Seat, amount: number, element: DamageElement, } | { "type": "HpLost", seat: Seat, amount: number, } | { "type": "HpRecovered", seat: Seat, amount: number, } | { "type": "PlayerChainedChanged", seat: Seat, chained: boolean, } | { "type": "PlayerTurnedOverChanged", seat: Seat, turned_over: boolean, } | { "type": "PlayerDied", seat: Seat, killer: Seat | null, } | { "type": "CascadeCleanupExecuted", frame_label: string, } | { "type": "MatchFinished", result: MatchResult, };
 
+export type ViewEvent = { "type": "RoundStarted", round: number, } | { "type": "TurnStarted", seat: Seat, turn_count: number, } | { "type": "TurnSkippedByTurnedOver", seat: Seat, } | { "type": "TurnEnded", seat: Seat, } | { "type": "PhaseStarted", seat: Seat, phase: Phase, } | { "type": "PhaseSkipped", seat: Seat, phase: Phase, } | { "type": "PhaseEnded", seat: Seat, phase: Phase, } | { "type": "CardsMoved", 
+/**
+ * Number of physical cards moved (always visible).
+ */
+card_count: number, 
+/**
+ * `Some(cards)` iff `from` or `to` is visible to `viewer`; `None` when both are hidden.
+ */
+cards: Array<CardId> | null, from: Zone, to: Zone, reason: MoveReason, } | { "type": "CardMoveSkipped", 
+/**
+ * `Some(card_id)` iff `expected_from` or `actual_zone` is visible to `viewer`; `None` otherwise.
+ */
+card_id: CardId | null, expected_from: Zone, actual_zone: Zone, reason: MoveReason, } | { "type": "DeckReshuffled", card_count: number, } | { "type": "DrawSkippedEmptyDeck", seat: Seat, requested: number, actual: number, } | { "type": "SkillTriggered", seat: Seat, skill_id: SkillId, timing: Timing, } | { "type": "CardUsed", seat: Seat, kind: CardKind, cards: Array<CardId>, targets: Array<Seat>, } | { "type": "CardResponded", seat: Seat, kind: CardKind, cards: Array<CardId>, } | { "type": "CardRecast", seat: Seat, card_id: CardId, } | { "type": "CardShown", seat: Seat, card_id: CardId, suit: Suit, rank: Rank, } | { "type": "PindianResult", initiator: Seat, target: Seat, initiator_card: CardId, initiator_rank: Rank, target_card: CardId, target_rank: Rank, initiator_won: boolean, } | { "type": "NullifyResolved", trick_kind: CardKind, target_seat: Seat | null, depth: number, was_nullified: boolean, } | { "type": "JudgeStarted", seat: Seat, card_id: CardId, suit: Suit, rank: Rank, } | { "type": "JudgeRetried", judge_seat: Seat, retrier: Seat, old_card: CardId, new_card: CardId, new_suit: Suit, new_rank: Rank, } | { "type": "JudgeResolved", seat: Seat, card_id: CardId, suit: Suit, rank: Rank, } | { "type": "DamageDealt", source: Seat | null, target: Seat, amount: number, element: DamageElement, } | { "type": "HpLost", seat: Seat, amount: number, } | { "type": "HpRecovered", seat: Seat, amount: number, } | { "type": "PlayerChainedChanged", seat: Seat, chained: boolean, } | { "type": "PlayerTurnedOverChanged", seat: Seat, turned_over: boolean, } | { "type": "PlayerDied", seat: Seat, killer: Seat | null, } | { "type": "CascadeCleanupExecuted", frame_label: string, } | { "type": "MatchFinished", result: MatchResult, };
+
 export type HealthResponse = { status: string, version: string, protocol_version: number, };
 
-export type ClientMessage = { "type": "Ping", seq: number, } | { "type": "JoinRoom", nickname: string, session_token: string | null, } | { "type": "SubmitAction", prompt_id: PromptId, action: Action, };
+export type RoomId = string;
 
-export type ServerMessage = { "type": "Welcome", protocol_version: number, server_version: string, } | { "type": "Pong", seq: number, } | { "type": "ActionRejected", prompt_id: PromptId, reason: string, } | { "type": "Error", reason: string, };
+export type MemberId = string;
+
+export type AiPreset = "Fast" | "Standard" | "Master";
+
+export type DraftingPublicState = { 
+/**
+ * `true` during Stage 1 (`LordPick`); `false` during Stage 2 parallel `OthersPick`.
+ */
+is_lord_pick: boolean, 
+/**
+ * Revealed Lord `GeneralId` once Stage 1 completes (`None` while Lord is picking).
+ */
+lord_general: GeneralId | null, 
+/**
+ * Public bitmask of locked seats (bit `s` is set once `Seat(s)` has locked its general pick).
+ */
+locked_seats: number, };
+
+export type RoomPhase = "Lobby" | "Drafting" | "Playing" | "Finished";
+
+export type RoomSettings = { ai_preset: AiPreset, 
+/**
+ * Maximum AI thinking budget per decision step (ms).
+ */
+ai_max_think_ms: number, 
+/**
+ * Minimum display pacing interval between consecutive AI steps (ms, default 500).
+ */
+ai_min_step_delay_ms: number, 
+/**
+ * Optional per-prompt decision time limit for human players (seconds; `None` = unlimited).
+ */
+human_turn_timeout_secs: number | null, };
+
+export type RoomMemberView = { member_id: MemberId, nickname: string, online: boolean, is_host: boolean, seat: Seat | null, ai_takeover: boolean, };
+
+export type RoomPublicState = { room_id: RoomId, phase: RoomPhase, host_member_id: MemberId | null, max_humans: number, settings: RoomSettings, members: Array<RoomMemberView>, };
+
+export type ErrorCode = "InvalidMessage" | "InvalidNickname" | "NicknameTaken" | "RoomFull" | "MatchInProgress" | "InvalidSessionToken" | "SessionSuperseded" | "NotInRoom" | "NotHost" | "InvalidSettings" | "MemberNotFound" | "MemberNotOffline" | "TargetNotOnline" | "InvalidPasscode" | "NotLocalhost" | "InvalidPhase" | "ConfirmationRequired";
+
+export type RoomControl = { "type": "UpdateSettings", settings: RoomSettings, } | { "type": "KickOfflineMember", member_id: MemberId, } | { "type": "TransferHost", target_member_id: MemberId, } | { "type": "TakeoverHost", 
+/**
+ * `None` uses localhost loopback privilege; `Some(code)` validates the startup one-time passcode.
+ */
+passcode: string | null, } | { "type": "LeaveRoom" } | { "type": "StartMatch" } | { "type": "SetAiManaged", member_id: MemberId, enabled: boolean, } | { "type": "ReclaimSeat" } | { "type": "AbortMatch", 
+/**
+ * Must be `true` (enforces two-step confirmation before aborting a live match).
+ */
+confirmed: boolean, } | { "type": "Rematch" };
+
+export type ClientMessage = { "type": "Ping", seq: number, } | { "type": "JoinRoom", nickname: string, session_token: string | null, } | { "type": "RoomControl", control: RoomControl, } | { "type": "SubmitAction", prompt_id: PromptId, action: Action, };
+
+export type ServerMessage = { "type": "Welcome", protocol_version: number, server_version: string, is_loopback: boolean, } | { "type": "SessionAssigned", room_id: RoomId, member_id: MemberId, nickname: string, session_token: string, reconnected: boolean, } | { "type": "RoomSnapshot", room: RoomPublicState, } | { "type": "GameFrame", match_id: string, view: PlayerView, events: Array<ViewEvent>, drafting: DraftingPublicState | null, } | { "type": "ReplayReady", match_id: string, result: MatchResult, final_state_hash_hex: string, total_actions: number, } | { "type": "Pong", seq: number, } | { "type": "ActionRejected", prompt_id: PromptId, reason: string, } | { "type": "Error", code: ErrorCode, reason: string, };
+
+export type ReplayErrorCode = "NotFound" | "InvalidRequest" | "InvalidMatchId" | "PayloadTooLarge" | "ReplayNotFound" | "InvalidReplayJson" | "VersionMismatch" | "RulesetMismatch" | "VerificationFailed" | "FrameOutOfBounds" | "InvalidViewQuery";
+
+export type ApiErrorResponse = { code: ReplayErrorCode, reason: string, };
+
+export type ReplayLoadRequest = { match_id: string, } | { replay_json: string, } | { replay: Record<string, unknown>, };
+
+export type ReplaySummary = { match_id: string | null, engine_version: string, ruleset_id: string, 
+/**
+ * Deterministic 64-bit initial seed formatted as `0x0123456789abcdef` (lossless in JS).
+ */
+initial_seed_hex: string, result: MatchResult, total_actions: number, total_rounds: number, total_turns: number, draft_picks: [GeneralId, GeneralId, GeneralId, GeneralId, GeneralId, GeneralId, GeneralId, GeneralId], roles: [Role, Role, Role, Role, Role, Role, Role, Role], };
+
+export type ReplayEventIndexEntry = { frame_idx: number, round: number, turn_count: number, active_turn_seat: Seat, active_phase: Phase | null, events: Array<ViewEvent>, };
+
+export type ReplayLoadResponse = { replay_id: string, summary: ReplaySummary, total_frames: number, hash_verified: boolean, 
+/**
+ * Verified 64-bit `final_state_hash` formatted as `0x0123456789abcdef` (lossless in JS).
+ */
+final_state_hash: string, events_index: Array<ReplayEventIndexEntry>, };
+
+export type ReplayGodView = { match_id: number, frame_seq: number, 
+/**
+ * Exact 64-bit `state_hash` formatted as `0x0123456789abcdef` (lossless in JS).
+ */
+state_hash: string, turn_count: number, round: number, status: MatchStatus, result: MatchResult | null, active_turn_seat: Seat, active_phase: Phase | null, draw_pile: Array<CardView>, discard_pile: Array<CardView>, processing_zone: Array<ProcessingCardView>, active_decision: ActiveDecisionView | null, seats: [SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView], };
+
+export type ReplayFrameView = { "view_mode": "God", god_view: ReplayGodView, } | { "view_mode": "Seat", seat: Seat, player_view: PlayerView, };
+
+export type ReplayFrameResponse = { replay_id: string, frame_idx: number, total_frames: number, 
+/**
+ * Exact 64-bit `state_hash` for this frame formatted as `0x0123456789abcdef`.
+ */
+state_hash: string, view: ReplayFrameView, events: Array<ViewEvent>, };

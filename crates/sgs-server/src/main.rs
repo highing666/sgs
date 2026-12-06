@@ -1,8 +1,9 @@
+use std::io::Write;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use clap::Parser;
-use sgs_server::{ServerConfig, bind_listener, build_router};
+use sgs_server::{ServerConfig, bind_listener, build_router, generate_admin_passcode};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -20,6 +21,18 @@ struct Cli {
     /// Optional filesystem directory to serve static SPA assets instead of embedded `web/dist`.
     #[arg(long)]
     web_dir: Option<PathBuf>,
+
+    /// Directory where finished match Replay JSON archives are persisted.
+    #[arg(long, default_value = "replays")]
+    replays_dir: PathBuf,
+
+    /// Optional fixed RNG seed for deterministic match generation (testing/E2E).
+    #[arg(long)]
+    fixed_seed: Option<u64>,
+
+    /// Optional override for AI minimum step pacing delay in milliseconds (testing/E2E).
+    #[arg(long)]
+    ai_min_step_delay_ms: Option<u32>,
 }
 
 #[tokio::main]
@@ -34,20 +47,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = SocketAddr::new(cli.host, cli.port);
     let listener = bind_listener(bind_addr)?;
     let local_addr = listener.local_addr()?;
+    let admin_passcode = generate_admin_passcode();
+
+    println!("SGS server listening on {local_addr}");
+    println!("Admin host takeover passcode (one-time): {admin_passcode}");
+    let _ = std::io::stdout().flush();
 
     if let Some(ref dir) = cli.web_dir {
-        info!(addr = %local_addr, web_dir = %dir.display(), "starting sgs-server with --web-dir override");
+        info!(
+            addr = %local_addr,
+            web_dir = %dir.display(),
+            replays_dir = %cli.replays_dir.display(),
+            "starting sgs-server with --web-dir override"
+        );
     } else {
-        info!(addr = %local_addr, "starting sgs-server with embedded SPA assets");
+        info!(
+            addr = %local_addr,
+            replays_dir = %cli.replays_dir.display(),
+            "starting sgs-server with embedded SPA assets"
+        );
     }
 
     let app = build_router(ServerConfig {
         web_dir: cli.web_dir,
+        replays_dir: cli.replays_dir,
+        admin_passcode: Some(admin_passcode),
+        fixed_seed: cli.fixed_seed,
+        ai_min_step_delay_override_ms: cli.ai_min_step_delay_ms,
+        ..Default::default()
     });
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     Ok(())
 }
