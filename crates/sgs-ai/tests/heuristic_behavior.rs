@@ -1,8 +1,9 @@
-use sgs_ai::{AiPreset, choose_action, choose_draft_general};
+use sgs_ai::{AiPreset, AiSeat, SearchBudget, choose_draft_general};
 use sgs_core::{
     Action, CardKind, CardSpec, EquipSlot, GeneralId, MatchConfig, MatchStatus, NoopSink, Phase,
-    PromptKind, Role, ScenarioBuilder, Seat, SkillId, StepOutcome, Suit, ViewerScope, ZoneCardPick,
-    apply_action, card_def, project_view, step_until_decision, validate_action,
+    PromptKind, Role, ScenarioBuilder, Seat, SeatDeterminizer, SkillId, StepOutcome, Suit,
+    ViewerScope, ZoneCardPick, apply_action, card_def, project_view, step_until_decision,
+    validate_action,
 };
 
 fn assert_legal_heuristic_action(
@@ -11,7 +12,14 @@ fn assert_legal_heuristic_action(
     seed: u64,
 ) -> Action {
     let view = project_view(state, ViewerScope::Seat(prompt.seat));
-    let action = choose_action(&view, AiPreset::Standard, seed);
+    let determinizer = SeatDeterminizer::from_state(state, prompt.seat);
+    let mut ai = AiSeat::new(prompt.seat, AiPreset::Standard);
+    let action = ai.decide(
+        &view,
+        Some(determinizer),
+        SearchBudget::default_for_preset(AiPreset::Standard),
+        seed,
+    );
     validate_action(state, prompt, &action).unwrap_or_else(|err| {
         panic!(
             "Heuristic AI produced illegal action {action:?} for {:?} ({:?}): {err:?}",
@@ -563,7 +571,14 @@ fn respond_card_nullifies_enemy_ex_nihilo_and_protects_self_and_huatuo_jijiu_sav
     // 3. All 3 AiPreset variants produce legal actions
     for preset in [AiPreset::Fast, AiPreset::Standard, AiPreset::Master] {
         let view = project_view(ht.state(), ViewerScope::Seat(dying_p.seat));
-        let act = choose_action(&view, preset, 99);
+        let determinizer = SeatDeterminizer::from_state(ht.state(), dying_p.seat);
+        let mut ai = AiSeat::new(dying_p.seat, preset);
+        let act = ai.decide(
+            &view,
+            Some(determinizer),
+            SearchBudget::default_for_preset(preset),
+            99,
+        );
         assert!(validate_action(ht.state(), &dying_p, &act).is_ok());
     }
 }

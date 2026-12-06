@@ -21,7 +21,7 @@ pub use candidates::generate_candidates;
 pub use eval::EvalContext;
 pub use prior::{HeuristicPrior, PolicyPrior, ScoredCandidate};
 
-use crate::eval::{action_tie_key, my_seat};
+use crate::eval::action_tie_key;
 use crate::observed::ObservedState;
 
 /// High-level AI strength preset configured in the Lobby.
@@ -251,12 +251,4 @@ pub fn choose_draft_general(
             sa.cmp(&sb).then_with(|| b.0.cmp(&a.0))
         })
         .unwrap_or(GeneralId(0))
-}
-
-/// Temporary thin stateless compatibility shim delegating to [`AiSeat`] while `sgs-server`
-/// and `sgs-sim` are migrated to stateful `AiSeat` in the contract step (#65).
-pub fn choose_action(view: &PlayerView, preset: AiPreset, seed: u64) -> Action {
-    let seat = my_seat(view).unwrap_or(Seat::LORD);
-    let mut ai = AiSeat::new(seat, preset);
-    ai.decide(view, None, SearchBudget::default_for_preset(preset), seed)
 }

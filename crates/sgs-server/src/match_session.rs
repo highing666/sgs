@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
-use sgs_ai::{AiPreset, choose_action, choose_draft_general};
+use sgs_ai::{AiPreset, AiSeat, SearchBudget};
 use sgs_core::{
     Action, ActiveDecisionView, GameEvent, GameState, GeneralId, MatchConfig, MatchResult,
     MatchStatus, PlayerView, Prompt, PromptId, PromptKind, RecordingSink, Replay, ReplayRecorder,
-    Role, SEAT_COUNT, Seat, StepOutcome, ViewEvent, ViewerScope, apply_action, current_prompt,
-    draft_other_pool, legal_actions, project_events, project_view, step_until_decision,
-    validate_action,
+    Role, SEAT_COUNT, Seat, SeatDeterminizer, StepOutcome, ViewEvent, ViewerScope, apply_action,
+    current_prompt, draft_other_pool, legal_actions, project_events, project_view,
+    step_until_decision, validate_action,
 };
 
 use crate::protocol::{
@@ -44,6 +44,29 @@ struct ScheduledTask {
     kind: ScheduledTaskKind,
     seat: Seat,
     prompt_id: PromptId,
+    /// `seat_event_logs[seat].len()` synced into this AI task's `AiEventSync`.
+    /// Committed to `ai_event_cursors[seat]` only when `complete_ai_action` accepts the task.
+    synced_event_len: usize,
+}
+
+/// Emit-time `ViewEvent` synchronization payload delivered to `RoomHub`'s stateful `AiSeat`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AiEventSync {
+    /// Incremental emit-time `ViewEvent`s since this seat's last committed AI decision.
+    Incremental(Vec<ViewEvent>),
+    /// Full emit-time `ViewEvent` history from match start (used on a seat's first AI decision
+    /// in a match or after mid-match `SetAiManaged(true)` takeover for zero-amnesia
+    /// `AiSeat::rebuild_from_history` per ADR-0006).
+    Rebuild(Vec<ViewEvent>),
+}
+
+/// Lightweight copyable identity for completing a scheduled AI decision task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AiTaskKey {
+    pub generation: u64,
+    pub task_token: u64,
+    pub seat: Seat,
+    pub prompt_id: PromptId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,8 +85,7 @@ pub(crate) struct ReplayPersistTask {
     pub ready_info: ReplayReadyInfo,
 }
 
-/// Self-contained specification for an off-mutex AI decision task.
-/// Designed cleanly so #65 can attach `SeatDeterminizer` and `ViewEvent` sync without churning `RoomCore`.
+/// Self-contained specification for an off-mutex stateful `AiSeat` decision task.
 #[derive(Clone, Debug)]
 pub(crate) struct AiTaskSpec {
     pub generation: u64,
@@ -71,10 +93,24 @@ pub(crate) struct AiTaskSpec {
     pub seat: Seat,
     pub prompt_id: PromptId,
     pub view: Box<PlayerView>,
+    pub determinizer: SeatDeterminizer,
+    pub event_sync: AiEventSync,
     pub preset: AiPreset,
-    pub max_think_ms: u32,
+    pub budget: SearchBudget,
     pub min_delay_ms: u32,
     pub step_seed: u64,
+}
+
+impl AiTaskSpec {
+    #[inline]
+    pub const fn key(&self) -> AiTaskKey {
+        AiTaskKey {
+            generation: self.generation,
+            task_token: self.task_token,
+            seat: self.seat,
+            prompt_id: self.prompt_id,
+        }
+    }
 }
 
 /// Self-contained specification for a human turn timeout timer task.
@@ -89,7 +125,7 @@ pub(crate) struct TimeoutTaskSpec {
 
 #[derive(Clone, Debug)]
 pub(crate) enum PlayingTask {
-    Ai(AiTaskSpec),
+    Ai(Box<AiTaskSpec>),
     Timeout(TimeoutTaskSpec),
 }
 
@@ -156,6 +192,8 @@ pub(crate) struct MatchSession {
     next_task_token: u64,
     scheduled_task: Option<ScheduledTask>,
     seat_event_logs: [Vec<ViewEvent>; SEAT_COUNT as usize],
+    ai_event_cursors: [usize; SEAT_COUNT as usize],
+    ai_needs_rebuild: [bool; SEAT_COUNT as usize],
 }
 
 impl MatchSession {
@@ -207,6 +245,8 @@ impl MatchSession {
             next_task_token: 1,
             scheduled_task: None,
             seat_event_logs: std::array::from_fn(|_| Vec::new()),
+            ai_event_cursors: [0; SEAT_COUNT as usize],
+            ai_needs_rebuild: [true; SEAT_COUNT as usize],
         };
         session.record_emitted_events(&init_events);
 
@@ -247,14 +287,14 @@ impl MatchSession {
     }
 
     /// Read-only emit-time-projected `ViewEvent` log for one `Seat` (ADR-0006 zero-amnesia AI takeover).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn seat_event_log(&self, seat: Seat) -> &[ViewEvent] {
         &self.seat_event_logs[seat.index()]
     }
 
     /// Handle a host `SetAiManaged` toggle for `member_id`.
-    /// Invalidates any in-flight scheduled task belonging to that member's seat, and if enabling
-    /// AI management during `Drafting`, immediately advances AI draft steps.
+    /// Invalidates any in-flight scheduled task belonging to that member's seat, marks that seat
+    /// for full `AiSeat::rebuild_from_history` on its next AI turn, and if enabling AI management
+    /// during `Drafting`, immediately advances AI draft steps.
     pub fn on_member_ai_managed_changed<F>(
         &mut self,
         member_id: &MemberId,
@@ -267,6 +307,7 @@ impl MatchSession {
     {
         if let Some(seat) = self.seat_of(member_id) {
             self.invalidate_task_for_seat(seat);
+            self.ai_needs_rebuild[seat.index()] = true;
         }
         let before_offsets = self.event_offsets();
         let finished = if enabled {
@@ -279,10 +320,12 @@ impl MatchSession {
     }
 
     /// Handle a human `ReclaimSeat`, invalidating any in-flight AI/timeout task for that seat
-    /// so stale timers or superseded AI computations can never fire after reclaim.
+    /// so stale timers or superseded AI computations can never fire after reclaim, and marking
+    /// that seat to rebuild cleanly if AI later takes over again.
     pub fn on_member_reclaimed(&mut self, member_id: &MemberId) {
         if let Some(seat) = self.seat_of(member_id) {
             self.invalidate_task_for_seat(seat);
+            self.ai_needs_rebuild[seat.index()] = true;
         }
     }
 
@@ -349,26 +392,46 @@ impl MatchSession {
             if self.is_task_scheduled(ScheduledTaskKind::Ai, prompt.seat, prompt.id) {
                 return None;
             }
-            let token = self.allocate_task(ScheduledTaskKind::Ai, prompt.seat, prompt.id);
+            let seat_idx = prompt.seat.index();
+            let synced_event_len = self.seat_event_logs[seat_idx].len();
+            let event_sync = if self.ai_needs_rebuild[seat_idx] {
+                AiEventSync::Rebuild(self.seat_event_logs[seat_idx].clone())
+            } else {
+                let cursor = self.ai_event_cursors[seat_idx].min(synced_event_len);
+                AiEventSync::Incremental(
+                    self.seat_event_logs[seat_idx][cursor..synced_event_len].to_vec(),
+                )
+            };
+            let token = self.allocate_task(
+                ScheduledTaskKind::Ai,
+                prompt.seat,
+                prompt.id,
+                synced_event_len,
+            );
             let step_seed = self.step_seed(prompt.id);
-            // Zero-cheating boundary: AI task receives ONLY the acting seat's projected `PlayerView`.
+            // Zero-cheating boundary: AI task receives ONLY the acting seat's projected `PlayerView`,
+            // its emit-time `ViewEvent`s, and an opaque `SeatDeterminizer` pinned to `prompt.seat`.
             let view = project_view(&self.state, ViewerScope::Seat(prompt.seat));
-            Some(PlayingTask::Ai(AiTaskSpec {
+            let determinizer = SeatDeterminizer::from_state(&self.state, prompt.seat);
+            let budget = SearchBudget::TimeLimit(Duration::from_millis(u64::from(max_think_ms)));
+            Some(PlayingTask::Ai(Box::new(AiTaskSpec {
                 generation: self.generation,
                 task_token: token,
                 seat: prompt.seat,
                 prompt_id: prompt.id,
                 view: Box::new(view),
+                determinizer,
+                event_sync,
                 preset,
-                max_think_ms,
+                budget,
                 min_delay_ms,
                 step_seed,
-            }))
+            })))
         } else if let Some(duration) = human_timeout {
             if self.is_task_scheduled(ScheduledTaskKind::Timeout, prompt.seat, prompt.id) {
                 return None;
             }
-            let token = self.allocate_task(ScheduledTaskKind::Timeout, prompt.seat, prompt.id);
+            let token = self.allocate_task(ScheduledTaskKind::Timeout, prompt.seat, prompt.id, 0);
             Some(PlayingTask::Timeout(TimeoutTaskSpec {
                 generation: self.generation,
                 task_token: token,
@@ -385,41 +448,42 @@ impl MatchSession {
     /// `(generation, task_token, kind == Ai, seat, prompt_id)` and current AI control check.
     pub fn complete_ai_action<F>(
         &mut self,
-        generation: u64,
-        task_token: u64,
-        seat: Seat,
-        prompt_id: PromptId,
+        key: AiTaskKey,
         candidate: Action,
         is_member_ai_managed: &F,
     ) -> Result<Option<MatchStepDelta>, String>
     where
         F: Fn(&MemberId) -> bool,
     {
-        if self.generation != generation || self.state.status != MatchStatus::Playing {
+        if self.generation != key.generation || self.state.status != MatchStatus::Playing {
             return Ok(None);
         }
-        let expected = ScheduledTask {
-            token: task_token,
-            kind: ScheduledTaskKind::Ai,
-            seat,
-            prompt_id,
+        let Some(scheduled) = self.scheduled_task else {
+            return Ok(None);
         };
-        if self.scheduled_task != Some(expected) {
+        if scheduled.token != key.task_token
+            || scheduled.kind != ScheduledTaskKind::Ai
+            || scheduled.seat != key.seat
+            || scheduled.prompt_id != key.prompt_id
+        {
             return Ok(None);
         }
-        if !self.is_seat_ai_controlled(seat, is_member_ai_managed) {
+        if !self.is_seat_ai_controlled(key.seat, is_member_ai_managed) {
             return Ok(None);
         }
         let Some(prompt) = current_prompt(&self.state) else {
             return Ok(None);
         };
-        if prompt.id != prompt_id || prompt.seat != seat {
+        if prompt.id != key.prompt_id || prompt.seat != key.seat {
             return Ok(None);
         }
 
+        let synced_event_len = scheduled.synced_event_len;
         let action = self.resolve_valid_action(&prompt, candidate);
         let before_offsets = self.event_offsets();
-        let finished = self.apply_validated_step(seat, prompt_id, action)?;
+        let finished = self.apply_validated_step(key.seat, key.prompt_id, action)?;
+        self.ai_event_cursors[key.seat.index()] = synced_event_len;
+        self.ai_needs_rebuild[key.seat.index()] = false;
         let persist_replay = finished.and_then(|res| self.take_finished_replay(res));
         Ok(Some(MatchStepDelta::from_offsets(
             before_offsets,
@@ -443,13 +507,14 @@ impl MatchSession {
         if self.generation != generation || self.state.status != MatchStatus::Playing {
             return Ok(None);
         }
-        let expected = ScheduledTask {
-            token: task_token,
-            kind: ScheduledTaskKind::Timeout,
-            seat,
-            prompt_id,
+        let Some(scheduled) = self.scheduled_task else {
+            return Ok(None);
         };
-        if self.scheduled_task != Some(expected) {
+        if scheduled.token != task_token
+            || scheduled.kind != ScheduledTaskKind::Timeout
+            || scheduled.seat != seat
+            || scheduled.prompt_id != prompt_id
+        {
             return Ok(None);
         }
         if self.is_seat_ai_controlled(seat, is_member_ai_managed) {
@@ -587,7 +652,13 @@ impl MatchSession {
             .is_some_and(|t| t.kind == kind && t.seat == seat && t.prompt_id == prompt_id)
     }
 
-    fn allocate_task(&mut self, kind: ScheduledTaskKind, seat: Seat, prompt_id: PromptId) -> u64 {
+    fn allocate_task(
+        &mut self,
+        kind: ScheduledTaskKind,
+        seat: Seat,
+        prompt_id: PromptId,
+        synced_event_len: usize,
+    ) -> u64 {
         let token = self.next_task_token;
         self.next_task_token += 1;
         self.scheduled_task = Some(ScheduledTask {
@@ -595,6 +666,7 @@ impl MatchSession {
             kind,
             seat,
             prompt_id,
+            synced_event_len,
         });
         token
     }
@@ -647,11 +719,10 @@ impl MatchSession {
         let PromptKind::DraftLord { candidates } = &prompt.kind else {
             return Ok(false);
         };
-        let chosen = choose_draft_general(
+        let chosen = AiSeat::new(Seat::LORD, preset).choose_draft(
             Role::Lord,
             candidates,
             None,
-            preset,
             self.step_seed(prompt.id),
         );
         self.apply_validated_step(
@@ -718,11 +789,10 @@ impl MatchSession {
                 };
                 if ai_controlled {
                     let my_role = self.state.players[seat.index()].role;
-                    let chosen = choose_draft_general(
+                    let chosen = AiSeat::new(seat, preset).choose_draft(
                         my_role,
                         &pd.pools[idx],
                         Some(pd.lord_general),
-                        preset,
                         self.seed ^ u64::from(s).wrapping_mul(0x517C_C1B7_2722_0A95),
                     );
                     pd.picks[idx] = Some(chosen);
@@ -881,7 +951,15 @@ impl MatchSession {
             }
         }
         let view = project_view(&self.state, ViewerScope::Seat(prompt.seat));
-        let candidate = choose_action(&view, AiPreset::Fast, self.step_seed(prompt.id));
+        let determinizer = SeatDeterminizer::from_state(&self.state, prompt.seat);
+        let mut ai = AiSeat::new(prompt.seat, AiPreset::Fast);
+        ai.rebuild_from_history(self.seat_event_log(prompt.seat));
+        let candidate = ai.decide(
+            &view,
+            Some(determinizer),
+            SearchBudget::default_for_preset(AiPreset::Fast),
+            self.step_seed(prompt.id),
+        );
         self.resolve_valid_action(prompt, candidate)
     }
 
@@ -909,6 +987,26 @@ mod tests {
     use sgs_core::{SpecialPileKind, Zone, verify_zero_leakage_with_events};
 
     use super::*;
+
+    fn drive_ai_spec(ai_seats: &mut [Option<AiSeat>; 8], spec: &AiTaskSpec) -> Action {
+        let ai =
+            ai_seats[spec.seat.index()].get_or_insert_with(|| AiSeat::new(spec.seat, spec.preset));
+        ai.set_preset(spec.preset);
+        match &spec.event_sync {
+            AiEventSync::Rebuild(history) => ai.rebuild_from_history(history),
+            AiEventSync::Incremental(delta) => {
+                for ev in delta {
+                    ai.observe(ev);
+                }
+            }
+        }
+        ai.decide(
+            &spec.view,
+            Some(spec.determinizer),
+            spec.budget,
+            spec.step_seed,
+        )
+    }
 
     fn is_hidden_zone(zone: Zone) -> bool {
         matches!(
@@ -973,6 +1071,7 @@ mod tests {
             prev_log_lens[usize::from(s)] = session.seat_event_log(Seat(s)).len();
         }
         let mut observed_dead_pre_finish_events = 0usize;
+        let mut ai_seats: [Option<AiSeat>; 8] = std::array::from_fn(|_| None);
         let mut steps = 0usize;
         let mut persist_task = None;
 
@@ -983,16 +1082,9 @@ mod tests {
             let PlayingTask::Ai(spec) = task else {
                 panic!("expected PlayingTask::Ai");
             };
-            let candidate = choose_action(&spec.view, spec.preset, spec.step_seed);
+            let candidate = drive_ai_spec(&mut ai_seats, &spec);
             let mut step_delta = session
-                .complete_ai_action(
-                    spec.generation,
-                    spec.task_token,
-                    spec.seat,
-                    spec.prompt_id,
-                    candidate,
-                    &all_ai,
-                )
+                .complete_ai_action(spec.key(), candidate, &all_ai)
                 .expect("complete ai step")
                 .expect("task token matched");
 
@@ -1094,6 +1186,7 @@ mod tests {
         )
         .expect("start match");
 
+        let mut ai_seats: [Option<AiSeat>; 8] = std::array::from_fn(|_| None);
         let mut persist_task = None;
         while session.room_phase() == RoomPhase::Playing {
             let PlayingTask::Ai(spec) = session
@@ -1102,16 +1195,9 @@ mod tests {
             else {
                 panic!("expected AI task");
             };
-            let cand = choose_action(&spec.view, spec.preset, spec.step_seed);
+            let cand = drive_ai_spec(&mut ai_seats, &spec);
             let mut delta = session
-                .complete_ai_action(
-                    spec.generation,
-                    spec.task_token,
-                    spec.seat,
-                    spec.prompt_id,
-                    cand,
-                    &all_ai,
-                )
+                .complete_ai_action(spec.key(), cand, &all_ai)
                 .expect("ai step")
                 .expect("matched token");
             if let Some(t) = delta.take_persist_replay() {
@@ -1188,6 +1274,7 @@ mod tests {
         assert_eq!(session.room_phase(), RoomPhase::Playing);
 
         // Advance AI seats until m1 gets an active Playing prompt.
+        let mut ai_seats: [Option<AiSeat>; 8] = std::array::from_fn(|_| None);
         let timeout_1 = loop {
             match session
                 .schedule_playing_task(
@@ -1200,16 +1287,9 @@ mod tests {
                 .expect("scheduled task")
             {
                 PlayingTask::Ai(spec) => {
-                    let cand = choose_action(&spec.view, spec.preset, spec.step_seed);
+                    let cand = drive_ai_spec(&mut ai_seats, &spec);
                     session
-                        .complete_ai_action(
-                            spec.generation,
-                            spec.task_token,
-                            spec.seat,
-                            spec.prompt_id,
-                            cand,
-                            &no_ai,
-                        )
+                        .complete_ai_action(spec.key(), cand, &no_ai)
                         .expect("ai step");
                 }
                 PlayingTask::Timeout(spec) => {
@@ -1271,14 +1351,7 @@ mod tests {
 
         // Stale AI task completes -> MUST also be rejected!
         let stale_ai_res = session
-            .complete_ai_action(
-                ai_spec.generation,
-                ai_spec.task_token,
-                ai_spec.seat,
-                ai_spec.prompt_id,
-                Action::Pass,
-                &no_ai,
-            )
+            .complete_ai_action(ai_spec.key(), Action::Pass, &no_ai)
             .expect("stale AI must not error");
         assert!(stale_ai_res.is_none(), "stale AI task must be ignored");
 
