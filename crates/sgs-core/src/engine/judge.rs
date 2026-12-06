@@ -8,7 +8,6 @@ use crate::engine::{
     FrameReturn, deliver_return_to_parent, push_trigger_window, push_trigger_window_for,
 };
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{NullifyContext, PromptKind, RespondKind, SelectCardsReason};
 use crate::queries::has_delayed_trick;
 use crate::skills::{SkillId, Timing};
 use crate::state::{
@@ -425,33 +424,6 @@ fn has_pending_move_above(state: &GameState, from_idx: usize, card_id: CardId) -
     })
 }
 
-/// Eligible retrial cards for `seat` (respecting `black_only`, `allow_equip`, and Yijue hand ban).
-pub(crate) fn eligible_retrial_cards(
-    state: &GameState,
-    seat: Seat,
-    black_only: bool,
-    allow_equip: bool,
-) -> Vec<CardId> {
-    let mut cards = Vec::new();
-    if !state.players[seat.index()].hand_cards_banned_until_turn_end {
-        for &c in state.zones.hand(seat) {
-            if !black_only || card_def(c).suit.color() == CardColor::Black {
-                cards.push(c);
-            }
-        }
-    }
-    if allow_equip {
-        for slot in crate::types::EquipSlot::ALL {
-            if let Some(c) = state.zones.equip(seat, slot)
-                && (!black_only || card_def(c).suit.color() == CardColor::Black)
-            {
-                cards.push(c);
-            }
-        }
-    }
-    cards
-}
-
 /// Zero-allocation check whether `seat` has at least one eligible retrial card.
 pub(crate) fn has_eligible_retrial_card(
     state: &GameState,
@@ -498,60 +470,6 @@ pub(crate) fn step_retrial(state: &mut GameState) -> bool {
 
     state.open_decision(frame.retrier);
     true
-}
-
-/// Build the `PromptKind::RespondCard` owned by the awaiting `NullifyFrame`.
-pub(crate) fn nullify_prompt(frame: &NullifyFrame) -> PromptKind {
-    PromptKind::RespondCard {
-        respond_kind: RespondKind::Use,
-        required_cards: vec![CardKind::Nullification],
-        min_count: 1,
-        max_count: 1,
-        allow_pass: true,
-        nullify_ctx: Some(NullifyContext {
-            trick_kind: frame.trick_kind,
-            target_seat: frame.target_seat,
-            depth: frame.depth,
-            currently_effective: frame.currently_effective,
-        }),
-        dying_ctx: None,
-        source_seat: frame.source_seat,
-        target_seat: frame.target_seat,
-    }
-}
-
-/// Build the `PromptKind::SelectCards` owned by the awaiting `RetrialFrame`.
-pub(crate) fn retrial_prompt(state: &GameState, frame: &RetrialFrame) -> PromptKind {
-    PromptKind::SelectCards {
-        min_count: 1,
-        max_count: 1,
-        allow_pass: true,
-        selectable_cards: eligible_retrial_cards(
-            state,
-            frame.retrier,
-            frame.black_only,
-            frame.allow_equip,
-        ),
-        reason: SelectCardsReason::Retrial,
-        is_combinatorial: false,
-    }
-}
-
-#[inline]
-pub(crate) fn is_retrial_card_eligible(
-    state: &GameState,
-    frame: &RetrialFrame,
-    card_id: CardId,
-) -> bool {
-    let zone_ok = match state.zones.zone_of(card_id) {
-        Zone::Hand(s) => {
-            s == frame.retrier
-                && !state.players[frame.retrier.index()].hand_cards_banned_until_turn_end
-        }
-        Zone::EquipmentZone(s, _) => frame.allow_equip && s == frame.retrier,
-        _ => false,
-    };
-    zone_ok && (!frame.black_only || card_def(card_id).suit.color() == CardColor::Black)
 }
 
 /// Apply `Action::Pass` or `Action::ConfirmCards` to the awaiting `RetrialFrame`.

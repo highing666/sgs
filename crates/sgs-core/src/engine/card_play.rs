@@ -13,25 +13,26 @@ use crate::queries::{
 };
 use crate::skills::{SkillId, Timing};
 use crate::state::GameState;
-use crate::types::{CardColor, CardId, CardKind, CardPlay, EquipSlot, Seat, Zone};
+use crate::types::{
+    CARD_COUNT, CardColor, CardId, CardKind, CardPlay, EquipSlot, FixedVec, Seat, Suit, Zone,
+};
 
 // =============================================================================
 // Shared Declarative Virtual Card Conversion Table (PlayPhase + RequestCard)
 // =============================================================================
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CardColorFilter {
+pub(crate) enum CardFilter {
     Any,
-    #[allow(dead_code)]
-    Red,
-    #[allow(dead_code)]
-    Black,
+    Color(CardColor),
+    Suit(Suit),
+    Kind(CardKind),
+    IsSlash,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SourceZoneRule {
     HandOnly,
-    #[allow(dead_code)]
     HandOrEquip,
 }
 
@@ -41,37 +42,209 @@ pub(crate) struct VirtualConversionSpec {
     pub source: SkillSource,
     pub equip_slot: Option<EquipSlot>,
     pub card_count: u8,
-    pub color_filter: CardColorFilter,
+    pub card_filter: CardFilter,
     pub zone_rule: SourceZoneRule,
     pub output_kind: CardKind,
     pub allow_play_phase: bool,
     pub allow_use_response: bool,
     pub allow_respond: bool,
+    pub same_suit_pair: bool,
+    pub allow_recast: bool,
+    pub outside_own_turn_only: bool,
 }
 
-/// Static declarative table of `Virtual Card` conversion skills shared by `Phase::Play` and `RespondCard`.
-/// M2 general conversion skills (Wusheng, Longdan, Guose, Qixi, Luanji, Jijiu) register here once.
-pub(crate) const VIRTUAL_CONVERSIONS: &[VirtualConversionSpec] = &[VirtualConversionSpec {
-    skill_id: SkillId::Spear,
-    source: SkillSource::Equipment,
-    equip_slot: Some(EquipSlot::Weapon),
-    card_count: 2,
-    color_filter: CardColorFilter::Any,
-    zone_rule: SourceZoneRule::HandOnly,
-    output_kind: CardKind::Slash,
-    allow_play_phase: true,
-    allow_use_response: true,
-    allow_respond: true,
-}];
+/// Static declarative table of all 10 pure `Virtual Card` conversion skills shared by
+/// `Phase::Play` and `RespondCard` (`Longdan` registers one entry per direction).
+pub(crate) const VIRTUAL_CONVERSIONS: &[VirtualConversionSpec] = &[
+    // 1. 【丈八蛇矛】 2 Hand -> Slash
+    VirtualConversionSpec {
+        skill_id: SkillId::Spear,
+        source: SkillSource::Equipment,
+        equip_slot: Some(EquipSlot::Weapon),
+        card_count: 2,
+        card_filter: CardFilter::Any,
+        zone_rule: SourceZoneRule::HandOnly,
+        output_kind: CardKind::Slash,
+        allow_play_phase: true,
+        allow_use_response: true,
+        allow_respond: true,
+        same_suit_pair: false,
+        allow_recast: false,
+        outside_own_turn_only: false,
+    },
+    // 2. 【武圣】 1 Red Hand/Equip -> Slash
+    VirtualConversionSpec {
+        skill_id: SkillId::Wusheng,
+        source: SkillSource::General,
+        equip_slot: None,
+        card_count: 1,
+        card_filter: CardFilter::Color(CardColor::Red),
+        zone_rule: SourceZoneRule::HandOrEquip,
+        output_kind: CardKind::Slash,
+        allow_play_phase: true,
+        allow_use_response: true,
+        allow_respond: true,
+        same_suit_pair: false,
+        allow_recast: false,
+        outside_own_turn_only: false,
+    },
+    // 3a. 【龙胆】 1 Hand Jink -> Slash (unambiguous PlayPhase entry)
+    VirtualConversionSpec {
+        skill_id: SkillId::Longdan,
+        source: SkillSource::General,
+        equip_slot: None,
+        card_count: 1,
+        card_filter: CardFilter::Kind(CardKind::Jink),
+        zone_rule: SourceZoneRule::HandOnly,
+        output_kind: CardKind::Slash,
+        allow_play_phase: true,
+        allow_use_response: true,
+        allow_respond: true,
+        same_suit_pair: false,
+        allow_recast: false,
+        outside_own_turn_only: false,
+    },
+    // 3b. 【龙胆】 1 Hand Slash -> Jink (response-only)
+    VirtualConversionSpec {
+        skill_id: SkillId::Longdan,
+        source: SkillSource::General,
+        equip_slot: None,
+        card_count: 1,
+        card_filter: CardFilter::IsSlash,
+        zone_rule: SourceZoneRule::HandOnly,
+        output_kind: CardKind::Jink,
+        allow_play_phase: false,
+        allow_use_response: true,
+        allow_respond: true,
+        same_suit_pair: false,
+        allow_recast: false,
+        outside_own_turn_only: false,
+    },
+    // 4. 【倾国】 1 Black Hand -> Jink (response-only)
+    VirtualConversionSpec {
+        skill_id: SkillId::Qingguo,
+        source: SkillSource::General,
+        equip_slot: None,
+        card_count: 1,
+        card_filter: CardFilter::Color(CardColor::Black),
+        zone_rule: SourceZoneRule::HandOnly,
+        output_kind: CardKind::Jink,
+        allow_play_phase: false,
+        allow_use_response: true,
+        allow_respond: true,
+        same_suit_pair: false,
+        allow_recast: false,
+        outside_own_turn_only: false,
+    },
+    // 5. 【火计】 1 Red Hand -> FireAttack
+    VirtualConversionSpec {
+        skill_id: SkillId::Huoji,
+        source: SkillSource::General,
+        equip_slot: None,
+        card_count: 1,
+        card_filter: CardFilter::Color(CardColor::Red),
+        zone_rule: SourceZoneRule::HandOnly,
+        output_kind: CardKind::FireAttack,
+        allow_play_phase: true,
+        allow_use_response: false,
+        allow_respond: false,
+        same_suit_pair: false,
+        allow_recast: false,
+        outside_own_turn_only: false,
+    },
+    // 6. 【看破】 1 Black Hand -> Nullification (Use response only)
+    VirtualConversionSpec {
+        skill_id: SkillId::Kanpo,
+        source: SkillSource::General,
+        equip_slot: None,
+        card_count: 1,
+        card_filter: CardFilter::Color(CardColor::Black),
+        zone_rule: SourceZoneRule::HandOnly,
+        output_kind: CardKind::Nullification,
+        allow_play_phase: false,
+        allow_use_response: true,
+        allow_respond: false,
+        same_suit_pair: false,
+        allow_recast: false,
+        outside_own_turn_only: false,
+    },
+    // 7. 【连环】 1 Club Hand -> IronChain (with Recast)
+    VirtualConversionSpec {
+        skill_id: SkillId::Lianhuan,
+        source: SkillSource::General,
+        equip_slot: None,
+        card_count: 1,
+        card_filter: CardFilter::Suit(Suit::Club),
+        zone_rule: SourceZoneRule::HandOnly,
+        output_kind: CardKind::IronChain,
+        allow_play_phase: true,
+        allow_use_response: false,
+        allow_respond: false,
+        same_suit_pair: false,
+        allow_recast: true,
+        outside_own_turn_only: false,
+    },
+    // 8. 【奇袭】 1 Black Hand/Equip -> Dismantlement
+    VirtualConversionSpec {
+        skill_id: SkillId::Qixi,
+        source: SkillSource::General,
+        equip_slot: None,
+        card_count: 1,
+        card_filter: CardFilter::Color(CardColor::Black),
+        zone_rule: SourceZoneRule::HandOrEquip,
+        output_kind: CardKind::Dismantlement,
+        allow_play_phase: true,
+        allow_use_response: false,
+        allow_respond: false,
+        same_suit_pair: false,
+        allow_recast: false,
+        outside_own_turn_only: false,
+    },
+    // 9. 【乱击】 2 same-suit Hand -> ArcheryAttack
+    VirtualConversionSpec {
+        skill_id: SkillId::Luanji,
+        source: SkillSource::General,
+        equip_slot: None,
+        card_count: 2,
+        card_filter: CardFilter::Any,
+        zone_rule: SourceZoneRule::HandOnly,
+        output_kind: CardKind::ArcheryAttack,
+        allow_play_phase: true,
+        allow_use_response: false,
+        allow_respond: false,
+        same_suit_pair: true,
+        allow_recast: false,
+        outside_own_turn_only: false,
+    },
+    // 10. 【急救】 1 Red Hand/Equip -> Peach (Use response outside own Turn)
+    VirtualConversionSpec {
+        skill_id: SkillId::Jijiu,
+        source: SkillSource::General,
+        equip_slot: None,
+        card_count: 1,
+        card_filter: CardFilter::Color(CardColor::Red),
+        zone_rule: SourceZoneRule::HandOrEquip,
+        output_kind: CardKind::Peach,
+        allow_play_phase: false,
+        allow_use_response: true,
+        allow_respond: false,
+        same_suit_pair: false,
+        allow_recast: false,
+        outside_own_turn_only: true,
+    },
+];
 
-pub(crate) fn conversion_spec(skill_id: SkillId) -> Option<&'static VirtualConversionSpec> {
+pub(crate) fn play_conversion_spec(skill_id: SkillId) -> Option<&'static VirtualConversionSpec> {
     VIRTUAL_CONVERSIONS
         .iter()
-        .find(|spec| spec.skill_id == skill_id)
+        .find(|spec| spec.skill_id == skill_id && spec.allow_play_phase)
 }
 
 fn seat_owns_conversion_skill(state: &GameState, seat: Seat, spec: &VirtualConversionSpec) -> bool {
     if !state.players[seat.index()].alive {
+        return false;
+    }
+    if spec.outside_own_turn_only && state.active_turn_seat == seat {
         return false;
     }
     match spec.source {
@@ -87,12 +260,7 @@ fn seat_owns_conversion_skill(state: &GameState, seat: Seat, spec: &VirtualConve
             _ => false,
         },
         SkillSource::General => {
-            let p = &state.players[seat.index()];
-            let meta = crate::skills::skill_meta(spec.skill_id);
-            if p.skills_sealed_until_turn_end && !meta.is_locked {
-                return false;
-            }
-            p.extra_skills.contains(&spec.skill_id)
+            crate::engine::skills::seat_has_active_skill(state, seat, spec.skill_id)
         }
     }
 }
@@ -103,12 +271,13 @@ fn card_matches_conversion(
     spec: &VirtualConversionSpec,
     card_id: CardId,
 ) -> bool {
+    let Some(zone) = state.zones.try_zone_of(card_id) else {
+        return false;
+    };
     let hand_banned = state.players[seat.index()].hand_cards_banned_until_turn_end;
     let in_zone = match spec.zone_rule {
-        SourceZoneRule::HandOnly => {
-            !hand_banned && state.zones.zone_of(card_id) == Zone::Hand(seat)
-        }
-        SourceZoneRule::HandOrEquip => match state.zones.zone_of(card_id) {
+        SourceZoneRule::HandOnly => !hand_banned && zone == Zone::Hand(seat),
+        SourceZoneRule::HandOrEquip => match zone {
             Zone::Hand(s) => s == seat && !hand_banned,
             Zone::EquipmentZone(s, _) => s == seat,
             _ => false,
@@ -117,10 +286,13 @@ fn card_matches_conversion(
     if !in_zone {
         return false;
     }
-    match spec.color_filter {
-        CardColorFilter::Any => true,
-        CardColorFilter::Red => card_def(card_id).suit.color() == CardColor::Red,
-        CardColorFilter::Black => card_def(card_id).suit.color() == CardColor::Black,
+    let def = card_def(card_id);
+    match spec.card_filter {
+        CardFilter::Any => true,
+        CardFilter::Color(color) => def.suit.color() == color,
+        CardFilter::Suit(suit) => def.suit == suit,
+        CardFilter::Kind(kind) => def.kind == kind,
+        CardFilter::IsSlash => def.kind.is_slash(),
     }
 }
 
@@ -182,6 +354,13 @@ fn validate_conversion_cards(
             )));
         }
     }
+    if spec.same_suit_pair && cards.len() == 2 && card_def(cards[0]).suit != card_def(cards[1]).suit
+    {
+        return Err(ActionError::InvalidCardSelection(format!(
+            "{:?} requires 2 cards of the same suit",
+            spec.skill_id
+        )));
+    }
     Ok(CardPlay::from_virtual(
         spec.output_kind,
         cards,
@@ -199,33 +378,34 @@ pub(crate) fn validate_response_conversion(
     cards: &[CardId],
     as_card: Option<CardKind>,
 ) -> Result<(), ActionError> {
-    if let Some(res) = crate::engine::skills::validate_general_conversion_response(
-        state,
-        seat,
-        skill_id,
-        respond_kind,
-        required_cards,
-        cards,
-        as_card,
-    ) {
-        return res;
+    let mut matched_any = false;
+    let mut last_err: Option<ActionError> = None;
+    for spec in VIRTUAL_CONVERSIONS {
+        if spec.skill_id != skill_id {
+            continue;
+        }
+        let mode_ok = match respond_kind {
+            RespondKind::Use => spec.allow_use_response,
+            RespondKind::Respond => spec.allow_respond,
+            RespondKind::Discard => false,
+        };
+        if !mode_ok
+            || !required_cards.contains(&spec.output_kind)
+            || !seat_owns_conversion_skill(state, seat, spec)
+        {
+            continue;
+        }
+        matched_any = true;
+        match validate_conversion_cards(state, seat, spec, cards, as_card) {
+            Ok(_) => return Ok(()),
+            Err(err) => last_err = Some(err),
+        }
     }
-    let Some(spec) = conversion_spec(skill_id) else {
-        return Err(ActionError::InvalidSkillChoice(skill_id));
-    };
-    let mode_ok = match respond_kind {
-        RespondKind::Use => spec.allow_use_response,
-        RespondKind::Respond => spec.allow_respond,
-        RespondKind::Discard => false,
-    };
-    if !mode_ok
-        || !seat_owns_conversion_skill(state, seat, spec)
-        || !required_cards.contains(&spec.output_kind)
-    {
-        return Err(ActionError::InvalidSkillChoice(skill_id));
+    if matched_any {
+        Err(last_err.unwrap_or(ActionError::InvalidSkillChoice(skill_id)))
+    } else {
+        Err(ActionError::InvalidSkillChoice(skill_id))
     }
-    let _ = validate_conversion_cards(state, seat, spec, cards, as_card)?;
-    Ok(())
 }
 
 /// Enumerate bounded legal `Action::SubmitResponse` candidates for any active conversion skills.
@@ -271,6 +451,9 @@ pub(crate) fn enumerate_response_conversions(
             2 => {
                 'pair: for i in 0..pool.len() {
                     for j in (i + 1)..pool.len() {
+                        if spec.same_suit_pair && card_def(pool[i]).suit != card_def(pool[j]).suit {
+                            continue;
+                        }
                         out.push(Action::SubmitResponse {
                             cards: vec![pool[i], pool[j]],
                             as_card: Some(spec.output_kind),
@@ -286,18 +469,11 @@ pub(crate) fn enumerate_response_conversions(
             _ => {}
         }
     }
-    crate::engine::skills::enumerate_general_conversion_response(
-        state,
-        seat,
-        respond_kind,
-        required_cards,
-        out,
-    );
 }
 
 /// Pick up to one representative pair per distinct 2-card virtual color outcome
 /// (`Red+Red -> Red`, `Black+Black -> Black`, `Red+Black -> Colorless`) in a single O(n) pass.
-fn representative_two_card_pairs(pool: &[CardId]) -> crate::types::FixedVec<[CardId; 2], 3> {
+fn representative_two_card_pairs(pool: &[CardId]) -> FixedVec<[CardId; 2], 3> {
     let mut red1 = None;
     let mut red2 = None;
     let mut blk1 = None;
@@ -323,7 +499,7 @@ fn representative_two_card_pairs(pool: &[CardId]) -> crate::types::FixedVec<[Car
             break;
         }
     }
-    let mut pairs = crate::types::FixedVec::new();
+    let mut pairs = FixedVec::new();
     if let (Some(a), Some(b)) = (red1, red2) {
         pairs.push([a, b]);
     }
@@ -336,24 +512,90 @@ fn representative_two_card_pairs(pool: &[CardId]) -> crate::types::FixedVec<[Car
     pairs
 }
 
-fn targets_for_conversion_play(state: &GameState, seat: Seat, play: &CardPlay) -> Vec<Vec<Seat>> {
-    let Some(rule) = play_spec_for_card(state, seat, play, false) else {
+/// Pick up to one canonical representative same-suit pair per suit (Spade/Heart/Club/Diamond)
+/// so both Black and Red virtual trick colors are always tested and represented.
+fn representative_same_suit_pairs(pool: &[CardId]) -> FixedVec<[CardId; 2], 4> {
+    let mut first: [Option<CardId>; 4] = [None; 4];
+    let mut second: [Option<CardId>; 4] = [None; 4];
+    for &c in pool {
+        let idx = match card_def(c).suit {
+            Suit::Spade => 0,
+            Suit::Heart => 1,
+            Suit::Club => 2,
+            Suit::Diamond => 3,
+        };
+        if first[idx].is_none() {
+            first[idx] = Some(c);
+        } else if second[idx].is_none() {
+            second[idx] = Some(c);
+        }
+    }
+    let mut pairs = FixedVec::new();
+    for s in 0..4 {
+        if let (Some(a), Some(b)) = (first[s], second[s]) {
+            pairs.push([a, b]);
+        }
+    }
+    pairs
+}
+
+fn targets_for_conversion_play(
+    state: &GameState,
+    seat: Seat,
+    play: &CardPlay,
+    allow_halberd: bool,
+) -> Vec<Vec<Seat>> {
+    let Some(rule) = play_spec_for_card(state, seat, play, allow_halberd) else {
         return Vec::new();
     };
     match rule {
         TargetRule::SelfOnly | TargetRule::AutoAll => {
-            if play_spec_has_legal_play(state, seat, play, false) {
+            if play_spec_has_legal_play(state, seat, play, allow_halberd) {
                 vec![Vec::new()]
             } else {
                 Vec::new()
             }
         }
-        TargetRule::Explicit { .. } => alive_seats_in_order(state, seat)
-            .iter()
-            .copied()
-            .filter(|&t| is_valid_card_target(state, seat, play, t))
-            .map(|t| vec![t])
-            .collect(),
+        TargetRule::Explicit { max, .. } => {
+            let mut valid = FixedVec::<Seat, 8>::new();
+            for &t in alive_seats_in_order(state, seat).iter() {
+                if is_valid_card_target(state, seat, play, t) {
+                    valid.push(t);
+                }
+            }
+            let vt = valid.as_slice();
+            let mut out = Vec::new();
+            for &t in vt {
+                out.push(vec![t]);
+            }
+            if max >= 2 {
+                let mut pairs = 0usize;
+                'pair_loop: for i in 0..vt.len() {
+                    for j in (i + 1)..vt.len() {
+                        out.push(vec![vt[i], vt[j]]);
+                        pairs += 1;
+                        if pairs >= 28 {
+                            break 'pair_loop;
+                        }
+                    }
+                }
+            }
+            if max >= 3 {
+                let mut triples = 0usize;
+                'triple_loop: for i in 0..vt.len() {
+                    for j in (i + 1)..vt.len() {
+                        for k in (j + 1)..vt.len() {
+                            out.push(vec![vt[i], vt[j], vt[k]]);
+                            triples += 1;
+                            if triples >= 16 {
+                                break 'triple_loop;
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        }
         TargetRule::CollateralPair => collateral_target_hints(state, seat, play)
             .1
             .into_iter()
@@ -378,18 +620,23 @@ pub(crate) fn compute_usable_skills(state: &GameState, seat: Seat) -> Vec<Usable
         if pool.len() < need {
             continue;
         }
+        let allow_halberd = spec.source == SkillSource::General;
         let has_legal = match need {
             1 => pool.iter().any(|&c| {
                 let play = CardPlay::from_virtual(spec.output_kind, &[c], Some(spec.skill_id));
-                play_spec_has_legal_play(state, seat, &play, false)
+                play_spec_has_legal_play(state, seat, &play, allow_halberd)
+            }),
+            2 if spec.same_suit_pair => representative_same_suit_pairs(&pool).iter().any(|pair| {
+                let play = CardPlay::from_virtual(spec.output_kind, pair, Some(spec.skill_id));
+                play_spec_has_legal_play(state, seat, &play, allow_halberd)
             }),
             2 => representative_two_card_pairs(&pool).iter().any(|pair| {
                 let play = CardPlay::from_virtual(spec.output_kind, pair, Some(spec.skill_id));
-                play_spec_has_legal_play(state, seat, &play, false)
+                play_spec_has_legal_play(state, seat, &play, allow_halberd)
             }),
             _ => {
                 let dummy = CardPlay::from_virtual(spec.output_kind, &[], Some(spec.skill_id));
-                play_spec_has_legal_play(state, seat, &dummy, false)
+                play_spec_has_legal_play(state, seat, &dummy, allow_halberd)
             }
         };
         if has_legal {
@@ -400,7 +647,6 @@ pub(crate) fn compute_usable_skills(state: &GameState, seat: Seat) -> Vec<Usable
             });
         }
     }
-    crate::engine::skills::collect_general_conversion_hints(state, seat, &mut hints);
     crate::engine::skills::collect_active_skill_hints(state, seat, &mut hints);
     hints
 }
@@ -499,7 +745,6 @@ pub(crate) fn enumerate_play_phase_legal_actions(
         }
     }
     enumerate_play_phase_conversions(state, seat, usable_skills, out);
-    crate::engine::skills::enumerate_general_conversion_play(state, seat, out);
     crate::engine::skills::enumerate_active_skill_actions(state, seat, out);
     out.push(Action::EndPlayPhase);
 }
@@ -512,7 +757,7 @@ fn enumerate_play_phase_conversions(
     out: &mut Vec<Action>,
 ) {
     for hint in usable_skills {
-        let Some(spec) = conversion_spec(hint.skill_id) else {
+        let Some(spec) = play_conversion_spec(hint.skill_id) else {
             continue;
         };
         let pool = eligible_conversion_cards(state, seat, spec);
@@ -520,12 +765,27 @@ fn enumerate_play_phase_conversions(
         if pool.len() < need {
             continue;
         }
-        let mut added = 0usize;
         match need {
             1 => {
+                let allow_halberd = spec.source == SkillSource::General;
+                let mut added = 0usize;
                 'single: for &c in &pool {
+                    if spec.allow_recast {
+                        out.push(Action::UseCard {
+                            cards: vec![c],
+                            targets: Vec::new(),
+                            as_card: Some(spec.output_kind),
+                            recast: true,
+                            skill_id: Some(spec.skill_id),
+                        });
+                        added += 1;
+                        if added >= 32 {
+                            break 'single;
+                        }
+                    }
                     let play = CardPlay::from_virtual(spec.output_kind, &[c], Some(spec.skill_id));
-                    let target_sets = targets_for_conversion_play(state, seat, &play);
+                    let target_sets =
+                        targets_for_conversion_play(state, seat, &play, allow_halberd);
                     for targets in target_sets {
                         out.push(Action::UseCard {
                             cards: vec![c],
@@ -542,57 +802,81 @@ fn enumerate_play_phase_conversions(
                 }
             }
             2 => {
-                // Emit representative color pairs first so Red+Red (e.g. Zhaxiang no-distance Red Slash)
-                // is never starved out of the bounded 32-action cap by earlier Black pairs.
-                let reps = representative_two_card_pairs(&pool);
-                'reps: for &pair in reps.iter() {
-                    let play = CardPlay::from_virtual(spec.output_kind, &pair, Some(spec.skill_id));
-                    let target_sets = targets_for_conversion_play(state, seat, &play);
-                    for targets in target_sets {
-                        out.push(Action::UseCard {
-                            cards: vec![pair[0], pair[1]],
-                            targets,
-                            as_card: Some(spec.output_kind),
-                            recast: false,
-                            skill_id: Some(spec.skill_id),
-                        });
-                        added += 1;
-                        if added >= 32 {
-                            break 'reps;
-                        }
-                    }
-                }
-                if added < 32 {
-                    'pair: for i in 0..pool.len() {
-                        for j in (i + 1)..pool.len() {
-                            let pair = [pool[i], pool[j]];
-                            if reps.iter().any(|&r| r == pair) {
-                                continue;
-                            }
-                            let play = CardPlay::from_virtual(
-                                spec.output_kind,
-                                &pair,
-                                Some(spec.skill_id),
-                            );
-                            let target_sets = targets_for_conversion_play(state, seat, &play);
-                            for targets in target_sets {
-                                out.push(Action::UseCard {
-                                    cards: vec![pair[0], pair[1]],
-                                    targets,
-                                    as_card: Some(spec.output_kind),
-                                    recast: false,
-                                    skill_id: Some(spec.skill_id),
-                                });
-                                added += 1;
-                                if added >= 32 {
-                                    break 'pair;
-                                }
-                            }
-                        }
-                    }
-                }
+                let cap = if spec.same_suit_pair { 16 } else { 32 };
+                enumerate_two_card_conversions(
+                    state,
+                    seat,
+                    spec,
+                    &pool,
+                    spec.same_suit_pair,
+                    cap,
+                    out,
+                );
             }
             _ => {}
+        }
+    }
+}
+
+/// Emit representative 2-card pairs first (per-suit when `same_suit_pair`, or per-color
+/// outcome otherwise) followed by remaining distinct pairs up to `cap`, preserving deterministic
+/// enumeration order.
+fn enumerate_two_card_conversions(
+    state: &GameState,
+    seat: Seat,
+    spec: &VirtualConversionSpec,
+    pool: &[CardId],
+    same_suit_pair: bool,
+    cap: usize,
+    out: &mut Vec<Action>,
+) {
+    let allow_halberd = spec.source == SkillSource::General;
+    let same_suit_reps;
+    let color_reps;
+    let reps: &[[CardId; 2]] = if same_suit_pair {
+        same_suit_reps = representative_same_suit_pairs(pool);
+        same_suit_reps.as_slice()
+    } else {
+        color_reps = representative_two_card_pairs(pool);
+        color_reps.as_slice()
+    };
+
+    let mut added = 0usize;
+    let mut emit_pair = |pair: [CardId; 2]| -> bool {
+        let play = CardPlay::from_virtual(spec.output_kind, &pair, Some(spec.skill_id));
+        for targets in targets_for_conversion_play(state, seat, &play, allow_halberd) {
+            out.push(Action::UseCard {
+                cards: vec![pair[0], pair[1]],
+                targets,
+                as_card: Some(spec.output_kind),
+                recast: false,
+                skill_id: Some(spec.skill_id),
+            });
+            added += 1;
+            if added >= cap {
+                return true;
+            }
+        }
+        false
+    };
+
+    for &pair in reps {
+        if emit_pair(pair) {
+            return;
+        }
+    }
+    for i in 0..pool.len() {
+        for j in (i + 1)..pool.len() {
+            if same_suit_pair && card_def(pool[i]).suit != card_def(pool[j]).suit {
+                continue;
+            }
+            let pair = [pool[i], pool[j]];
+            if reps.contains(&pair) {
+                continue;
+            }
+            if emit_pair(pair) {
+                return;
+            }
         }
     }
 }
@@ -799,6 +1083,9 @@ pub(crate) fn compute_playable_cards(state: &GameState, seat: Seat) -> Vec<Playa
 
 #[inline]
 fn is_valid_collateral_victim(state: &GameState, armed: Seat, victim: Seat) -> bool {
+    if armed.0 >= crate::types::SEAT_COUNT || victim.0 >= crate::types::SEAT_COUNT {
+        return false;
+    }
     in_attack_range(state, armed, victim)
         && !crate::engine::skills::is_card_target_immune(
             state,
@@ -845,25 +1132,54 @@ pub(crate) fn validate_play_phase_use_card(
     recast: bool,
     skill_id: Option<SkillId>,
 ) -> Result<(), ActionError> {
+    if let Some(&bad) = targets.iter().find(|t| t.0 >= crate::types::SEAT_COUNT) {
+        return Err(ActionError::InvalidTargetSelection(format!(
+            "target {bad:?} is out of range"
+        )));
+    }
     let (play, allow_halberd) = if let Some(sid) = skill_id {
-        if let Some(res) = crate::engine::skills::validate_general_conversion_use(
-            state, actor, sid, cards, targets, as_card, recast,
-        ) {
-            return res;
+        // Thin UseCard bridge for dual-mode Guose (stays in active-skill module).
+        if sid == SkillId::Guose {
+            if recast {
+                return Err(ActionError::InvalidCardSelection(
+                    "Guose Indulgence cannot be recasted".into(),
+                ));
+            }
+            if let Some(k) = as_card
+                && k != CardKind::Indulgence
+            {
+                return Err(ActionError::InvalidCardSelection(format!(
+                    "Guose only converts into Indulgence, got {k:?}"
+                )));
+            }
+            if let Some(&bad) = cards.iter().find(|c| c.index() >= CARD_COUNT) {
+                return Err(ActionError::InvalidCardSelection(format!(
+                    "card {bad:?} is out of range"
+                )));
+            }
+            return crate::engine::skills::validate_active_skill(
+                state,
+                actor,
+                SkillId::Guose,
+                cards,
+                targets,
+                Some(0),
+            )
+            .unwrap_or(Err(ActionError::InvalidSkillChoice(SkillId::Guose)));
         }
-        if recast {
+        let Some(spec) = play_conversion_spec(sid) else {
+            return Err(ActionError::InvalidSkillChoice(sid));
+        };
+        if !seat_owns_conversion_skill(state, actor, spec) {
+            return Err(ActionError::InvalidSkillChoice(sid));
+        }
+        if recast && !spec.allow_recast {
             return Err(ActionError::InvalidCardSelection(
                 "recast cannot be combined with a conversion skill".into(),
             ));
         }
-        let Some(spec) = conversion_spec(sid) else {
-            return Err(ActionError::InvalidSkillChoice(sid));
-        };
-        if !spec.allow_play_phase || !seat_owns_conversion_skill(state, actor, spec) {
-            return Err(ActionError::InvalidSkillChoice(sid));
-        }
         let play = validate_conversion_cards(state, actor, spec, cards, as_card)?;
-        (play, false)
+        (play, spec.source == SkillSource::General)
     } else {
         if state.players[actor.index()].hand_cards_banned_until_turn_end {
             return Err(ActionError::InvalidCardSelection(
@@ -878,7 +1194,7 @@ pub(crate) fn validate_play_phase_use_card(
             });
         }
         let card_id = cards[0];
-        if state.zones.zone_of(card_id) != Zone::Hand(actor) {
+        if state.zones.try_zone_of(card_id) != Some(Zone::Hand(actor)) {
             return Err(ActionError::InvalidCardSelection(format!(
                 "card {card_id:?} is not in {actor:?}'s hand"
             )));
@@ -1009,6 +1325,16 @@ pub(crate) fn validate_play_phase_active_skill(
     targets: &[Seat],
     option: Option<u8>,
 ) -> Result<(), ActionError> {
+    if let Some(&bad) = cards.iter().find(|c| c.index() >= CARD_COUNT) {
+        return Err(ActionError::InvalidCardSelection(format!(
+            "card {bad:?} is out of range"
+        )));
+    }
+    if let Some(&bad) = targets.iter().find(|t| t.0 >= crate::types::SEAT_COUNT) {
+        return Err(ActionError::InvalidTargetSelection(format!(
+            "target {bad:?} is out of range"
+        )));
+    }
     if let Some(res) =
         crate::engine::skills::validate_active_skill(state, actor, skill_id, cards, targets, option)
     {
@@ -1017,7 +1343,7 @@ pub(crate) fn validate_play_phase_active_skill(
     if option.is_some() {
         return Err(ActionError::InvalidSkillChoice(skill_id));
     }
-    let Some(spec) = conversion_spec(skill_id) else {
+    let Some(spec) = play_conversion_spec(skill_id) else {
         return Err(ActionError::InvalidSkillChoice(skill_id));
     };
     validate_play_phase_use_card(
@@ -1059,15 +1385,20 @@ pub(crate) fn apply_play_phase_use_card<S: EventSink>(
     skill_id: Option<SkillId>,
     sink: &mut S,
 ) {
-    if let Some(sid) = skill_id
-        && crate::engine::skills::apply_general_conversion_use(
-            state, actor, sid, &cards, &targets, recast, sink,
-        )
-    {
+    if skill_id == Some(SkillId::Guose) {
+        crate::engine::skills::apply_active_skill(
+            state,
+            actor,
+            SkillId::Guose,
+            &cards,
+            &targets,
+            Some(0),
+            sink,
+        );
         return;
     }
     let play = if let Some(sid) = skill_id {
-        let Some(spec) = conversion_spec(sid) else {
+        let Some(spec) = play_conversion_spec(sid) else {
             return;
         };
         sink.emit(GameEvent::SkillTriggered {
@@ -1094,8 +1425,7 @@ pub(crate) fn apply_play_phase_use_card<S: EventSink>(
                 + usize::from(crate::engine::skills::slash_extra_targets(
                     state, actor, &play,
                 ));
-            if skill_id.is_none()
-                && targets.len() > base_max_without_halberd
+            if targets.len() > base_max_without_halberd
                 && equip::halberd_active(state, actor, &play)
             {
                 sink.emit(GameEvent::SkillTriggered {

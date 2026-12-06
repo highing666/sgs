@@ -11,7 +11,7 @@ use crate::engine::movement::{push_move_cards, reshuffle_discard_into_draw_pile}
 use crate::engine::push_trigger_window;
 use crate::engine::request_card::{CardRequest, push_request_card};
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{PromptKind, RespondKind, SelectCardsReason};
+use crate::protocol::RespondKind;
 use crate::queries::{alive_seats_in_order, is_valid_card_target};
 use crate::skills::Timing;
 use crate::state::{
@@ -149,32 +149,6 @@ pub fn push_multi_trick<S: EventSink>(
     if !moves.is_empty() {
         push_move_cards(state, &moves, MoveReason::Use, Some(user));
     }
-}
-
-/// Inspect the active (topmost non-interrupted) `MultiTrickFrame` on the continuation stack.
-pub fn active_multi_trick_frame(state: &GameState) -> Option<&MultiTrickFrame> {
-    for entry in state.stack.iter().rev() {
-        if entry.interrupted {
-            continue;
-        }
-        if let Frame::MultiTrick(frame) = &entry.frame {
-            return Some(frame);
-        }
-    }
-    None
-}
-
-/// Remaining unclaimed `AmazingGrace` public pool cards still residing in `Zone::ProcessingZone`.
-pub(crate) fn remaining_amazing_grace_cards(state: &GameState) -> Vec<CardId> {
-    let Some(frame) = active_multi_trick_frame(state) else {
-        return Vec::new();
-    };
-    frame
-        .amazing_grace_pool
-        .iter()
-        .copied()
-        .filter(|&c| state.zones.zone_of(c) == Zone::ProcessingZone)
-        .collect()
 }
 
 /// Apply a `RequestCard` (`Slash` / `Jink`) return directly to the owning `MultiTrickFrame`.
@@ -451,38 +425,6 @@ pub(crate) fn step_multi_trick<S: EventSink>(state: &mut GameState, sink: &mut S
             false
         }
     }
-}
-
-/// Build the `PromptKind` owned by the awaiting `MultiTrickFrame` (`AmazingGrace`).
-pub(crate) fn multi_trick_prompt(state: &GameState, frame: &MultiTrickFrame) -> Option<PromptKind> {
-    match frame.card_play.kind {
-        CardKind::AmazingGrace => Some(PromptKind::SelectCards {
-            min_count: 1,
-            max_count: 1,
-            allow_pass: false,
-            selectable_cards: remaining_amazing_grace_cards(state),
-            reason: SelectCardsReason::AmazingGrace,
-            is_combinatorial: false,
-        }),
-        _ => None,
-    }
-}
-
-pub(crate) fn multi_trick_prompt_label(frame: &MultiTrickFrame) -> Option<&'static str> {
-    match frame.card_play.kind {
-        CardKind::AmazingGrace => Some("SelectCards"),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn is_amazing_grace_card_selectable(
-    state: &GameState,
-    frame: &MultiTrickFrame,
-    card_id: CardId,
-) -> bool {
-    frame.amazing_grace_pool.contains(&card_id)
-        && state.zones.zone_of(card_id) == Zone::ProcessingZone
 }
 
 /// Apply a chosen card from the `AmazingGrace` public pool to `target`'s `Hand`.

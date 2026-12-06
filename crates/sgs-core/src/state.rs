@@ -249,6 +249,11 @@ impl CardZones {
     }
 
     #[inline]
+    pub(crate) fn try_zone_of(&self, card_id: CardId) -> Option<Zone> {
+        self.card_zone.get(card_id.index()).copied()
+    }
+
+    #[inline]
     pub fn processing_virtual_as(&self, card_id: CardId) -> Option<CardKind> {
         self.processing_virtual_as[card_id.index()]
     }
@@ -403,12 +408,14 @@ impl CardZones {
     }
 
     /// Atomically gather all hidden cards (unknown hands, hidden `SpecialPile`s of any kind,
-    /// and `DrawPile`), redistribute them while preserving exact zone counts and the 160-card
-    /// `card_zone` bijection, and return the count of redistributed hand cards per seat.
+    /// and non-pinned `DrawPile` cards), redistribute them while keeping `pinned_draw_pile` fixed
+    /// at the top of `DrawPile` and preserving exact zone counts and the 160-card `card_zone`
+    /// bijection, and return the count of redistributed hand cards per seat.
     pub(crate) fn resample_hidden_zones<R, FK, FS, FP>(
         &mut self,
         is_hand_known: FK,
         is_special_visible: FS,
+        pinned_draw_pile: &[CardId],
         mut pick_hand_card: FP,
         rng: &mut R,
     ) -> [usize; SEAT_COUNT as usize]
@@ -447,8 +454,21 @@ impl CardZones {
         }
         self.special_pile_cards = kept_special;
 
+        let mut pinned_mask = CardMask::EMPTY;
+        let mut pinned: FixedVec<CardId, 8> = FixedVec::new();
+        for &c in pinned_draw_pile {
+            if self.card_zone[c.index()] == Zone::DrawPile
+                && !pinned_mask.contains(c)
+                && pinned.try_push(c)
+            {
+                pinned_mask.insert(c);
+            }
+        }
+
         for &c in self.draw_pile.iter() {
-            pool.push(c);
+            if !pinned_mask.contains(c) {
+                pool.push(c);
+            }
         }
         self.draw_pile.clear();
 
@@ -475,6 +495,10 @@ impl CardZones {
             self.card_zone[card.index()] = Zone::SpecialPile(seat, kind);
         }
 
+        for &card in pinned.iter() {
+            self.draw_pile.push(card);
+            self.card_zone[card.index()] = Zone::DrawPile;
+        }
         while let Some(card) = pool.pop() {
             self.draw_pile.push(card);
             self.card_zone[card.index()] = Zone::DrawPile;
@@ -777,9 +801,8 @@ pub struct TriggerWindowFrame {
     pub subject_frame_idx: Option<u8>,
 }
 
-pub const EQUIP_SLOT_ALL_MASK: u8 = 0b1111;
-pub const EQUIP_SLOT_HORSES_MASK: u8 =
-    (1 << EquipSlot::OffensiveHorse.index()) | (1 << EquipSlot::DefensiveHorse.index());
+pub const EQUIP_SLOT_ALL_MASK: u8 = crate::types::EquipSlotMask::ALL.bits();
+pub const EQUIP_SLOT_HORSES_MASK: u8 = crate::types::EquipSlotMask::HORSES.bits();
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum ChooseZoneStage {
@@ -1293,19 +1316,622 @@ impl Default for LordChainFrame {
     }
 }
 
-/// Compact reusable multi-step continuation frame for M2 general skills dispatched by `skill_id`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+/// Typed target-zone discriminator for Zhang He's `Qiaobian` field-card move.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum QiaobianMoveKind {
+    Equip(EquipSlot),
+    Judge(CardKind),
+}
+
+/// Faction-scoped `Copy` continuation states for Wei multi-step `General` skills.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WeiSkillState {
+    YijiDistribute,
+    TuxiSelectTargets {
+        phase_frame_idx: Option<u8>,
+    },
+    TuxiPickLoop {
+        targets: FixedVec<Seat, 8>,
+        cursor: u8,
+    },
+    LuoshenStartJudge,
+    LuoshenAwaitJudge,
+    LuoshenAskContinue,
+    LuoshenDone,
+    QuhuAwaitPindian {
+        target: Seat,
+    },
+    QuhuResolve {
+        target: Seat,
+        won: bool,
+    },
+    QuhuSelectVictim {
+        target: Seat,
+    },
+    JiemingSelectTarget,
+    FangzhuSelectTarget,
+    QiaobianSelectDiscard {
+        phase: Phase,
+        phase_frame_idx: Option<u8>,
+    },
+    QiaobianDrawSelectTargets,
+    QiaobianDrawPickLoop {
+        targets: FixedVec<Seat, 8>,
+        cursor: u8,
+    },
+    QiaobianMoveSelectSource,
+    QiaobianMovePickCard {
+        source: Seat,
+    },
+    QiaobianMoveSelectDest {
+        source: Seat,
+        card: CardId,
+        kind: QiaobianMoveKind,
+    },
+}
+
+impl WeiSkillState {
+    #[inline]
+    pub const fn skill_id(&self) -> SkillId {
+        match self {
+            Self::YijiDistribute => SkillId::Yiji,
+            Self::TuxiSelectTargets { .. } | Self::TuxiPickLoop { .. } => SkillId::Tuxi,
+            Self::LuoshenStartJudge
+            | Self::LuoshenAwaitJudge
+            | Self::LuoshenAskContinue
+            | Self::LuoshenDone => SkillId::Luoshen,
+            Self::QuhuAwaitPindian { .. }
+            | Self::QuhuResolve { .. }
+            | Self::QuhuSelectVictim { .. } => SkillId::Quhu,
+            Self::JiemingSelectTarget => SkillId::Jieming,
+            Self::FangzhuSelectTarget => SkillId::Fangzhu,
+            Self::QiaobianSelectDiscard { .. }
+            | Self::QiaobianDrawSelectTargets
+            | Self::QiaobianDrawPickLoop { .. }
+            | Self::QiaobianMoveSelectSource
+            | Self::QiaobianMovePickCard { .. }
+            | Self::QiaobianMoveSelectDest { .. } => SkillId::Qiaobian,
+        }
+    }
+
+    fn hash_into(&self, h: &mut StableHasher) {
+        match self {
+            Self::YijiDistribute => h.write_u8(0),
+            Self::TuxiSelectTargets { phase_frame_idx } => {
+                h.write_u8(1);
+                hash_opt_u8(*phase_frame_idx, h);
+            }
+            Self::TuxiPickLoop { targets, cursor } => {
+                h.write_u8(2);
+                hash_seat_vec(targets, h);
+                h.write_u8(*cursor);
+            }
+            Self::LuoshenStartJudge => h.write_u8(3),
+            Self::LuoshenAwaitJudge => h.write_u8(4),
+            Self::LuoshenAskContinue => h.write_u8(5),
+            Self::LuoshenDone => h.write_u8(6),
+            Self::QuhuAwaitPindian { target } => {
+                h.write_u8(7);
+                h.write_u8(target.0);
+            }
+            Self::QuhuResolve { target, won } => {
+                h.write_u8(8);
+                h.write_u8(target.0);
+                h.write_bool(*won);
+            }
+            Self::QuhuSelectVictim { target } => {
+                h.write_u8(9);
+                h.write_u8(target.0);
+            }
+            Self::JiemingSelectTarget => h.write_u8(10),
+            Self::FangzhuSelectTarget => h.write_u8(11),
+            Self::QiaobianSelectDiscard {
+                phase,
+                phase_frame_idx,
+            } => {
+                h.write_u8(12);
+                h.write_u8(*phase as u8);
+                hash_opt_u8(*phase_frame_idx, h);
+            }
+            Self::QiaobianDrawSelectTargets => h.write_u8(13),
+            Self::QiaobianDrawPickLoop { targets, cursor } => {
+                h.write_u8(14);
+                hash_seat_vec(targets, h);
+                h.write_u8(*cursor);
+            }
+            Self::QiaobianMoveSelectSource => h.write_u8(15),
+            Self::QiaobianMovePickCard { source } => {
+                h.write_u8(16);
+                h.write_u8(source.0);
+            }
+            Self::QiaobianMoveSelectDest { source, card, kind } => {
+                h.write_u8(17);
+                h.write_u8(source.0);
+                h.write_u8(card.0);
+                match kind {
+                    QiaobianMoveKind::Equip(slot) => {
+                        h.write_u8(0);
+                        h.write_u8(slot.index() as u8);
+                    }
+                    QiaobianMoveKind::Judge(virtual_as) => {
+                        h.write_u8(1);
+                        h.write_u8(*virtual_as as u8);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Faction-scoped `Copy` continuation states for Shu combat multi-step `General` skills.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShuCombatSkillState {
+    RendeChooseBasic,
+    RendeSelectSlashTarget {
+        slash_kind: CardKind,
+    },
+    YijueAwaitShow {
+        target: Seat,
+    },
+    YijueCheckHeal {
+        target: Seat,
+    },
+    YajiaoSameGive {
+        card: CardId,
+    },
+    YajiaoDiffChoice {
+        card: CardId,
+    },
+    TieqiAwaitJudge {
+        target: Seat,
+        slash_frame_idx: Option<u8>,
+    },
+    TieqiAwaitDiscard {
+        target: Seat,
+        suit: Suit,
+        slash_frame_idx: Option<u8>,
+    },
+    TieqiDone,
+}
+
+impl ShuCombatSkillState {
+    #[inline]
+    pub const fn skill_id(&self) -> SkillId {
+        match self {
+            Self::RendeChooseBasic | Self::RendeSelectSlashTarget { .. } => SkillId::Rende,
+            Self::YijueAwaitShow { .. } | Self::YijueCheckHeal { .. } => SkillId::Yijue,
+            Self::YajiaoSameGive { .. } | Self::YajiaoDiffChoice { .. } => SkillId::Yajiao,
+            Self::TieqiAwaitJudge { .. } | Self::TieqiAwaitDiscard { .. } | Self::TieqiDone => {
+                SkillId::Tieqi
+            }
+        }
+    }
+
+    fn hash_into(&self, h: &mut StableHasher) {
+        match self {
+            Self::RendeChooseBasic => h.write_u8(0),
+            Self::RendeSelectSlashTarget { slash_kind } => {
+                h.write_u8(1);
+                h.write_u8(*slash_kind as u8);
+            }
+            Self::YijueAwaitShow { target } => {
+                h.write_u8(2);
+                h.write_u8(target.0);
+            }
+            Self::YijueCheckHeal { target } => {
+                h.write_u8(3);
+                h.write_u8(target.0);
+            }
+            Self::YajiaoSameGive { card } => {
+                h.write_u8(4);
+                h.write_u8(card.0);
+            }
+            Self::YajiaoDiffChoice { card } => {
+                h.write_u8(5);
+                h.write_u8(card.0);
+            }
+            Self::TieqiAwaitJudge {
+                target,
+                slash_frame_idx,
+            } => {
+                h.write_u8(6);
+                h.write_u8(target.0);
+                hash_opt_u8(*slash_frame_idx, h);
+            }
+            Self::TieqiAwaitDiscard {
+                target,
+                suit,
+                slash_frame_idx,
+            } => {
+                h.write_u8(7);
+                h.write_u8(target.0);
+                h.write_u8(*suit as u8);
+                hash_opt_u8(*slash_frame_idx, h);
+            }
+            Self::TieqiDone => h.write_u8(8),
+        }
+    }
+}
+
+/// Faction-scoped `Copy` continuation states for Shu strategy multi-step `General` skills.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShuStrategySkillState {
+    Guanxing { pool: FixedVec<CardId, 8> },
+    JizhiDraw,
+    JizhiAwaitDiscard { card: CardId },
+    NiepanDiscardAll,
+    NiepanResetAndDraw,
+    NiepanHeal,
+}
+
+impl ShuStrategySkillState {
+    #[inline]
+    pub const fn skill_id(&self) -> SkillId {
+        match self {
+            Self::Guanxing { .. } => SkillId::Guanxing,
+            Self::JizhiDraw | Self::JizhiAwaitDiscard { .. } => SkillId::Jizhi,
+            Self::NiepanDiscardAll | Self::NiepanResetAndDraw | Self::NiepanHeal => SkillId::Niepan,
+        }
+    }
+
+    fn hash_into(&self, h: &mut StableHasher) {
+        match self {
+            Self::Guanxing { pool } => {
+                h.write_u8(0);
+                hash_card_vec(pool, h);
+            }
+            Self::JizhiDraw => h.write_u8(1),
+            Self::JizhiAwaitDiscard { card } => {
+                h.write_u8(2);
+                h.write_u8(card.0);
+            }
+            Self::NiepanDiscardAll => h.write_u8(3),
+            Self::NiepanResetAndDraw => h.write_u8(4),
+            Self::NiepanHeal => h.write_u8(5),
+        }
+    }
+}
+
+/// Faction-scoped `Copy` continuation states for Wu offense multi-step `General` skills.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WuOffenseSkillState {
+    FenweiSelectTargets {
+        trick_frame_idx: Option<u8>,
+        max_count: u8,
+        eligible: FixedVec<Seat, 8>,
+    },
+    FanjianChoice {
+        target: Seat,
+        shown_card: CardId,
+    },
+    LiuliSelectTarget {
+        slash_frame_idx: Option<u8>,
+        eligible: FixedVec<Seat, 8>,
+    },
+    LiuliSelectDiscard {
+        slash_frame_idx: Option<u8>,
+        new_target: Seat,
+    },
+}
+
+impl WuOffenseSkillState {
+    #[inline]
+    pub const fn skill_id(&self) -> SkillId {
+        match self {
+            Self::FenweiSelectTargets { .. } => SkillId::Fenwei,
+            Self::FanjianChoice { .. } => SkillId::Fanjian,
+            Self::LiuliSelectTarget { .. } | Self::LiuliSelectDiscard { .. } => SkillId::Liuli,
+        }
+    }
+
+    fn hash_into(&self, h: &mut StableHasher) {
+        match self {
+            Self::FenweiSelectTargets {
+                trick_frame_idx,
+                max_count,
+                eligible,
+            } => {
+                h.write_u8(0);
+                hash_opt_u8(*trick_frame_idx, h);
+                h.write_u8(*max_count);
+                hash_seat_vec(eligible, h);
+            }
+            Self::FanjianChoice { target, shown_card } => {
+                h.write_u8(1);
+                h.write_u8(target.0);
+                h.write_u8(shown_card.0);
+            }
+            Self::LiuliSelectTarget {
+                slash_frame_idx,
+                eligible,
+            } => {
+                h.write_u8(2);
+                hash_opt_u8(*slash_frame_idx, h);
+                hash_seat_vec(eligible, h);
+            }
+            Self::LiuliSelectDiscard {
+                slash_frame_idx,
+                new_target,
+            } => {
+                h.write_u8(3);
+                hash_opt_u8(*slash_frame_idx, h);
+                h.write_u8(new_target.0);
+            }
+        }
+    }
+}
+
+/// Faction-scoped `Copy` continuation states for Wu economy multi-step `General` skills.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WuEconomySkillState {
+    LianyingSelectTargets {
+        max_targets: u8,
+    },
+    LianyingDrawNext {
+        targets: FixedVec<Seat, 8>,
+        cursor: u8,
+    },
+    JieyinHeal {
+        target: Seat,
+    },
+    HaoshiDraw {
+        draw_count: u8,
+    },
+    HaoshiCheckDistribute,
+    HaoshiAwaitDistribute {
+        eligible: FixedVec<Seat, 8>,
+        assign_count: u8,
+    },
+    DimengSwapHands {
+        first: Seat,
+        second: Seat,
+    },
+    TianyiAwaitPindian,
+}
+
+impl WuEconomySkillState {
+    #[inline]
+    pub const fn skill_id(&self) -> SkillId {
+        match self {
+            Self::LianyingSelectTargets { .. } | Self::LianyingDrawNext { .. } => SkillId::Lianying,
+            Self::JieyinHeal { .. } => SkillId::Jieyin,
+            Self::HaoshiDraw { .. }
+            | Self::HaoshiCheckDistribute
+            | Self::HaoshiAwaitDistribute { .. } => SkillId::Haoshi,
+            Self::DimengSwapHands { .. } => SkillId::Dimeng,
+            Self::TianyiAwaitPindian => SkillId::Tianyi,
+        }
+    }
+
+    fn hash_into(&self, h: &mut StableHasher) {
+        match self {
+            Self::LianyingSelectTargets { max_targets } => {
+                h.write_u8(0);
+                h.write_u8(*max_targets);
+            }
+            Self::LianyingDrawNext { targets, cursor } => {
+                h.write_u8(1);
+                hash_seat_vec(targets, h);
+                h.write_u8(*cursor);
+            }
+            Self::JieyinHeal { target } => {
+                h.write_u8(2);
+                h.write_u8(target.0);
+            }
+            Self::HaoshiDraw { draw_count } => {
+                h.write_u8(3);
+                h.write_u8(*draw_count);
+            }
+            Self::HaoshiCheckDistribute => h.write_u8(4),
+            Self::HaoshiAwaitDistribute {
+                eligible,
+                assign_count,
+            } => {
+                h.write_u8(5);
+                hash_seat_vec(eligible, h);
+                h.write_u8(*assign_count);
+            }
+            Self::DimengSwapHands { first, second } => {
+                h.write_u8(6);
+                h.write_u8(first.0);
+                h.write_u8(second.0);
+            }
+            Self::TianyiAwaitPindian => h.write_u8(7),
+        }
+    }
+}
+
+/// Faction-scoped `Copy` continuation states for Qun multi-step `General` skills.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum QunSkillState {
+    LiyuPickCard {
+        injured: Seat,
+    },
+    LiyuAfterPick {
+        injured: Seat,
+        picked: Option<CardId>,
+    },
+    LiyuSelectDuelTarget {
+        injured: Seat,
+    },
+    LijianStartDuel {
+        defender: Seat,
+        duel_user: Seat,
+    },
+    LeijiSelectTarget,
+    LeijiAfterJudge {
+        target: Seat,
+        is_spade: bool,
+    },
+    LuanwuNextSeat {
+        order: FixedVec<Seat, 8>,
+        cursor: u8,
+    },
+    LuanwuSelectTarget {
+        order: FixedVec<Seat, 8>,
+        cursor: u8,
+        responder: Seat,
+    },
+    LuanwuAwaitSlash {
+        order: FixedVec<Seat, 8>,
+        cursor: u8,
+        responder: Seat,
+        victim: Seat,
+    },
+}
+
+impl QunSkillState {
+    #[inline]
+    pub const fn skill_id(&self) -> SkillId {
+        match self {
+            Self::LiyuPickCard { .. }
+            | Self::LiyuAfterPick { .. }
+            | Self::LiyuSelectDuelTarget { .. } => SkillId::Liyu,
+            Self::LijianStartDuel { .. } => SkillId::Lijian,
+            Self::LeijiSelectTarget | Self::LeijiAfterJudge { .. } => SkillId::Leiji,
+            Self::LuanwuNextSeat { .. }
+            | Self::LuanwuSelectTarget { .. }
+            | Self::LuanwuAwaitSlash { .. } => SkillId::Luanwu,
+        }
+    }
+
+    fn hash_into(&self, h: &mut StableHasher) {
+        match self {
+            Self::LiyuPickCard { injured } => {
+                h.write_u8(0);
+                h.write_u8(injured.0);
+            }
+            Self::LiyuAfterPick { injured, picked } => {
+                h.write_u8(1);
+                h.write_u8(injured.0);
+                match picked {
+                    Some(c) => {
+                        h.write_u8(1);
+                        h.write_u8(c.0);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+            Self::LiyuSelectDuelTarget { injured } => {
+                h.write_u8(2);
+                h.write_u8(injured.0);
+            }
+            Self::LijianStartDuel {
+                defender,
+                duel_user,
+            } => {
+                h.write_u8(3);
+                h.write_u8(defender.0);
+                h.write_u8(duel_user.0);
+            }
+            Self::LeijiSelectTarget => h.write_u8(4),
+            Self::LeijiAfterJudge { target, is_spade } => {
+                h.write_u8(5);
+                h.write_u8(target.0);
+                h.write_bool(*is_spade);
+            }
+            Self::LuanwuNextSeat { order, cursor } => {
+                h.write_u8(6);
+                hash_seat_vec(order, h);
+                h.write_u8(*cursor);
+            }
+            Self::LuanwuSelectTarget {
+                order,
+                cursor,
+                responder,
+            } => {
+                h.write_u8(7);
+                hash_seat_vec(order, h);
+                h.write_u8(*cursor);
+                h.write_u8(responder.0);
+            }
+            Self::LuanwuAwaitSlash {
+                order,
+                cursor,
+                responder,
+                victim,
+            } => {
+                h.write_u8(8);
+                hash_seat_vec(order, h);
+                h.write_u8(*cursor);
+                h.write_u8(responder.0);
+                h.write_u8(victim.0);
+            }
+        }
+    }
+}
+
+/// Faction-scoped typed `Copy` state machine payload for `SkillActionFrame` (ADR-0004).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SkillActionState {
+    Wei(WeiSkillState),
+    ShuCombat(ShuCombatSkillState),
+    ShuStrategy(ShuStrategySkillState),
+    WuOffense(WuOffenseSkillState),
+    WuEconomy(WuEconomySkillState),
+    Qun(QunSkillState),
+}
+
+impl SkillActionState {
+    #[inline]
+    pub const fn skill_id(&self) -> SkillId {
+        match self {
+            Self::Wei(st) => st.skill_id(),
+            Self::ShuCombat(st) => st.skill_id(),
+            Self::ShuStrategy(st) => st.skill_id(),
+            Self::WuOffense(st) => st.skill_id(),
+            Self::WuEconomy(st) => st.skill_id(),
+            Self::Qun(st) => st.skill_id(),
+        }
+    }
+
+    fn hash_into(&self, h: &mut StableHasher) {
+        match self {
+            Self::Wei(st) => {
+                h.write_u8(0);
+                st.hash_into(h);
+            }
+            Self::ShuCombat(st) => {
+                h.write_u8(1);
+                st.hash_into(h);
+            }
+            Self::ShuStrategy(st) => {
+                h.write_u8(2);
+                st.hash_into(h);
+            }
+            Self::WuOffense(st) => {
+                h.write_u8(3);
+                st.hash_into(h);
+            }
+            Self::WuEconomy(st) => {
+                h.write_u8(4);
+                st.hash_into(h);
+            }
+            Self::Qun(st) => {
+                h.write_u8(5);
+                st.hash_into(h);
+            }
+        }
+    }
+}
+
+/// Typed `Copy` multi-step continuation frame for `General` skills.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SkillActionFrame {
-    pub skill_id: SkillId,
     pub owner: Seat,
-    pub stage: u8,
-    pub target: Option<Seat>,
-    pub target2: Option<Seat>,
-    pub card: Option<CardId>,
-    pub subject_frame_idx: Option<u8>,
-    pub aux: [u8; 4],
-    pub pool: FixedVec<CardId, 8>,
-    pub targets: FixedVec<Seat, 8>,
+    pub state: SkillActionState,
+}
+
+impl SkillActionFrame {
+    #[inline]
+    pub const fn new(owner: Seat, state: SkillActionState) -> Self {
+        Self { owner, state }
+    }
+
+    #[inline]
+    pub const fn skill_id(&self) -> SkillId {
+        self.state.skill_id()
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -2021,48 +2647,37 @@ impl StackEntry {
                 h.write_u8(f.stage as u8);
             }
             Frame::SkillAction(f) => {
-                h.write_u16(f.skill_id as u16);
                 h.write_u8(f.owner.0);
-                h.write_u8(f.stage);
-                match f.target {
-                    Some(s) => {
-                        h.write_u8(1);
-                        h.write_u8(s.0);
-                    }
-                    None => h.write_u8(0),
-                }
-                match f.target2 {
-                    Some(s) => {
-                        h.write_u8(1);
-                        h.write_u8(s.0);
-                    }
-                    None => h.write_u8(0),
-                }
-                match f.card {
-                    Some(c) => {
-                        h.write_u8(1);
-                        h.write_u8(c.0);
-                    }
-                    None => h.write_u8(0),
-                }
-                match f.subject_frame_idx {
-                    Some(idx) => {
-                        h.write_u8(1);
-                        h.write_u8(idx);
-                    }
-                    None => h.write_u8(0),
-                }
-                h.write_bytes(&f.aux);
-                h.write_u8(f.pool.len() as u8);
-                for &c in f.pool.iter() {
-                    h.write_u8(c.0);
-                }
-                h.write_u8(f.targets.len() as u8);
-                for &t in f.targets.iter() {
-                    h.write_u8(t.0);
-                }
+                f.state.hash_into(h);
             }
         }
+    }
+}
+
+#[inline]
+fn hash_opt_u8(v: Option<u8>, h: &mut StableHasher) {
+    match v {
+        Some(x) => {
+            h.write_u8(1);
+            h.write_u8(x);
+        }
+        None => h.write_u8(0),
+    }
+}
+
+#[inline]
+fn hash_seat_vec<const N: usize>(seats: &FixedVec<Seat, N>, h: &mut StableHasher) {
+    h.write_u8(seats.len() as u8);
+    for &s in seats.iter() {
+        h.write_u8(s.0);
+    }
+}
+
+#[inline]
+fn hash_card_vec<const N: usize>(cards: &FixedVec<CardId, N>, h: &mut StableHasher) {
+    h.write_u8(cards.len() as u8);
+    for &c in cards.iter() {
+        h.write_u8(c.0);
     }
 }
 
@@ -2418,5 +3033,253 @@ impl GameState {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+
+    use super::*;
+
+    fn hash_skill_frame(frame: SkillActionFrame) -> u64 {
+        let mut h = StableHasher::new();
+        StackEntry::new(Frame::SkillAction(frame)).hash_into(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn skill_action_frame_is_compact_copy_pod_smaller_than_legacy_36_bytes() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<SkillActionFrame>();
+        assert_copy::<SkillActionState>();
+        assert_copy::<GameState>();
+        let frame_size = size_of::<SkillActionFrame>();
+        let state_size = size_of::<GameState>();
+        assert!(
+            frame_size < 36,
+            "SkillActionFrame must be strictly smaller than legacy 36 bytes (got {frame_size})"
+        );
+        assert!(
+            state_size <= 10_240,
+            "GameState must remain <= 10_240 bytes (got {state_size})"
+        );
+    }
+
+    #[test]
+    fn skill_action_state_derives_skill_id_and_hashes_deterministically_without_slack_leaks() {
+        let mut pool_clean = FixedVec::<CardId, 8>::new();
+        pool_clean.push(CardId(10));
+        pool_clean.push(CardId(20));
+
+        // Push extra element then pop so unused backing slot holds stale CardId(99).
+        let mut pool_with_slack = FixedVec::<CardId, 8>::new();
+        pool_with_slack.push(CardId(10));
+        pool_with_slack.push(CardId(20));
+        pool_with_slack.push(CardId(99));
+        let _ = pool_with_slack.pop();
+
+        let gx_clean = SkillActionFrame::new(
+            Seat(1),
+            SkillActionState::ShuStrategy(ShuStrategySkillState::Guanxing { pool: pool_clean }),
+        );
+        let gx_slack = SkillActionFrame::new(
+            Seat(1),
+            SkillActionState::ShuStrategy(ShuStrategySkillState::Guanxing {
+                pool: pool_with_slack,
+            }),
+        );
+        assert_eq!(gx_clean.skill_id(), SkillId::Guanxing);
+        assert_eq!(hash_skill_frame(gx_clean), hash_skill_frame(gx_slack));
+
+        // Changing owner changes hash.
+        let gx_other_owner = SkillActionFrame::new(Seat(2), gx_clean.state);
+        assert_ne!(hash_skill_frame(gx_clean), hash_skill_frame(gx_other_owner));
+
+        // Distinct variants with identical/empty payloads hash distinctly and derive exact SkillId.
+        let samples: &[(SkillActionState, SkillId)] = &[
+            (
+                SkillActionState::Wei(WeiSkillState::YijiDistribute),
+                SkillId::Yiji,
+            ),
+            (
+                SkillActionState::Wei(WeiSkillState::TuxiSelectTargets {
+                    phase_frame_idx: Some(1),
+                }),
+                SkillId::Tuxi,
+            ),
+            (
+                SkillActionState::Wei(WeiSkillState::LuoshenStartJudge),
+                SkillId::Luoshen,
+            ),
+            (
+                SkillActionState::Wei(WeiSkillState::LuoshenAwaitJudge),
+                SkillId::Luoshen,
+            ),
+            (
+                SkillActionState::Wei(WeiSkillState::LuoshenAskContinue),
+                SkillId::Luoshen,
+            ),
+            (
+                SkillActionState::Wei(WeiSkillState::LuoshenDone),
+                SkillId::Luoshen,
+            ),
+            (
+                SkillActionState::Wei(WeiSkillState::QuhuResolve {
+                    target: Seat(2),
+                    won: true,
+                }),
+                SkillId::Quhu,
+            ),
+            (
+                SkillActionState::Wei(WeiSkillState::QuhuResolve {
+                    target: Seat(2),
+                    won: false,
+                }),
+                SkillId::Quhu,
+            ),
+            (
+                SkillActionState::Wei(WeiSkillState::JiemingSelectTarget),
+                SkillId::Jieming,
+            ),
+            (
+                SkillActionState::Wei(WeiSkillState::FangzhuSelectTarget),
+                SkillId::Fangzhu,
+            ),
+            (
+                SkillActionState::Wei(WeiSkillState::QiaobianMoveSelectDest {
+                    source: Seat(2),
+                    card: CardId(5),
+                    kind: QiaobianMoveKind::Equip(EquipSlot::Weapon),
+                }),
+                SkillId::Qiaobian,
+            ),
+            (
+                SkillActionState::Wei(WeiSkillState::QiaobianMoveSelectDest {
+                    source: Seat(2),
+                    card: CardId(5),
+                    kind: QiaobianMoveKind::Judge(CardKind::Indulgence),
+                }),
+                SkillId::Qiaobian,
+            ),
+            (
+                SkillActionState::ShuCombat(ShuCombatSkillState::RendeSelectSlashTarget {
+                    slash_kind: CardKind::FireSlash,
+                }),
+                SkillId::Rende,
+            ),
+            (
+                SkillActionState::ShuCombat(ShuCombatSkillState::YijueAwaitShow {
+                    target: Seat(3),
+                }),
+                SkillId::Yijue,
+            ),
+            (
+                SkillActionState::ShuCombat(ShuCombatSkillState::YajiaoSameGive {
+                    card: CardId(7),
+                }),
+                SkillId::Yajiao,
+            ),
+            (
+                SkillActionState::ShuCombat(ShuCombatSkillState::TieqiAwaitDiscard {
+                    target: Seat(3),
+                    suit: Suit::Heart,
+                    slash_frame_idx: Some(2),
+                }),
+                SkillId::Tieqi,
+            ),
+            (
+                SkillActionState::ShuStrategy(ShuStrategySkillState::JizhiAwaitDiscard {
+                    card: CardId(8),
+                }),
+                SkillId::Jizhi,
+            ),
+            (
+                SkillActionState::ShuStrategy(ShuStrategySkillState::NiepanHeal),
+                SkillId::Niepan,
+            ),
+            (
+                SkillActionState::WuOffense(WuOffenseSkillState::FanjianChoice {
+                    target: Seat(4),
+                    shown_card: CardId(9),
+                }),
+                SkillId::Fanjian,
+            ),
+            (
+                SkillActionState::WuOffense(WuOffenseSkillState::LiuliSelectDiscard {
+                    slash_frame_idx: Some(3),
+                    new_target: Seat(5),
+                }),
+                SkillId::Liuli,
+            ),
+            (
+                SkillActionState::WuEconomy(WuEconomySkillState::LianyingSelectTargets {
+                    max_targets: 2,
+                }),
+                SkillId::Lianying,
+            ),
+            (
+                SkillActionState::WuEconomy(WuEconomySkillState::JieyinHeal { target: Seat(5) }),
+                SkillId::Jieyin,
+            ),
+            (
+                SkillActionState::WuEconomy(WuEconomySkillState::HaoshiDraw { draw_count: 4 }),
+                SkillId::Haoshi,
+            ),
+            (
+                SkillActionState::WuEconomy(WuEconomySkillState::DimengSwapHands {
+                    first: Seat(1),
+                    second: Seat(2),
+                }),
+                SkillId::Dimeng,
+            ),
+            (
+                SkillActionState::WuEconomy(WuEconomySkillState::TianyiAwaitPindian),
+                SkillId::Tianyi,
+            ),
+            (
+                SkillActionState::Qun(QunSkillState::LiyuAfterPick {
+                    injured: Seat(3),
+                    picked: Some(CardId(11)),
+                }),
+                SkillId::Liyu,
+            ),
+            (
+                SkillActionState::Qun(QunSkillState::LijianStartDuel {
+                    defender: Seat(1),
+                    duel_user: Seat(2),
+                }),
+                SkillId::Lijian,
+            ),
+            (
+                SkillActionState::Qun(QunSkillState::LeijiAfterJudge {
+                    target: Seat(3),
+                    is_spade: true,
+                }),
+                SkillId::Leiji,
+            ),
+            (
+                SkillActionState::Qun(QunSkillState::LuanwuAwaitSlash {
+                    order: FixedVec::new(),
+                    cursor: 1,
+                    responder: Seat(2),
+                    victim: Seat(3),
+                }),
+                SkillId::Luanwu,
+            ),
+        ];
+
+        let mut hashes = Vec::with_capacity(samples.len());
+        for &(st, expected_id) in samples {
+            let frame = SkillActionFrame::new(Seat(0), st);
+            assert_eq!(frame.skill_id(), expected_id);
+            let h = hash_skill_frame(frame);
+            assert!(
+                !hashes.contains(&h),
+                "hash collision for {:?} ({expected_id:?})",
+                st
+            );
+            hashes.push(h);
+        }
     }
 }

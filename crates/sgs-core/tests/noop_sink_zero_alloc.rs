@@ -6,25 +6,47 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sgs_core::{
-    Action, CardId, CardKind, CardSpec, GameState, GeneralId, MatchConfig, NoopSink, Phase,
-    PromptKind, RecordingSink, Role, ScenarioBuilder, Seat, SkillId, StepOutcome, Suit,
-    apply_action, card_def, step_until_decision,
+    Action, CardId, CardKind, CardSpec, EquipSlot, GameState, GeneralId, HiddenHandSlot,
+    MatchConfig, NoopSink, Phase, PromptKind, RecordingSink, Role, ScenarioBuilder, Seat, SkillId,
+    StepOutcome, Suit, ZoneCardPick, apply_action, card_def, step_until_decision, validate_action,
 };
 
 struct CountingAlloc;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
-static COUNTING: AtomicBool = AtomicBool::new(false);
+static ZERO_ALLOC_LOCK: Mutex<()> = Mutex::new(());
+static COUNTING_THREAD: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+#[inline]
+fn current_thread_tag() -> usize {
+    unsafe extern "C" {
+        fn pthread_self() -> usize;
+    }
+    // SAFETY: POSIX `pthread_self()` is async-signal-safe, lock-free, and never allocates.
+    unsafe { pthread_self() }
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn current_thread_tag() -> usize {
+    1
+}
+
+#[inline]
+fn record_alloc_if_measuring() {
+    let target = COUNTING_THREAD.load(Ordering::Relaxed);
+    if target != 0 && target == current_thread_tag() {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc_if_measuring();
         unsafe { System.alloc(layout) }
     }
 
@@ -33,16 +55,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc_if_measuring();
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc_if_measuring();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -50,11 +68,21 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+struct CountingResetGuard;
+
+impl Drop for CountingResetGuard {
+    fn drop(&mut self) {
+        COUNTING_THREAD.store(0, Ordering::SeqCst);
+    }
+}
+
 fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let _lock = ZERO_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ALLOC_COUNT.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    let _reset = CountingResetGuard;
+    COUNTING_THREAD.store(current_thread_tag(), Ordering::SeqCst);
     let out = f();
-    COUNTING.store(false, Ordering::SeqCst);
+    COUNTING_THREAD.store(0, Ordering::SeqCst);
     let count = ALLOC_COUNT.load(Ordering::SeqCst);
     (out, count)
 }
@@ -98,7 +126,6 @@ fn build_hot_path_state() -> (GameState, CardId, CardId, CardId, CardId) {
 
 #[test]
 fn noop_sink_erases_event_allocations_on_hot_path() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Pure engine stepping from EndPlayPhase through Discard -> End -> next seat
     //    Prepare -> Judge -> Draw -> PlayPhase (without building PlayPhase prompt)
     //    Wait: step_until_decision builds a Prompt at the very end when returning
@@ -270,7 +297,6 @@ fn noop_sink_erases_event_allocations_on_hot_path() {
 
 #[test]
 fn noop_sink_erases_event_allocations_on_request_card_apply_action() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Regression guardrail: `apply_action` on `RequestCard` (`RespondKind::Use` for both
     // `Jink` and `Collateral` `Slash` with `target_seat = Some(...)`) must perform strictly
     // 0 heap allocations under `NoopSink` (catching any eager `Vec` constructed outside
@@ -376,8 +402,6 @@ fn noop_sink_erases_event_allocations_on_request_card_apply_action() {
 
 #[test]
 fn noop_sink_erases_event_allocations_with_all_general_skills_enabled() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
     // 1. All 8 seats assigned real generals across Wei/Shu/Wu/Qun with `general_skills_enabled_mask == 0xFF`.
     //    Verify strictly 0 heap allocations on:
     //    (a) `apply_action(UseCard)` with general conversion skill (界关羽【武圣】),
@@ -691,4 +715,269 @@ fn drive_turn<S: sgs_core::EventSink>(
         step_until_decision(state, sink),
         StepOutcome::NeedDecision(_)
     ));
+}
+
+#[test]
+fn decision_validate_and_choose_zone_pick_are_zero_alloc() {
+    // Public-seam zero-allocation guardrail for the unified `Decision` seam:
+    // 1. `ChooseZoneCard` (`Dismantlement`) across Hand / Equip / Judge zones:
+    //    `validate_action` and `apply_action` (consuming `ValidatedPick`) must allocate 0 times.
+    // 2. `Phase::Discard` (`SelectCards` with `CardPool::hand_matching`):
+    //    `validate_action` on a valid `ConfirmCards` must allocate 0 times.
+    let runner = ScenarioBuilder::new(2026_0509)
+        .seat_hp(Seat(0), 2, 4)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Dismantlement),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Peach),
+            ],
+        )
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .seat_equip(Seat(1), CardSpec::kind(CardKind::Chitu))
+        .seat_judge(Seat(1), CardSpec::kind(CardKind::Indulgence), None)
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let mut state = *runner.state();
+    let dismantlement = find_hand_card(&state, Seat(0), CardKind::Dismantlement);
+
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut state,
+        Action::UseCard {
+            cards: vec![dismantlement],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+
+    // Advance past Nullify passes to ChooseZoneCard prompt for Seat(0).
+    let zone_prompt = loop {
+        let StepOutcome::NeedDecision(prompt) = step_until_decision(&mut state, &mut NoopSink)
+        else {
+            panic!("expected prompt");
+        };
+        if matches!(prompt.kind, PromptKind::ChooseZoneCard { .. }) {
+            break prompt;
+        }
+        apply_action(&mut state, Action::Pass, &mut NoopSink).unwrap();
+    };
+
+    // Test zero-alloc validate_action and apply_action for all three zone pick variants
+    // on clones of the exact `ChooseZoneCard` state.
+    for pick in [
+        ZoneCardPick::Hand {
+            slot: HiddenHandSlot(0),
+        },
+        ZoneCardPick::Equip {
+            slot: EquipSlot::OffensiveHorse,
+        },
+        ZoneCardPick::Judge { index: 0 },
+    ] {
+        let mut branch = state;
+        let action = Action::PickZoneCard { pick };
+        let (val_res, val_allocs) =
+            measure_allocs(|| validate_action(&branch, &zone_prompt, &action));
+        val_res.unwrap_or_else(|e| panic!("expected valid pick {pick:?}: {e:?}"));
+        assert_eq!(
+            val_allocs, 0,
+            "validate_action(ChooseZoneCard {pick:?}) must allocate 0 times, observed {val_allocs}"
+        );
+
+        let (apply_res, apply_allocs) =
+            measure_allocs(|| apply_action(&mut branch, action, &mut NoopSink));
+        apply_res.unwrap_or_else(|e| panic!("expected apply_action ok for {pick:?}: {e:?}"));
+        assert_eq!(
+            apply_allocs, 0,
+            "apply_action(ChooseZoneCard {pick:?}) under NoopSink must allocate 0 times, observed {apply_allocs}"
+        );
+    }
+
+    // Apply the equip pick on the main state and advance to Seat(0)'s Discard phase (hp=2, hand=3).
+    apply_action(
+        &mut state,
+        Action::PickZoneCard {
+            pick: ZoneCardPick::Equip {
+                slot: EquipSlot::OffensiveHorse,
+            },
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(&mut state, Action::EndPlayPhase, &mut NoopSink).unwrap();
+    let StepOutcome::NeedDecision(discard_prompt) = step_until_decision(&mut state, &mut NoopSink)
+    else {
+        panic!("expected discard prompt");
+    };
+    assert!(matches!(
+        discard_prompt.kind,
+        PromptKind::SelectCards {
+            min_count: 1,
+            max_count: 1,
+            ..
+        }
+    ));
+    let discard_card = state.zones.hand(Seat(0))[0];
+    let discard_action = Action::ConfirmCards {
+        cards: vec![discard_card],
+    };
+    let (val_res, val_allocs) =
+        measure_allocs(|| validate_action(&state, &discard_prompt, &discard_action));
+    val_res.expect("valid discard action");
+    assert_eq!(
+        val_allocs, 0,
+        "validate_action(Phase::Discard) must allocate 0 times, observed {val_allocs}"
+    );
+}
+
+#[test]
+fn skill_action_qiaobian_validated_pick_and_decision_validation_are_zero_alloc() {
+    // Public-seam TDD guardrail for #48 (`Frame::SkillAction` migrated onto `Decision` + `ValidatedPick`):
+    // Seat(0) = Zhang He (`Qiaobian`) with Indulgence already in Seat(0)'s JudgeZone;
+    // Seat(1) has [0: Indulgence (unmovable!), 1: SupplyShortage (movable to Seat(0)!)] + Chitu equip.
+    // Seats 2..8 are dead so ONLY Seat(0) can receive cards moved from Seat(1).
+    let mut b = ScenarioBuilder::new(2026_0548)
+        .seat_general(Seat(0), GeneralId(7)) // 张郃 (Qiaobian)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_judge(Seat(0), CardSpec::kind(CardKind::Indulgence), None)
+        .seat_judge(Seat(1), CardSpec::kind(CardKind::Indulgence), None)
+        .seat_judge(Seat(1), CardSpec::kind(CardKind::SupplyShortage), None)
+        .seat_equip(Seat(1), CardSpec::kind(CardKind::Chitu));
+    for s in 2..8 {
+        b = b.seat_dead(Seat(s));
+    }
+    let runner = b.start_at(Seat(0), Phase::Play).build();
+    let mut state = *runner.state();
+    let ss_on_1 = state.zones.judge_zone(Seat(1))[1].card_id;
+    let slash_on_0 = find_hand_card(&state, Seat(0), CardKind::Slash);
+
+    // 1. Trigger Qiaobian -> discard 1 hand card -> select Seat(1) as move source -> QiaobianMovePickCard.
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut state,
+        Action::TriggerSkill {
+            skill_id: SkillId::Qiaobian,
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut state,
+        Action::ConfirmCards {
+            cards: vec![slash_on_0],
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut state,
+        Action::ConfirmTargets {
+            targets: vec![Seat(1)],
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+
+    let StepOutcome::NeedDecision(pick_prompt) = step_until_decision(&mut state, &mut NoopSink)
+    else {
+        panic!("expected QiaobianMovePickCard prompt");
+    };
+    assert!(matches!(
+        pick_prompt.kind,
+        PromptKind::ChooseZoneCard { .. }
+    ));
+
+    // 2. Live-state truth check: once `Frame::SkillAction` routes through `Decision`,
+    //    `validate_action` validates strictly against live `GameState` (not a detached/altered Prompt DTO).
+    let mut altered_prompt = pick_prompt.clone();
+    if let PromptKind::ChooseZoneCard { judge_zone, .. } = &mut altered_prompt.kind {
+        judge_zone.clear();
+    }
+    let pick_judge_0 = Action::PickZoneCard {
+        pick: ZoneCardPick::Judge { index: 0 },
+    };
+    assert!(
+        validate_action(&state, &altered_prompt, &pick_judge_0).is_ok(),
+        "Frame::SkillAction validate_action must validate against live Decision truth"
+    );
+
+    // 3. Zero-allocation check on both filtered Judge pick (index 0 -> SupplyShortage) and Equip pick.
+    for pick in [
+        ZoneCardPick::Judge { index: 0 },
+        ZoneCardPick::Equip {
+            slot: EquipSlot::OffensiveHorse,
+        },
+    ] {
+        let mut branch = state;
+        let action = Action::PickZoneCard { pick };
+        let (val_res, val_allocs) =
+            measure_allocs(|| validate_action(&branch, &pick_prompt, &action));
+        val_res.unwrap_or_else(|e| panic!("expected valid Qiaobian pick {pick:?}: {e:?}"));
+        assert_eq!(
+            val_allocs, 0,
+            "validate_action(QiaobianMovePickCard {pick:?}) must allocate 0 times, observed {val_allocs}"
+        );
+        let (apply_res, apply_allocs) =
+            measure_allocs(|| apply_action(&mut branch, action, &mut NoopSink));
+        apply_res.unwrap_or_else(|e| panic!("expected apply_action ok for {pick:?}: {e:?}"));
+        assert_eq!(
+            apply_allocs, 0,
+            "apply_action(QiaobianMovePickCard {pick:?}) must allocate 0 times, observed {apply_allocs}"
+        );
+    }
+
+    // 4. Applying filtered Judge index 0 moves SupplyShortage (NOT unmovable Indulgence) to Seat(0).
+    apply_action(&mut state, pick_judge_0, &mut NoopSink).unwrap();
+    assert!(matches!(
+        step_until_decision(&mut state, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+    apply_action(
+        &mut state,
+        Action::ConfirmTargets {
+            targets: vec![Seat(0)],
+        },
+        &mut NoopSink,
+    )
+    .unwrap();
+    let _ = step_until_decision(&mut state, &mut NoopSink);
+    assert!(
+        state
+            .zones
+            .judge_zone(Seat(0))
+            .iter()
+            .any(|jc| jc.card_id == ss_on_1),
+        "filtered Judge index 0 must resolve via ValidatedPick to SupplyShortage and move it to Seat(0)"
+    );
 }

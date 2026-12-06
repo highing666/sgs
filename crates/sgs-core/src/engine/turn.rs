@@ -1,8 +1,7 @@
 use crate::engine::judge::push_delayed_trick_resolve;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
-use crate::engine::{compute_playable_cards, compute_usable_skills, push_trigger_window};
+use crate::engine::push_trigger_window;
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{PromptKind, SelectCardsReason};
 use crate::queries::{countable_hand_size, max_hand_size, next_alive_seat};
 use crate::skills::Timing;
 use crate::state::{Frame, GameState, PhaseFrame, PhaseStage, StackEntry, TurnFrame, TurnStage};
@@ -370,57 +369,4 @@ pub(crate) fn step_phase<S: EventSink>(state: &mut GameState, sink: &mut S) -> b
             false
         }
     }
-}
-
-/// Build the `PromptKind` owned by the awaiting `PhaseFrame`.
-pub(crate) fn phase_prompt(state: &GameState, frame: &PhaseFrame) -> Option<PromptKind> {
-    match frame.phase {
-        Phase::Play => Some(PromptKind::PlayPhase {
-            playable_cards: compute_playable_cards(state, frame.seat),
-            usable_skills: compute_usable_skills(state, frame.seat),
-        }),
-        Phase::Discard => {
-            let required_count = frame.discard_required;
-            let exempt = state.players[frame.seat.index()].exempt_from_hand_limit;
-            let selectable_cards: Vec<CardId> = state
-                .zones
-                .hand(frame.seat)
-                .iter()
-                .copied()
-                .filter(|&c| !exempt.contains(c))
-                .collect();
-            let is_combinatorial = selectable_cards.len() > usize::from(required_count)
-                && required_count > 1
-                && selectable_cards.len() >= 5;
-            Some(PromptKind::SelectCards {
-                min_count: required_count,
-                max_count: required_count,
-                allow_pass: false,
-                selectable_cards,
-                reason: SelectCardsReason::DiscardPhase,
-                is_combinatorial,
-            })
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn phase_prompt_label(frame: &PhaseFrame) -> Option<&'static str> {
-    match frame.phase {
-        Phase::Play => Some("PlayPhase"),
-        Phase::Discard => Some("SelectCards"),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn is_discard_selectable(
-    state: &GameState,
-    frame: &PhaseFrame,
-    card_id: CardId,
-) -> bool {
-    state.zones.zone_of(card_id) == crate::types::Zone::Hand(frame.seat)
-        && !state.players[frame.seat.index()]
-            .exempt_from_hand_limit
-            .contains(card_id)
 }

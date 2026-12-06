@@ -7,7 +7,9 @@ use rand_core::RngCore;
 
 use crate::protocol::ViewerScope;
 use crate::rng::shuffle_slice;
-use crate::state::{CardZones, GameState};
+use crate::state::{
+    CardZones, Frame, GameState, ShuStrategySkillState, SkillActionFrame, SkillActionState,
+};
 use crate::types::{CARD_COUNT, CardId, FixedVec, MatchStatus, Seat, SpecialPileKind, Zone};
 
 #[inline]
@@ -62,8 +64,44 @@ pub(crate) fn can_see_special_pile(
     kind.is_public() || can_see_private_piles(state, viewer, owner)
 }
 
+/// Top-of-`DrawPile` cards currently revealed to `viewer` by an active `Guanxing` continuation.
+///
+/// Non-empty only for the active `Guanxing` owner's alive `Seat` (or once the match is `Finished`);
+/// empty for other `Seat`s and `ViewerScope::PublicObserver`.
+pub(crate) fn pinned_draw_pile_cards(
+    state: &GameState,
+    viewer: ViewerScope,
+) -> FixedVec<CardId, 8> {
+    let mut out = FixedVec::new();
+    let Some((owner, pool)) = state.stack.iter().rev().find_map(|entry| {
+        if entry.interrupted {
+            return None;
+        }
+        match entry.frame {
+            Frame::SkillAction(SkillActionFrame {
+                owner,
+                state: SkillActionState::ShuStrategy(ShuStrategySkillState::Guanxing { pool }),
+            }) => Some((owner, pool)),
+            _ => None,
+        }
+    }) else {
+        return out;
+    };
+    if !can_see_private_piles(state, viewer, owner) {
+        return out;
+    }
+    let top_len = pool.len().min(state.zones.draw_pile.len());
+    let draw_top = &state.zones.draw_pile.as_slice()[..top_len];
+    for &c in pool.iter() {
+        if draw_top.contains(&c) {
+            let _ = out.try_push(c);
+        }
+    }
+    out
+}
+
 /// Whether `viewer` is permitted to know the identity (`CardId`) of a card in its current `Zone`.
-/// Note: `DrawPile` is never visible in general (except explicit `GuanxingArrange` prompt to its owner).
+/// Note: `DrawPile` cards are only visible when revealed by an active `Guanxing` continuation.
 #[inline]
 pub(crate) fn can_see_card(state: &GameState, viewer: ViewerScope, card_id: CardId) -> bool {
     match state.zones.zone_of(card_id) {
@@ -71,7 +109,7 @@ pub(crate) fn can_see_card(state: &GameState, viewer: ViewerScope, card_id: Card
         | Zone::ProcessingZone
         | Zone::EquipmentZone(_, _)
         | Zone::JudgeZone(_) => true,
-        Zone::DrawPile => false,
+        Zone::DrawPile => pinned_draw_pile_cards(state, viewer).contains(&card_id),
         Zone::Hand(owner) => can_see_hand(state, viewer, owner),
         Zone::SpecialPile(owner, kind) => can_see_special_pile(state, viewer, owner, kind),
     }

@@ -14,9 +14,9 @@ use sgs_core::scenario::{CardSpec, ScenarioBuilder};
 use sgs_core::{
     Action, ActionError, CardId, CardKind, GameEvent, GameState, GeneralId, HiddenHandSlot,
     MatchConfig, MatchResult, MatchStatus, MoveReason, NoopSink, Phase, PromptId, PromptKind,
-    RecordingSink, Role, SEAT_COUNT, Seat, SpecialPileKind, StepOutcome, ViewerScope, Zone,
-    ZoneCardPick, card_def, general_def, project_view, resolve_blind_hand_slot,
-    verify_zero_leakage,
+    RecordingSink, Role, SEAT_COUNT, Seat, SkillId, SpecialPileKind, StepOutcome, Suit,
+    ViewerScope, Zone, ZoneCardPick, card_def, current_prompt, general_def, project_view,
+    resolve_blind_hand_slot, verify_zero_leakage,
 };
 
 #[test]
@@ -954,4 +954,263 @@ fn t3_14_determinize_mid_pindian_remaps_hidden_initiator_card_without_leak_or_co
             _ => None,
         });
     assert_eq!(kept_init, Some(init_card));
+}
+
+fn build_mid_guanxing_state(seed: u64) -> (GameState, Vec<CardId>) {
+    const GEN_ZHUGELIANG: GeneralId = GeneralId(13);
+    let mut runner = ScenarioBuilder::new(seed)
+        .seat_general(Seat(0), GEN_ZHUGELIANG)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Peach),
+                CardSpec::kind(CardKind::Alcohol),
+                CardSpec::kind(CardKind::Duel),
+            ],
+        )
+        .seat_hand(
+            Seat(2),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Nullification),
+                CardSpec::kind(CardKind::Dismantlement),
+                CardSpec::kind(CardKind::Snatch),
+            ],
+        )
+        .draw_pile_top(&[
+            CardSpec::with_suit(CardKind::Slash, Suit::Spade),
+            CardSpec::with_suit(CardKind::Slash, Suit::Club),
+            CardSpec::with_suit(CardKind::Peach, Suit::Heart),
+            CardSpec::with_suit(CardKind::Jink, Suit::Diamond),
+            CardSpec::with_suit(CardKind::ExNihilo, Suit::Heart),
+        ])
+        .start_at(Seat(0), Phase::Prepare)
+        .build();
+
+    let real_pool: Vec<CardId> = runner.state().zones.draw_pile()[..5].to_vec();
+
+    let _ = runner.expect_prompt(Seat(0));
+    runner.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Guanxing,
+        },
+    );
+    let gx_prompt = runner.expect_prompt(Seat(0));
+    match &gx_prompt.kind {
+        PromptKind::GuanxingArrange { cards } => {
+            let ids: Vec<CardId> = cards.iter().map(|c| c.id).collect();
+            assert_eq!(ids, real_pool);
+        }
+        other => panic!("expected GuanxingArrange prompt, got {other:?}"),
+    }
+
+    (*runner.state(), real_pool)
+}
+
+#[test]
+fn t3_15_determinize_mid_guanxing_from_owner_pins_revealed_draw_pile_and_preserves_cards() {
+    let (base_state, real_pool) = build_mid_guanxing_state(2215);
+    assert!(verify_zero_leakage(&base_state).is_ok());
+
+    let base_view_owner = project_view(&base_state, ViewerScope::Seat(Seat(0)));
+    let sampled_roles = [
+        Role::Lord,
+        Role::Rebel,
+        Role::Loyalist,
+        Role::Rebel,
+        Role::Loyalist,
+        Role::Rebel,
+        Role::Renegade,
+        Role::Rebel,
+    ];
+    let neutral = HandNegEvidence::neutral();
+    let mut distinct_rival_hands = HashSet::new();
+
+    for seed in 0..16u64 {
+        let mut sim_rng = ChaCha8Rng::seed_from_u64(9500 + seed);
+        let mut det = determinize(&base_state, Seat(0), sampled_roles, &neutral, &mut sim_rng);
+
+        assert_eq!(
+            project_view(&det, ViewerScope::Seat(Seat(0))),
+            base_view_owner,
+            "Zhuge Liang's PlayerView must be preserved on mid-Guanxing determinize"
+        );
+        assert!(
+            verify_zero_leakage(&det).is_ok(),
+            "determinized mid-Guanxing state must pass verify_zero_leakage for every viewer: {:?}",
+            verify_zero_leakage(&det)
+        );
+        assert!(det.verify_invariants().is_ok());
+
+        // All revealed Guanxing cards stay pinned at the exact top of DrawPile and never enter any Hand.
+        assert_eq!(
+            &det.zones.draw_pile()[..real_pool.len()],
+            real_pool.as_slice(),
+            "revealed Guanxing cards must remain pinned at top of DrawPile"
+        );
+        for &c in &real_pool {
+            assert_eq!(det.zones.zone_of(c), Zone::DrawPile);
+        }
+        for s in 0..SEAT_COUNT {
+            let hand = det.zones.hand(Seat(s));
+            for &c in &real_pool {
+                assert!(
+                    !hand.contains(&c),
+                    "revealed Guanxing card {c:?} leaked into Seat({s})'s hand"
+                );
+            }
+        }
+        distinct_rival_hands.insert(det.zones.hand(Seat(1)).to_vec());
+
+        // Applying Action::SubmitGuanxing preserves every single card in exact top/bottom order.
+        let prompt = current_prompt(&det).expect("active GuanxingArrange prompt");
+        let top = vec![real_pool[4], real_pool[2], real_pool[3]];
+        let bottom = vec![real_pool[0], real_pool[1]];
+        let action = Action::SubmitGuanxing {
+            top: top.clone(),
+            bottom: bottom.clone(),
+        };
+        validate_action(&det, &prompt, &action)
+            .expect("SubmitGuanxing must validate on determinized owner state");
+
+        let draw_len_before = det.zones.draw_pile().len();
+        let mut sink = RecordingSink::new();
+        apply_action(&mut det, action, &mut sink)
+            .expect("SubmitGuanxing must apply on determinized owner state");
+
+        assert_eq!(
+            det.zones.draw_pile().len(),
+            draw_len_before,
+            "SubmitGuanxing must not drop any DrawPile cards"
+        );
+        assert_eq!(&det.zones.draw_pile()[..top.len()], top.as_slice());
+        assert_eq!(
+            &det.zones.draw_pile()[draw_len_before - bottom.len()..],
+            bottom.as_slice()
+        );
+        assert!(det.verify_invariants().is_ok());
+
+        // Stepping through Draw phase draws top[0] and top[1] into Zhuge Liang's hand cleanly.
+        let outcome = step_until_decision(&mut det, &mut sink);
+        assert!(matches!(outcome, StepOutcome::NeedDecision(_)));
+        assert!(det.zones.hand(Seat(0)).contains(&top[0]));
+        assert!(det.zones.hand(Seat(0)).contains(&top[1]));
+        assert!(det.verify_invariants().is_ok());
+        assert!(verify_zero_leakage(&det).is_ok());
+    }
+
+    assert!(
+        distinct_rival_hands.len() > 1,
+        "non-pinned hidden zones must still be resampled across seeds"
+    );
+}
+
+#[test]
+fn t3_16_determinize_mid_guanxing_from_rival_resamples_draw_pile_and_refreshes_pool() {
+    let (base_state, real_pool) = build_mid_guanxing_state(2216);
+    assert!(verify_zero_leakage(&base_state).is_ok());
+
+    let base_view_rival = project_view(&base_state, ViewerScope::Seat(Seat(1)));
+    let sampled_roles = [
+        Role::Lord,
+        Role::Rebel,
+        Role::Loyalist,
+        Role::Rebel,
+        Role::Loyalist,
+        Role::Rebel,
+        Role::Renegade,
+        Role::Rebel,
+    ];
+    let neutral = HandNegEvidence::neutral();
+    let mut distinct_pools = HashSet::new();
+    let mut real_card_left_top = false;
+
+    for seed in 0..16u64 {
+        let mut sim_rng = ChaCha8Rng::seed_from_u64(9600 + seed);
+        let mut det = determinize(&base_state, Seat(1), sampled_roles, &neutral, &mut sim_rng);
+
+        assert_eq!(
+            project_view(&det, ViewerScope::Seat(Seat(1))),
+            base_view_rival,
+            "rival PlayerView must be preserved on mid-Guanxing determinize"
+        );
+        assert!(
+            verify_zero_leakage(&det).is_ok(),
+            "rival-determinized mid-Guanxing state must pass verify_zero_leakage: {:?}",
+            verify_zero_leakage(&det)
+        );
+        assert!(det.verify_invariants().is_ok());
+
+        let det_prompt = current_prompt(&det).expect("active GuanxingArrange prompt");
+        assert_eq!(det_prompt.seat, Seat(0));
+        let resampled_pool: Vec<CardId> = match &det_prompt.kind {
+            PromptKind::GuanxingArrange { cards } => cards.iter().map(|c| c.id).collect(),
+            other => panic!("expected GuanxingArrange prompt, got {other:?}"),
+        };
+        assert_eq!(resampled_pool.len(), real_pool.len());
+        assert_eq!(
+            &det.zones.draw_pile()[..resampled_pool.len()],
+            resampled_pool.as_slice(),
+            "Guanxing continuation pool must refresh to match resampled top of DrawPile"
+        );
+        for &c in &resampled_pool {
+            assert_eq!(det.zones.zone_of(c), Zone::DrawPile);
+        }
+        if resampled_pool != real_pool {
+            real_card_left_top = true;
+        }
+        distinct_pools.insert(resampled_pool.clone());
+
+        // Applying Action::SubmitGuanxing with the refreshed pool must preserve every card.
+        let top = vec![resampled_pool[4], resampled_pool[2]];
+        let bottom = vec![resampled_pool[0], resampled_pool[1], resampled_pool[3]];
+        let action = Action::SubmitGuanxing {
+            top: top.clone(),
+            bottom: bottom.clone(),
+        };
+        validate_action(&det, &det_prompt, &action)
+            .expect("SubmitGuanxing must validate with refreshed pool on rival determinized state");
+
+        let draw_len_before = det.zones.draw_pile().len();
+        let mut sink = RecordingSink::new();
+        apply_action(&mut det, action, &mut sink)
+            .expect("SubmitGuanxing must apply cleanly on rival determinized state");
+
+        assert_eq!(
+            det.zones.draw_pile().len(),
+            draw_len_before,
+            "SubmitGuanxing must not drop any DrawPile cards"
+        );
+        assert_eq!(&det.zones.draw_pile()[..top.len()], top.as_slice());
+        assert_eq!(
+            &det.zones.draw_pile()[draw_len_before - bottom.len()..],
+            bottom.as_slice()
+        );
+        assert!(det.verify_invariants().is_ok());
+
+        let outcome = step_until_decision(&mut det, &mut sink);
+        assert!(matches!(outcome, StepOutcome::NeedDecision(_)));
+        assert!(det.zones.hand(Seat(0)).contains(&top[0]));
+        assert!(det.zones.hand(Seat(0)).contains(&top[1]));
+        assert!(det.verify_invariants().is_ok());
+        assert!(verify_zero_leakage(&det).is_ok());
+    }
+
+    assert!(
+        distinct_pools.len() > 1,
+        "rival determinize must resample Guanxing DrawPile cards rather than pinning real cards"
+    );
+    assert!(
+        real_card_left_top,
+        "real top DrawPile cards must participate in hidden-zone resampling for rivals"
+    );
 }

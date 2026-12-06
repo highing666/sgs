@@ -55,16 +55,24 @@ worktree-add:
 	git worktree add -b "$(BRANCH)" "$(WORKTREE_ROOT)/$(NAME)" "$(or $(BASE),HEAD)"
 	$(MAKE) -C "$(WORKTREE_ROOT)/$(NAME)" worktree-setup
 
-# Symlink main workspace's web/node_modules into a git worktree so web checks run without `npm ci`.
+# Symlink main workspace's web/node_modules and APFS-clone target/ into a git worktree so
+# web checks run without `npm ci` and Rust builds skip cold dependency compiles with zero lock contention.
 worktree-setup:
-	@if [ ! -e web/node_modules ]; then \
-		common_dir=$$(git rev-parse --git-common-dir); \
-		main_root=$$(cd "$$common_dir/.." && pwd); \
+	@common_dir=$$(git rev-parse --git-common-dir); \
+	main_root=$$(cd "$$common_dir/.." && pwd); \
+	if [ ! -e web/node_modules ]; then \
 		if [ -d "$$main_root/web/node_modules" ]; then \
 			ln -s "$$main_root/web/node_modules" web/node_modules; \
 			echo "linked web/node_modules -> $$main_root/web/node_modules"; \
 		else \
 			echo "main workspace web/node_modules not found; run 'npm --prefix web ci'" >&2; \
 			exit 1; \
+		fi; \
+	fi; \
+	if [ ! -e target ] && [ -d "$$main_root/target" ] && [ "$$(uname -s)" = "Darwin" ]; then \
+		if cp -c -p -R "$$main_root/target" target 2>/dev/null; then \
+			echo "APFS-cloned target/ <- $$main_root/target"; \
+		else \
+			rm -rf target; \
 		fi; \
 	fi
