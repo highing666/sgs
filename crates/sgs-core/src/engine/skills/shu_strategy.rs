@@ -6,7 +6,7 @@ use crate::deck::card_def;
 use crate::engine::movement::{push_draw_cards, push_move_cards, reshuffle_discard_into_draw_pile};
 use crate::engine::skills::{
     mark_limited_skill_used, push_skill_action, seat_has_active_skill, subject_dying_frame,
-    subject_phase_frame,
+    subject_frame, subject_phase_frame,
 };
 use crate::engine::{FrameReturn, tricks_multi, tricks_single};
 use crate::events::{EventSink, GameEvent};
@@ -24,23 +24,14 @@ use crate::types::{
 
 #[inline]
 fn is_normal_trick_use_by(state: &GameState, subject_frame_idx: Option<u8>, seat: Seat) -> bool {
-    let Some(idx) = subject_frame_idx.map(usize::from) else {
-        return false;
-    };
-    let Some(entry) = state.stack.get(idx) else {
-        return false;
-    };
-    if entry.interrupted {
-        return false;
-    }
-    match &entry.frame {
-        Frame::SingleTrick(f) => {
+    match subject_frame(state, subject_frame_idx) {
+        Some(Frame::SingleTrick(f)) => {
             f.user == seat && f.card_play.kind.category() == CardCategory::Trick
         }
-        Frame::MultiTrick(f) => {
+        Some(Frame::MultiTrick(f)) => {
             f.user == seat && f.card_play.kind.category() == CardCategory::Trick
         }
-        Frame::Nullify(f) => f.last_user == Some(seat),
+        Some(Frame::Nullify(f)) => f.last_user == Some(seat),
         _ => false,
     }
 }

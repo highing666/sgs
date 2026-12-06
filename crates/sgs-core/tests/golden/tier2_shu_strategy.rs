@@ -859,6 +859,100 @@ fn t2_shu_04_jie_huangyueying_qicai_no_distance_and_equip_discard_protection() {
 }
 
 #[test]
+fn t2_shu_04b_dismantlement_vs_qicai_target_loses_last_non_protected_card_before_resolution() {
+    // Regression test: Seat(0) targets Jie Huangyueying (Qicai) with Dismantlement while she has
+    // protected Armor + Horse plus a single Hand card (Nullification). She spends that Nullification
+    // (passing optional Jizhi), and Seat(0) counters with Nullification so Dismantlement resolves
+    // when only Qicai-protected Armor + Horse remain. Resolution must NOT emit an empty
+    // ChooseZoneCard prompt and must leave her Armor + Horse intact.
+    let mut runner = ScenarioBuilder::new(24035)
+        .seat_general(Seat(1), GEN_JIE_HUANGYUEYING)
+        .seat_equip(Seat(1), CardSpec::kind(CardKind::EightDiagram))
+        .seat_equip(Seat(1), CardSpec::kind(CardKind::Chitu))
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Nullification)])
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Dismantlement),
+                CardSpec::kind(CardKind::Nullification),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+
+    let dis = find_hand_card(runner.state(), Seat(0), CardKind::Dismantlement);
+    let null_0 = find_hand_card(runner.state(), Seat(0), CardKind::Nullification);
+    let null_1 = find_hand_card(runner.state(), Seat(1), CardKind::Nullification);
+    let armor_id = runner
+        .state()
+        .zones
+        .equip(Seat(1), EquipSlot::Armor)
+        .unwrap();
+    let horse_id = runner
+        .state()
+        .zones
+        .equip(Seat(1), EquipSlot::OffensiveHorse)
+        .unwrap();
+
+    // Seat(0) uses Dismantlement on Seat(1) (legal because Seat(1) has 1 Hand card).
+    runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![dis],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+
+    // Nullify window for Dismantlement: Seat(0) passes, Seat(1) uses her last Hand card (Nullification).
+    runner.act(Seat(0), Action::Pass);
+    runner.act(
+        Seat(1),
+        Action::SubmitResponse {
+            cards: vec![null_1],
+            as_card: None,
+            skill_id: None,
+        },
+    );
+    // Decline optional Jizhi so Seat(1)'s Hand remains empty.
+    runner.act(Seat(1), Action::Pass);
+
+    // Counter-nullify window: Seat(0) counters Seat(1)'s Nullification so Dismantlement still resolves.
+    runner.act(
+        Seat(0),
+        Action::SubmitResponse {
+            cards: vec![null_0],
+            as_card: None,
+            skill_id: None,
+        },
+    );
+    runner.all_pass_current_window();
+
+    // Dismantlement resolves cleanly with zero pickable cards -> straight back to PlayPhase!
+    let next = runner.expect_prompt(Seat(0));
+    assert!(
+        matches!(next.kind, PromptKind::PlayPhase { .. }),
+        "expected PlayPhase with no empty ChooseZoneCard prompt, got {:?}",
+        next.kind
+    );
+    assert!(runner.state().zones.hand(Seat(1)).is_empty());
+    assert_eq!(
+        runner.state().zones.zone_of(armor_id),
+        Zone::EquipmentZone(Seat(1), EquipSlot::Armor)
+    );
+    assert_eq!(
+        runner.state().zones.zone_of(horse_id),
+        Zone::EquipmentZone(Seat(1), EquipSlot::OffensiveHorse)
+    );
+    runner
+        .state()
+        .verify_invariants()
+        .expect("invariants must hold after skipped Dismantlement");
+}
+
+#[test]
 fn t2_shu_05_wolong_zhuge_bazhen_virtual_eight_diagram_and_qinggang_bypass() {
     // Sub-case A: No Armor equipped (+ skills sealed to prove Locked Skill) ->
     // Slash offers EightDiagram trigger; red judge dodges without spending a hand Jink!

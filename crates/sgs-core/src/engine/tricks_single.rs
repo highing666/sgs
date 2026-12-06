@@ -12,7 +12,7 @@ use crate::engine::{
 };
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{ChooseZoneReason, PromptKind, RespondKind, SelectCardsReason};
-use crate::queries::seat_has_any_area_card;
+use crate::queries::{ZoneFilter, seat_has_pickable_card};
 use crate::skills::Timing;
 use crate::state::{
     Frame, GameState, PindianFrame, PindianOutcome, PindianStage, RequestCardKind,
@@ -154,7 +154,13 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
                     if let Some(slot) = state.stack.last_mut() {
                         slot.frame = Frame::SingleTrick(frame);
                     }
-                    if seat_has_any_area_card(state, frame.target) {
+                    if seat_has_pickable_card(
+                        state,
+                        frame.user,
+                        frame.target,
+                        ZoneFilter::ALL_AREAS,
+                        MoveReason::Discard,
+                    ) {
                         push_choose_zone_card(
                             state,
                             ChooseZoneRequest {
@@ -179,7 +185,13 @@ pub(crate) fn step_single_trick<S: EventSink>(state: &mut GameState, sink: &mut 
                         slot.frame = Frame::SingleTrick(frame);
                     }
                     if state.players[frame.user.index()].alive
-                        && seat_has_any_area_card(state, frame.target)
+                        && seat_has_pickable_card(
+                            state,
+                            frame.user,
+                            frame.target,
+                            ZoneFilter::ALL_AREAS,
+                            MoveReason::Obtain,
+                        )
                     {
                         push_choose_zone_card(
                             state,
