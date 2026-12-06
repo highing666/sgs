@@ -6,7 +6,7 @@
 
 use crate::deck::general_def;
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{PromptKind, SkillSource, TriggerSkillOption};
+use crate::protocol::{SkillSource, TriggerSkillOption};
 use crate::skills::{SkillBucket, SkillId, Timing, limited_skill_bit, skill_meta};
 use crate::state::{Frame, GameState, StackEntry, TriggerStage, TriggerWindowFrame};
 use crate::types::{FixedVec, Role, SEAT_COUNT, Seat};
@@ -396,8 +396,11 @@ pub(crate) fn trigger_skill_option(skill_id: SkillId) -> TriggerSkillOption {
     }
 }
 
-/// Build the `PromptKind::ChooseTriggerSkill` owned by the awaiting `TriggerWindowFrame`.
-pub(crate) fn trigger_window_prompt(state: &GameState, frame: &TriggerWindowFrame) -> PromptKind {
+/// Zero-allocation collection of awaiting optional trigger skills for `Decision::ChooseTriggerSkill`.
+pub(crate) fn collect_awaiting_trigger_skills(
+    state: &GameState,
+    frame: &TriggerWindowFrame,
+) -> FixedVec<SkillId, 8> {
     let bucket = SkillBucket::ORDER[usize::from(frame.bucket_idx)];
     let seat = Seat((frame.origin_seat.0 + frame.seat_offset) % SEAT_COUNT);
     let matching = collect_matching_skills(
@@ -409,35 +412,11 @@ pub(crate) fn trigger_window_prompt(state: &GameState, frame: &TriggerWindowFram
         frame.move_batch_idx,
         frame.subject_frame_idx,
     );
-    let options = matching
-        .iter()
-        .map(|&(_, sid)| trigger_skill_option(sid))
-        .collect();
-    PromptKind::ChooseTriggerSkill {
-        timing: frame.timing,
-        options,
+    let mut out = FixedVec::new();
+    for &(_, sid) in matching.iter() {
+        let _ = out.try_push(sid);
     }
-}
-
-/// Zero-allocation membership check for `Action::TriggerSkill` against the awaiting `TriggerWindowFrame`.
-pub(crate) fn trigger_window_has_option(
-    state: &GameState,
-    frame: &TriggerWindowFrame,
-    skill_id: SkillId,
-) -> bool {
-    let bucket = SkillBucket::ORDER[usize::from(frame.bucket_idx)];
-    let seat = Seat((frame.origin_seat.0 + frame.seat_offset) % SEAT_COUNT);
-    collect_matching_skills(
-        state,
-        seat,
-        frame.timing,
-        bucket,
-        frame.resolved_mask,
-        frame.move_batch_idx,
-        frame.subject_frame_idx,
-    )
-    .iter()
-    .any(|&(_, sid)| sid == skill_id)
+    out
 }
 
 /// Apply `Action::Pass` or `Action::TriggerSkill` to the awaiting `TriggerWindowFrame`.

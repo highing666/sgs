@@ -7,7 +7,7 @@ use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::request_card::{CardRequest, push_request_card};
 use crate::engine::{push_trigger_window, push_trigger_window_for};
 use crate::events::{EventSink, GameEvent};
-use crate::protocol::{DyingContext, PromptKind, RespondKind};
+use crate::protocol::RespondKind;
 use crate::queries::alive_seats_in_order;
 use crate::skills::{SkillId, Timing};
 use crate::state::{
@@ -363,32 +363,6 @@ pub(crate) fn step_dying<S: EventSink>(state: &mut GameState, _sink: &mut S) -> 
             push_death(state, dying_seat, killer);
             false
         }
-    }
-}
-
-/// Build the `PromptKind::RespondCard` owned by the awaiting `DyingFrame`.
-pub(crate) fn dying_prompt(state: &GameState, frame: &DyingFrame, asking_seat: Seat) -> PromptKind {
-    let allow_alcohol = asking_seat == frame.dying_seat;
-    let peaches_needed = (1 - state.players[frame.dying_seat.index()].hp).max(0) as u8;
-    let required_cards = if allow_alcohol {
-        vec![CardKind::Peach, CardKind::Alcohol]
-    } else {
-        vec![CardKind::Peach]
-    };
-    PromptKind::RespondCard {
-        respond_kind: RespondKind::Use,
-        required_cards,
-        min_count: 1,
-        max_count: 1,
-        allow_pass: true,
-        nullify_ctx: None,
-        dying_ctx: Some(DyingContext {
-            dying_seat: frame.dying_seat,
-            peaches_needed,
-            allow_alcohol,
-        }),
-        source_seat: frame.damage_source,
-        target_seat: Some(frame.dying_seat),
     }
 }
 
@@ -910,7 +884,7 @@ pub(crate) fn step_slash<S: EventSink>(state: &mut GameState, sink: &mut S) {
                 if state.players[frame.user.index()].alive && state.players[target.index()].alive {
                     match equip::active_weapon(state, frame.user) {
                         Some(CardKind::Axe)
-                            if equip::axe_eligible_cards(state, frame.user).len() >= 2 =>
+                            if equip::axe_eligible_card_count(state, frame.user) >= 2 =>
                         {
                             equip::push_axe(state, frame.user, target);
                             return;
