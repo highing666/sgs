@@ -1,6 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 
 import type { AiPreset, RoomSettings } from "../generated/protocol";
+import { useReplayStore } from "../store/useReplayStore";
 import { useRoomStore } from "../store/useRoomStore";
 
 const AI_PRESET_LABELS: Record<AiPreset, string> = {
@@ -25,6 +26,11 @@ export function LobbyView() {
   const clearError = useRoomStore((s) => s.clearError);
   const retakeSession = useRoomStore((s) => s.retakeSession);
   const returnToJoinForm = useRoomStore((s) => s.returnToJoinForm);
+  const loadReplayFile = useReplayStore((s) => s.loadFromFile);
+  const replayLoading = useReplayStore((s) => s.loading);
+  const replayError = useReplayStore((s) => s.error);
+  const clearReplayError = useReplayStore((s) => s.clearError);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   const serverSettings = room?.settings;
   const [aiPreset, setAiPreset] = useState<AiPreset>(
@@ -86,6 +92,14 @@ export function LobbyView() {
     takeoverHost(passcodeInput.trim());
   };
 
+  const handleUploadReplayFile = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      void loadReplayFile(file);
+    }
+    e.target.value = "";
+  };
+
   return (
     <main
       data-testid="lobby-view"
@@ -120,6 +134,23 @@ export function LobbyView() {
             >
               {wsStatus === "connected" ? "实时已连接" : "重连中..."}
             </span>
+            <input
+              ref={uploadInputRef}
+              data-testid="lobby-upload-replay-input"
+              type="file"
+              accept=".json,application/json"
+              onChange={handleUploadReplayFile}
+              className="hidden"
+            />
+            <button
+              data-testid="lobby-upload-replay-btn"
+              type="button"
+              disabled={replayLoading}
+              onClick={() => uploadInputRef.current?.click()}
+              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+            >
+              {replayLoading ? "加载复盘中..." : "上传本地复盘 JSON"}
+            </button>
             {isHost && (
               <button
                 data-testid="start-match-btn"
@@ -169,6 +200,23 @@ export function LobbyView() {
                 返回入房页
               </button>
             </div>
+          </div>
+        )}
+
+        {replayError && (
+          <div
+            data-testid="replay-error-banner"
+            role="alert"
+            className="flex items-center justify-between gap-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
+          >
+            <span>{replayError}</span>
+            <button
+              type="button"
+              onClick={clearReplayError}
+              className="text-xs text-rose-300 hover:text-rose-100"
+            >
+              关闭
+            </button>
           </div>
         )}
 

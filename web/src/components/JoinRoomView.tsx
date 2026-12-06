@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type ChangeEvent, type FormEvent } from "react";
 
+import { useReplayStore } from "../store/useReplayStore";
 import { useRoomStore } from "../store/useRoomStore";
 
 function statusLabel(wsStatus: string): { text: string; className: string } {
@@ -31,6 +32,11 @@ export function JoinRoomView() {
   const joinRoom = useRoomStore((s) => s.joinRoom);
   const clearError = useRoomStore((s) => s.clearError);
   const retakeSession = useRoomStore((s) => s.retakeSession);
+  const loadReplayFile = useReplayStore((s) => s.loadFromFile);
+  const replayLoading = useReplayStore((s) => s.loading);
+  const replayError = useReplayStore((s) => s.error);
+  const clearReplayError = useReplayStore((s) => s.clearError);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   const [nickname, setNickname] = useState(savedNickname);
 
@@ -39,6 +45,14 @@ export function JoinRoomView() {
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     joinRoom(nickname);
+  };
+
+  const handleUploadReplayFile = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      void loadReplayFile(file);
+    }
+    e.target.value = "";
   };
 
   return (
@@ -95,6 +109,23 @@ export function JoinRoomView() {
           </div>
         )}
 
+        {replayError && (
+          <div
+            data-testid="replay-error-banner"
+            role="alert"
+            className="mt-5 flex items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200"
+          >
+            <span>{replayError}</span>
+            <button
+              type="button"
+              onClick={clearReplayError}
+              className="shrink-0 text-xs text-rose-300 hover:text-rose-100"
+            >
+              关闭
+            </button>
+          </div>
+        )}
+
         <form
           data-testid="join-form"
           onSubmit={handleSubmit}
@@ -129,6 +160,26 @@ export function JoinRoomView() {
             加入房间
           </button>
         </form>
+
+        <div className="mt-4 border-t border-stone-800 pt-4">
+          <input
+            ref={uploadInputRef}
+            data-testid="join-upload-replay-input"
+            type="file"
+            accept=".json,application/json"
+            onChange={handleUploadReplayFile}
+            className="hidden"
+          />
+          <button
+            data-testid="join-upload-replay-btn"
+            type="button"
+            disabled={replayLoading}
+            onClick={() => uploadInputRef.current?.click()}
+            className="w-full rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm font-medium text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-50"
+          >
+            {replayLoading ? "加载复盘中..." : "上传本地复盘 JSON"}
+          </button>
+        </div>
 
         <footer className="mt-6 flex items-center justify-between border-t border-stone-800 pt-4 text-xs text-stone-500">
           <span>自动签发本地 Session 凭证，刷新自动重连</span>

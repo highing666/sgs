@@ -5,6 +5,7 @@ import {
   ROLE_NAMES,
 } from "../i18n/cards";
 import { getGeneralInfo } from "../i18n/generals";
+import { useReplayStore } from "../store/useReplayStore";
 import { useRoomStore } from "../store/useRoomStore";
 import { useTableStore } from "../store/useTableStore";
 
@@ -14,6 +15,10 @@ export function FinishedPanel() {
   const rematch = useRoomStore((s) => s.rematch);
   const view = useTableStore((s) => s.view);
   const replayReady = useTableStore((s) => s.replayReady);
+  const loadByMatchId = useReplayStore((s) => s.loadByMatchId);
+  const replayLoading = useReplayStore((s) => s.loading);
+  const replayError = useReplayStore((s) => s.error);
+  const clearReplayError = useReplayStore((s) => s.clearError);
 
   if (!room || !view) {
     return null;
@@ -46,7 +51,28 @@ export function FinishedPanel() {
             </p>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            {replayReady && (
+              <>
+                <button
+                  data-testid="open-replay-btn"
+                  type="button"
+                  disabled={replayLoading}
+                  onClick={() => void loadByMatchId(replayReady.matchId)}
+                  className="rounded-xl border border-emerald-400/50 bg-emerald-500/20 px-4 py-2.5 text-sm font-semibold text-emerald-100 transition hover:bg-emerald-500/30 disabled:opacity-50"
+                >
+                  {replayLoading ? "加载复盘中..." : "查看本局复盘"}
+                </button>
+                <a
+                  data-testid="download-replay-btn"
+                  href={`/api/replay/${encodeURIComponent(replayReady.matchId)}/download`}
+                  download={`${replayReady.matchId}.json`}
+                  className="rounded-xl border border-stone-600 bg-stone-800 px-4 py-2.5 text-sm font-medium text-stone-200 transition hover:border-amber-400/50 hover:text-amber-200"
+                >
+                  下载复盘 JSON
+                </a>
+              </>
+            )}
             {isHost ? (
               <button
                 data-testid="rematch-btn"
@@ -63,6 +89,23 @@ export function FinishedPanel() {
             )}
           </div>
         </header>
+
+        {replayError && (
+          <div
+            data-testid="replay-error-banner"
+            role="alert"
+            className="flex items-center justify-between gap-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
+          >
+            <span>{replayError}</span>
+            <button
+              type="button"
+              onClick={clearReplayError}
+              className="text-xs text-rose-300 hover:text-rose-100"
+            >
+              关闭
+            </button>
+          </div>
+        )}
 
         {replayReady && (
           <section

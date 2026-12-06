@@ -219,3 +219,37 @@ confirmed: boolean, } | { "type": "Rematch" };
 export type ClientMessage = { "type": "Ping", seq: number, } | { "type": "JoinRoom", nickname: string, session_token: string | null, } | { "type": "RoomControl", control: RoomControl, } | { "type": "SubmitAction", prompt_id: PromptId, action: Action, };
 
 export type ServerMessage = { "type": "Welcome", protocol_version: number, server_version: string, is_loopback: boolean, } | { "type": "SessionAssigned", room_id: RoomId, member_id: MemberId, nickname: string, session_token: string, reconnected: boolean, } | { "type": "RoomSnapshot", room: RoomPublicState, } | { "type": "GameFrame", match_id: string, view: PlayerView, events: Array<ViewEvent>, drafting: DraftingPublicState | null, } | { "type": "ReplayReady", match_id: string, result: MatchResult, final_state_hash_hex: string, total_actions: number, } | { "type": "Pong", seq: number, } | { "type": "ActionRejected", prompt_id: PromptId, reason: string, } | { "type": "Error", code: ErrorCode, reason: string, };
+
+export type ReplayErrorCode = "NotFound" | "InvalidRequest" | "InvalidMatchId" | "PayloadTooLarge" | "ReplayNotFound" | "InvalidReplayJson" | "VersionMismatch" | "RulesetMismatch" | "VerificationFailed" | "FrameOutOfBounds" | "InvalidViewQuery";
+
+export type ApiErrorResponse = { code: ReplayErrorCode, reason: string, };
+
+export type ReplayLoadRequest = { match_id: string, } | { replay_json: string, };
+
+export type ReplaySummary = { match_id: string | null, engine_version: string, ruleset_id: string, 
+/**
+ * Deterministic 64-bit initial seed formatted as `0x0123456789abcdef` (lossless in JS).
+ */
+initial_seed_hex: string, result: MatchResult, total_actions: number, total_rounds: number, total_turns: number, draft_picks: [GeneralId, GeneralId, GeneralId, GeneralId, GeneralId, GeneralId, GeneralId, GeneralId], roles: [Role, Role, Role, Role, Role, Role, Role, Role], };
+
+export type ReplayEventIndexEntry = { frame_idx: number, round: number, turn_count: number, active_turn_seat: Seat, active_phase: Phase | null, events: Array<ViewEvent>, };
+
+export type ReplayLoadResponse = { replay_id: string, summary: ReplaySummary, total_frames: number, hash_verified: boolean, 
+/**
+ * Verified 64-bit `final_state_hash` formatted as `0x0123456789abcdef` (lossless in JS).
+ */
+final_state_hash: string, events_index: Array<ReplayEventIndexEntry>, };
+
+export type ReplayGodView = { match_id: number, frame_seq: number, 
+/**
+ * Exact 64-bit `state_hash` formatted as `0x0123456789abcdef` (lossless in JS).
+ */
+state_hash: string, turn_count: number, round: number, status: MatchStatus, result: MatchResult | null, active_turn_seat: Seat, active_phase: Phase | null, draw_pile: Array<CardView>, discard_pile: Array<CardView>, processing_zone: Array<ProcessingCardView>, active_decision: ActiveDecisionView | null, seats: [SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView, SeatGodView], };
+
+export type ReplayFrameView = { "view_mode": "God", god_view: ReplayGodView, } | { "view_mode": "Seat", seat: Seat, player_view: PlayerView, };
+
+export type ReplayFrameResponse = { replay_id: string, frame_idx: number, total_frames: number, 
+/**
+ * Exact 64-bit `state_hash` for this frame formatted as `0x0123456789abcdef`.
+ */
+state_hash: string, view: ReplayFrameView, events: Array<ViewEvent>, };

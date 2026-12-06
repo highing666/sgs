@@ -3,22 +3,25 @@ use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::Uri;
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::protocol::{HealthResponse, PROTOCOL_VERSION};
+use crate::replay_api::{DEFAULT_REPLAY_CACHE_CAPACITY, MAX_REPLAY_JSON_BYTES, ReplayStore};
 use crate::room::RoomHub;
 
 mod match_session;
 pub mod protocol;
+mod replay_api;
 mod room;
 mod static_assets;
 mod ws;
 
+pub use crate::replay_api::DEFAULT_REPLAY_CACHE_CAPACITY as REPLAY_CACHE_DEFAULT_CAPACITY;
 pub use crate::room::generate_admin_passcode;
 
 #[derive(Clone, Debug)]
@@ -34,6 +37,8 @@ pub struct ServerConfig {
     pub ai_min_step_delay_override_ms: Option<u32>,
     /// Optional sub-second human turn timeout override for fast automated tests.
     pub human_turn_timeout_override: Option<Duration>,
+    /// Bounded LRU capacity for cached decoded replays (defaults to 8).
+    pub replay_cache_capacity: usize,
 }
 
 impl Default for ServerConfig {
@@ -45,6 +50,7 @@ impl Default for ServerConfig {
             fixed_seed: None,
             ai_min_step_delay_override_ms: None,
             human_turn_timeout_override: None,
+            replay_cache_capacity: DEFAULT_REPLAY_CACHE_CAPACITY,
         }
     }
 }
@@ -53,12 +59,14 @@ impl Default for ServerConfig {
 pub(crate) struct AppState {
     web_dir: Option<PathBuf>,
     hub: RoomHub,
+    replays: ReplayStore,
 }
 
 pub fn build_router(config: ServerConfig) -> Router {
     let passcode = config
         .admin_passcode
         .unwrap_or_else(generate_admin_passcode);
+    let replays = ReplayStore::new(config.replays_dir.clone(), config.replay_cache_capacity);
     let hub = RoomHub::new(
         passcode,
         config.replays_dir,
@@ -69,10 +77,23 @@ pub fn build_router(config: ServerConfig) -> Router {
     let state = AppState {
         web_dir: config.web_dir,
         hub,
+        replays,
     };
+
+    let replay_load_route = post(replay_api::load_replay_handler)
+        .layer(DefaultBodyLimit::max(MAX_REPLAY_JSON_BYTES + 1024));
 
     Router::new()
         .route("/api/health", get(health_handler))
+        .route("/api/replay/load", replay_load_route)
+        .route(
+            "/api/replay/{replay_id}/frame/{idx}",
+            get(replay_api::get_replay_frame_handler),
+        )
+        .route(
+            "/api/replay/{match_id}/download",
+            get(replay_api::download_replay_handler),
+        )
         .route("/ws", get(ws::ws_handler))
         .fallback(spa_fallback_handler)
         .with_state(state)
