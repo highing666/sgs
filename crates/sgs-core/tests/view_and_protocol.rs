@@ -1048,3 +1048,742 @@ fn malformed_out_of_range_action_inputs_return_err_without_panicking() {
         Err(ActionError::InvalidOptionIndex(99))
     );
 }
+
+#[test]
+fn draft_other_pool_exposes_disjoint_non_lord_pools_only_during_others_pick() {
+    use sgs_core::{GeneralId, draft_other_pool};
+    use std::collections::HashSet;
+
+    let mut state = GameState::new_match(MatchConfig::standard_eight_player(), 8801);
+    let mut sink = NoopSink;
+
+    // Stage 1 (LordPick): query must return None for all seats (including out-of-range)
+    let lord_prompt = match step_until_decision(&mut state, &mut sink) {
+        StepOutcome::NeedDecision(p) => p,
+        other => panic!("expected DraftLord prompt, got {other:?}"),
+    };
+    for s in 0..=SEAT_COUNT {
+        assert_eq!(draft_other_pool(&state, Seat(s)), None);
+    }
+
+    let lord_general = match lord_prompt.kind {
+        PromptKind::DraftLord { candidates } => candidates[0],
+        other => panic!("expected DraftLord, got {other:?}"),
+    };
+    apply_action(
+        &mut state,
+        Action::PickGeneral {
+            general_id: lord_general,
+        },
+        &mut sink,
+    )
+    .expect("lord pick succeeds");
+
+    // Stage 2 (OthersPick): Seat(0) and out-of-range return None; Seat(1..=7) return disjoint 3-pools
+    assert_eq!(draft_other_pool(&state, Seat::LORD), None);
+    assert_eq!(draft_other_pool(&state, Seat(SEAT_COUNT)), None);
+
+    let mut seen: HashSet<GeneralId> = HashSet::new();
+    seen.insert(lord_general);
+    let mut cached_pools = [[GeneralId(0); 3]; 7];
+    for s in 1..SEAT_COUNT {
+        let (queried_lord, pool) =
+            draft_other_pool(&state, Seat(s)).expect("non-lord pool available during OthersPick");
+        assert_eq!(queried_lord, lord_general);
+        cached_pools[usize::from(s - 1)] = pool;
+        for g in pool {
+            assert!(
+                seen.insert(g),
+                "duplicate or lord general {g:?} in seat {s} pool"
+            );
+        }
+    }
+
+    // Applying picks sequentially in Seat Order matches the queried pools identically
+    for s in 1..SEAT_COUNT {
+        let prompt = match step_until_decision(&mut state, &mut sink) {
+            StepOutcome::NeedDecision(p) => p,
+            other => panic!("expected DraftOther prompt for seat {s}, got {other:?}"),
+        };
+        assert_eq!(prompt.seat, Seat(s));
+        match prompt.kind {
+            PromptKind::DraftOther {
+                candidates,
+                lord_general: prompt_lord,
+            } => {
+                assert_eq!(prompt_lord, lord_general);
+                assert_eq!(candidates.as_slice(), &cached_pools[usize::from(s - 1)]);
+            }
+            other => panic!("expected DraftOther, got {other:?}"),
+        }
+        let pick = cached_pools[usize::from(s - 1)][1];
+        apply_action(
+            &mut state,
+            Action::PickGeneral { general_id: pick },
+            &mut sink,
+        )
+        .expect("non-lord pick succeeds");
+    }
+
+    // Once Playing starts, draft_other_pool returns None for every seat
+    assert_eq!(state.status, MatchStatus::Playing);
+    for s in 0..SEAT_COUNT {
+        assert_eq!(draft_other_pool(&state, Seat(s)), None);
+    }
+}
+
+#[test]
+fn project_event_redacts_hidden_moves_and_preserves_public_and_self_moves() {
+    use sgs_core::{
+        EquipSlot, GameEvent, MoveReason, ViewEvent, project_event, project_events,
+        project_god_event, verify_events_zero_leakage, verify_zero_leakage_with_events,
+    };
+
+    let mut state = new_post_draft_match(8802);
+    // Seat(4) is dead before Finished -> must NOT see private moves even involving Seat(4)
+    state.players[4].alive = false;
+    state.players[4].role_revealed = true;
+
+    let c0 = state.zones.hand(Seat(0))[0];
+    let c1 = state.zones.hand(Seat(1))[0];
+    let c2 = state.zones.hand(Seat(2))[0];
+
+    let events = vec![
+        // 1. Draw into Seat(1): only alive Seat(1) sees card_ids
+        GameEvent::CardsMoved {
+            cards: vec![c1],
+            from: Zone::DrawPile,
+            to: Zone::Hand(Seat(1)),
+            reason: MoveReason::Draw,
+        },
+        // 2. Hand(Seat(1)) -> Hand(Seat(2)) (Snatch/Tuxi/Rende/Yiji/Dimeng/Haoshi)
+        GameEvent::CardsMoved {
+            cards: vec![c1, c2],
+            from: Zone::Hand(Seat(1)),
+            to: Zone::Hand(Seat(2)),
+            reason: MoveReason::Obtain,
+        },
+        // 3. Private SpecialPile (Qianxun) move for Seat(2)
+        GameEvent::CardsMoved {
+            cards: vec![c2],
+            from: Zone::Hand(Seat(2)),
+            to: Zone::SpecialPile(Seat(2), SpecialPileKind::Qianxun),
+            reason: MoveReason::Rule,
+        },
+        // 4. DrawPile -> DrawPile (e.g. Guanxing-style deck move): hidden to everyone
+        GameEvent::CardsMoved {
+            cards: vec![c0],
+            from: Zone::DrawPile,
+            to: Zone::DrawPile,
+            reason: MoveReason::Rule,
+        },
+        // 5. Public zone move (Hand(Seat(1)) -> DiscardPile): visible to everyone
+        GameEvent::CardsMoved {
+            cards: vec![c1],
+            from: Zone::Hand(Seat(1)),
+            to: Zone::DiscardPile,
+            reason: MoveReason::Discard,
+        },
+        // 6. Public equip snatch (EquipmentZone(Seat(1), Weapon) -> Hand(Seat(2))): visible to all
+        GameEvent::CardsMoved {
+            cards: vec![c1],
+            from: Zone::EquipmentZone(Seat(1), EquipSlot::Weapon),
+            to: Zone::Hand(Seat(2)),
+            reason: MoveReason::Obtain,
+        },
+        // 7. Hidden CardMoveSkipped (DrawPile -> Hand(Seat(1)))
+        GameEvent::CardMoveSkipped {
+            card_id: c1,
+            expected_from: Zone::DrawPile,
+            actual_zone: Zone::Hand(Seat(1)),
+            reason: MoveReason::Draw,
+        },
+        // 8. Dead seat's own private move before Finished must STILL be redacted for dead Seat(4)
+        GameEvent::CardsMoved {
+            cards: vec![c0],
+            from: Zone::Hand(Seat(4)),
+            to: Zone::SpecialPile(Seat(4), SpecialPileKind::Qianxun),
+            reason: MoveReason::Rule,
+        },
+    ];
+
+    // Guard audits all 8 seats (including dead Seat(4)) + PublicObserver
+    assert!(verify_events_zero_leakage(&state, &events).is_ok());
+    assert!(verify_zero_leakage_with_events(&state, &events).is_ok());
+
+    // PublicObserver assertions
+    let pub_events = project_events(&state, ViewerScope::PublicObserver, &events);
+    assert_eq!(pub_events.len(), events.len());
+    assert_eq!(
+        pub_events[0],
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: None,
+            from: Zone::DrawPile,
+            to: Zone::Hand(Seat(1)),
+            reason: MoveReason::Draw,
+        }
+    );
+    assert_eq!(
+        pub_events[1],
+        ViewEvent::CardsMoved {
+            card_count: 2,
+            cards: None,
+            from: Zone::Hand(Seat(1)),
+            to: Zone::Hand(Seat(2)),
+            reason: MoveReason::Obtain,
+        }
+    );
+    assert_eq!(
+        pub_events[2],
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: None,
+            from: Zone::Hand(Seat(2)),
+            to: Zone::SpecialPile(Seat(2), SpecialPileKind::Qianxun),
+            reason: MoveReason::Rule,
+        }
+    );
+    assert_eq!(
+        pub_events[3],
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: None,
+            from: Zone::DrawPile,
+            to: Zone::DrawPile,
+            reason: MoveReason::Rule,
+        }
+    );
+    // Public moves keep full CardIds for PublicObserver
+    assert_eq!(
+        pub_events[4],
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: Some(vec![c1]),
+            from: Zone::Hand(Seat(1)),
+            to: Zone::DiscardPile,
+            reason: MoveReason::Discard,
+        }
+    );
+    assert_eq!(
+        pub_events[5],
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: Some(vec![c1]),
+            from: Zone::EquipmentZone(Seat(1), EquipSlot::Weapon),
+            to: Zone::Hand(Seat(2)),
+            reason: MoveReason::Obtain,
+        }
+    );
+    assert_eq!(
+        pub_events[6],
+        ViewEvent::CardMoveSkipped {
+            card_id: None,
+            expected_from: Zone::DrawPile,
+            actual_zone: Zone::Hand(Seat(1)),
+            reason: MoveReason::Draw,
+        }
+    );
+
+    // Alive Seat(1) sees its own draw, its hand->hand transfer, and its CardMoveSkipped,
+    // but NOT Seat(2)'s Qianxun or DrawPile->DrawPile
+    let s1_events = project_events(&state, ViewerScope::Seat(Seat(1)), &events);
+    assert!(
+        matches!(s1_events[0], ViewEvent::CardsMoved { cards: Some(ref v), .. } if v == &vec![c1])
+    );
+    assert!(
+        matches!(s1_events[1], ViewEvent::CardsMoved { cards: Some(ref v), .. } if v == &vec![c1, c2])
+    );
+    assert!(matches!(
+        s1_events[2],
+        ViewEvent::CardsMoved {
+            cards: None,
+            card_count: 1,
+            ..
+        }
+    ));
+    assert!(matches!(
+        s1_events[3],
+        ViewEvent::CardsMoved {
+            cards: None,
+            card_count: 1,
+            ..
+        }
+    ));
+    assert!(
+        matches!(s1_events[6], ViewEvent::CardMoveSkipped { card_id: Some(id), .. } if id == c1)
+    );
+
+    // Alive Seat(2) sees hand->hand transfer and its own Qianxun, NOT Seat(1)'s draw
+    let s2_events = project_events(&state, ViewerScope::Seat(Seat(2)), &events);
+    assert!(matches!(
+        s2_events[0],
+        ViewEvent::CardsMoved {
+            cards: None,
+            card_count: 1,
+            ..
+        }
+    ));
+    assert!(
+        matches!(s2_events[1], ViewEvent::CardsMoved { cards: Some(ref v), .. } if v == &vec![c1, c2])
+    );
+    assert!(
+        matches!(s2_events[2], ViewEvent::CardsMoved { cards: Some(ref v), .. } if v == &vec![c2])
+    );
+
+    // Alive bystander Seat(3) sees NONE of the hidden moves
+    let s3_events = project_events(&state, ViewerScope::Seat(Seat(3)), &events);
+    assert!(matches!(
+        s3_events[0],
+        ViewEvent::CardsMoved { cards: None, .. }
+    ));
+    assert!(matches!(
+        s3_events[1],
+        ViewEvent::CardsMoved { cards: None, .. }
+    ));
+    assert!(matches!(
+        s3_events[2],
+        ViewEvent::CardsMoved { cards: None, .. }
+    ));
+    assert!(matches!(
+        s3_events[6],
+        ViewEvent::CardMoveSkipped { card_id: None, .. }
+    ));
+
+    // Dead Seat(4) before Finished sees NONE of the hidden moves (even its own old hand/Qianxun!)
+    let s4_events = project_events(&state, ViewerScope::Seat(Seat(4)), &events);
+    assert!(matches!(
+        s4_events[7],
+        ViewEvent::CardsMoved {
+            cards: None,
+            card_count: 1,
+            ..
+        }
+    ));
+
+    // GodView event projection preserves all CardIds unredacted
+    assert_eq!(
+        project_god_event(&events[0]),
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: Some(vec![c1]),
+            from: Zone::DrawPile,
+            to: Zone::Hand(Seat(1)),
+            reason: MoveReason::Draw,
+        }
+    );
+    assert_eq!(
+        project_event(&state, ViewerScope::Seat(Seat(0)), &events[4]),
+        pub_events[4]
+    );
+}
+
+#[test]
+fn real_engine_hidden_card_flows_redact_events_across_skills() {
+    use sgs_core::{
+        CardAssignment, CardKind, CardSpec, GeneralId, Phase, ScenarioBuilder, SkillId, Suit,
+        ViewEvent, ZoneCardPick, project_events, verify_zero_leakage_with_events,
+    };
+
+    // 1. Snatch blind hand card: bystander Seat(2) & PublicObserver must NOT see stolen CardId
+    let mut snatch = ScenarioBuilder::new(8810)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Snatch)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Peach)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let snatch_card = snatch.state().zones.hand(Seat(0))[0];
+    let victim_card = snatch.state().zones.hand(Seat(1))[0];
+    snatch.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![snatch_card],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let cz_prompt = snatch.pass_until(|p| matches!(p.kind, PromptKind::ChooseZoneCard { .. }));
+    let slot = match cz_prompt.kind {
+        PromptKind::ChooseZoneCard { hand_slots, .. } => hand_slots[0],
+        other => panic!("expected ChooseZoneCard, got {other:?}"),
+    };
+    let ev_start = snatch.events().len();
+    snatch.act(
+        Seat(0),
+        Action::PickZoneCard {
+            pick: ZoneCardPick::Hand { slot },
+        },
+    );
+    let _ = snatch.expect_prompt(Seat(0));
+    let step_events = &snatch.events()[ev_start..];
+    assert!(verify_zero_leakage_with_events(snatch.state(), step_events).is_ok());
+
+    let bystander_ev = project_events(snatch.state(), ViewerScope::Seat(Seat(2)), step_events);
+    let moved_by_bystander = bystander_ev
+        .iter()
+        .find(|e| {
+            matches!(
+                e,
+                ViewEvent::CardsMoved {
+                    from: Zone::Hand(Seat(1)),
+                    to: Zone::Hand(Seat(0)),
+                    ..
+                }
+            )
+        })
+        .expect("snatch hand->hand move event emitted");
+    assert!(matches!(
+        moved_by_bystander,
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: None,
+            ..
+        }
+    ));
+    let actor_ev = project_events(snatch.state(), ViewerScope::Seat(Seat(0)), step_events);
+    assert!(actor_ev.iter().any(|e| matches!(
+        e,
+        ViewEvent::CardsMoved {
+            cards: Some(cs),
+            from: Zone::Hand(Seat(1)),
+            to: Zone::Hand(Seat(0)),
+            ..
+        } if cs == &vec![victim_card]
+    )));
+
+    // 2. Tuxi (Jie Zhang Liao), Rende (Jie Liu Bei), Yiji (Jie Guo Jia), Dimeng (Lu Su),
+    //    Haoshi (Lu Su), Qianxun (Jie Lu Xun), Guanxing (Zhuge Liang)
+    // 2a. Tuxi
+    let mut tuxi = ScenarioBuilder::new(8811)
+        .seat_general(Seat(0), GeneralId(3))
+        .enable_all_general_skills()
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .start_at(Seat(0), Phase::Draw)
+        .build();
+    let ev_start = tuxi.events().len();
+    tuxi.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Tuxi,
+        },
+    );
+    tuxi.act(
+        Seat(0),
+        Action::ConfirmTargets {
+            targets: vec![Seat(1)],
+        },
+    );
+    let p = tuxi.expect_prompt(Seat(0));
+    if let PromptKind::ChooseZoneCard { hand_slots, .. } = p.kind {
+        tuxi.act(
+            Seat(0),
+            Action::PickZoneCard {
+                pick: ZoneCardPick::Hand {
+                    slot: hand_slots[0],
+                },
+            },
+        );
+    }
+    let _ = tuxi.expect_prompt(Seat(0));
+    let tuxi_events = &tuxi.events()[ev_start..];
+    assert!(verify_zero_leakage_with_events(tuxi.state(), tuxi_events).is_ok());
+    let pub_tuxi = project_events(tuxi.state(), ViewerScope::PublicObserver, tuxi_events);
+    assert!(pub_tuxi.iter().any(|e| matches!(
+        e,
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: None,
+            from: Zone::Hand(Seat(1)),
+            to: Zone::Hand(Seat(0)),
+            ..
+        }
+    )));
+
+    // 2b. Rende
+    let mut rende = ScenarioBuilder::new(8812)
+        .seat_general(Seat(0), GeneralId(8))
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let r_card = rende.state().zones.hand(Seat(0))[0];
+    let ev_start = rende.events().len();
+    rende.act(
+        Seat(0),
+        Action::UseActiveSkill {
+            skill_id: SkillId::Rende,
+            cards: vec![r_card],
+            targets: vec![Seat(1)],
+            option: None,
+        },
+    );
+    let _ = rende.expect_prompt(Seat(0));
+    let rende_events = &rende.events()[ev_start..];
+    assert!(verify_zero_leakage_with_events(rende.state(), rende_events).is_ok());
+    let s3_rende = project_events(rende.state(), ViewerScope::Seat(Seat(3)), rende_events);
+    assert!(s3_rende.iter().any(|e| matches!(
+        e,
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: None,
+            from: Zone::Hand(Seat(0)),
+            to: Zone::Hand(Seat(1)),
+            ..
+        }
+    )));
+
+    // 2c. Yiji
+    let mut yiji = ScenarioBuilder::new(8813)
+        .seat_general(Seat(1), GeneralId(2))
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let sl = yiji.state().zones.hand(Seat(0))[0];
+    yiji.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![sl],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    yiji.act(Seat(1), Action::Pass);
+    let ev_start = yiji.events().len();
+    yiji.act(
+        Seat(1),
+        Action::TriggerSkill {
+            skill_id: SkillId::Yiji,
+        },
+    );
+    let _ = yiji.expect_prompt(Seat(1));
+    let y_card = yiji.state().zones.hand(Seat(1))[0];
+    yiji.act(
+        Seat(1),
+        Action::SubmitDistribution {
+            assignments: vec![CardAssignment {
+                card_id: y_card,
+                target: Seat(2),
+            }],
+        },
+    );
+    let _ = yiji.expect_prompt(Seat(0));
+    let yiji_events = &yiji.events()[ev_start..];
+    assert!(verify_zero_leakage_with_events(yiji.state(), yiji_events).is_ok());
+    let s3_yiji = project_events(yiji.state(), ViewerScope::Seat(Seat(3)), yiji_events);
+    assert!(s3_yiji.iter().any(|e| matches!(
+        e,
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: None,
+            from: Zone::Hand(Seat(1)),
+            to: Zone::Hand(Seat(2)),
+            ..
+        }
+    )));
+
+    // 2d. Dimeng (swap Seat(1) and Seat(2) hands)
+    let mut dimeng = ScenarioBuilder::new(8814)
+        .seat_general(Seat(0), GeneralId(24))
+        .enable_all_general_skills()
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(2), &[CardSpec::kind(CardKind::Peach)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let ev_start = dimeng.events().len();
+    dimeng.act(
+        Seat(0),
+        Action::UseActiveSkill {
+            skill_id: SkillId::Dimeng,
+            cards: vec![],
+            targets: vec![Seat(1), Seat(2)],
+            option: None,
+        },
+    );
+    let _ = dimeng.expect_prompt(Seat(0));
+    let dimeng_events = &dimeng.events()[ev_start..];
+    assert!(verify_zero_leakage_with_events(dimeng.state(), dimeng_events).is_ok());
+    let s0_dimeng = project_events(dimeng.state(), ViewerScope::Seat(Seat(0)), dimeng_events);
+    assert!(s0_dimeng.iter().any(|e| matches!(
+        e,
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: None,
+            from: Zone::Hand(Seat(1)),
+            to: Zone::Hand(Seat(2)),
+            ..
+        }
+    )));
+
+    // 2e. Haoshi (Lu Su gives half hand to lowest-hand seat)
+    let mut haoshi = ScenarioBuilder::new(8815)
+        .seat_general(Seat(0), GeneralId(24))
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(Seat(1), &[])
+        .start_at(Seat(0), Phase::Draw)
+        .build();
+    let ev_start = haoshi.events().len();
+    haoshi.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Haoshi,
+        },
+    );
+    let hp = haoshi.expect_prompt(Seat(0));
+    let (h_cards, h_target) = match hp.kind {
+        PromptKind::DistributeCards {
+            cards,
+            eligible_targets,
+            min_assign,
+            ..
+        } => (
+            cards
+                .iter()
+                .take(usize::from(min_assign))
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            eligible_targets[0],
+        ),
+        other => panic!("expected Haoshi DistributeCards, got {other:?}"),
+    };
+    haoshi.act(
+        Seat(0),
+        Action::SubmitDistribution {
+            assignments: h_cards
+                .into_iter()
+                .map(|card_id| CardAssignment {
+                    card_id,
+                    target: h_target,
+                })
+                .collect(),
+        },
+    );
+    let _ = haoshi.expect_prompt(Seat(0));
+    let haoshi_events = &haoshi.events()[ev_start..];
+    assert!(verify_zero_leakage_with_events(haoshi.state(), haoshi_events).is_ok());
+    let pub_haoshi = project_events(haoshi.state(), ViewerScope::PublicObserver, haoshi_events);
+    assert!(pub_haoshi.iter().any(|e| matches!(
+        e,
+        ViewEvent::CardsMoved {
+            cards: None,
+            from: Zone::Hand(Seat(0)),
+            to: Zone::Hand(t),
+            ..
+        } if *t == h_target
+    )));
+
+    // 2f. Qianxun hidden special pile (Jie Lu Xun puts hand into Qianxun on Snatch)
+    let mut qx = ScenarioBuilder::new(8816)
+        .seat_general(Seat(1), GeneralId(22))
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Snatch)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Peach)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let sn = qx.state().zones.hand(Seat(0))[0];
+    let ev_start = qx.events().len();
+    qx.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![sn],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let _ = qx.pass_until(|p| {
+        p.seat == Seat(1) && matches!(p.kind, PromptKind::ChooseTriggerSkill { .. })
+    });
+    qx.act(
+        Seat(1),
+        Action::TriggerSkill {
+            skill_id: SkillId::Qianxun,
+        },
+    );
+    let _ = qx.pass_until(|p| p.seat == Seat(0) && matches!(p.kind, PromptKind::PlayPhase { .. }));
+    let qx_events = &qx.events()[ev_start..];
+    assert!(verify_zero_leakage_with_events(qx.state(), qx_events).is_ok());
+    let s0_qx = project_events(qx.state(), ViewerScope::Seat(Seat(0)), qx_events);
+    assert!(s0_qx.iter().any(|e| matches!(
+        e,
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: None,
+            from: Zone::Hand(Seat(1)),
+            to: Zone::SpecialPile(Seat(1), SpecialPileKind::Qianxun),
+            ..
+        }
+    )));
+    let s1_qx = project_events(qx.state(), ViewerScope::Seat(Seat(1)), qx_events);
+    assert!(s1_qx.iter().any(|e| matches!(
+        e,
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: Some(_),
+            from: Zone::Hand(Seat(1)),
+            to: Zone::SpecialPile(Seat(1), SpecialPileKind::Qianxun),
+            ..
+        }
+    )));
+    // Also verify Qianxun return at TurnEnd does not leak CardId to Seat(0)
+    let ret_start = qx.events().len();
+    qx.act(Seat(0), Action::EndPlayPhase);
+    let _ = qx.pass_until(|p| p.seat == Seat(1));
+    let ret_events = &qx.events()[ret_start..];
+    assert!(verify_zero_leakage_with_events(qx.state(), ret_events).is_ok());
+    let s0_ret = project_events(qx.state(), ViewerScope::Seat(Seat(0)), ret_events);
+    assert!(s0_ret.iter().any(|e| matches!(
+        e,
+        ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: None,
+            from: Zone::SpecialPile(Seat(1), SpecialPileKind::Qianxun),
+            to: Zone::Hand(Seat(1)),
+            ..
+        }
+    )));
+
+    // 2g. Guanxing (Zhuge Liang) does not leak draw-pile cards to other seats
+    let mut gx = ScenarioBuilder::new(8817)
+        .seat_general(Seat(0), GeneralId(13))
+        .enable_all_general_skills()
+        .draw_pile_top(&[
+            CardSpec::with_suit(CardKind::Slash, Suit::Spade),
+            CardSpec::with_suit(CardKind::Peach, Suit::Heart),
+        ])
+        .start_at(Seat(0), Phase::Prepare)
+        .build();
+    let ev_start = gx.events().len();
+    gx.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Guanxing,
+        },
+    );
+    let gx_p = gx.expect_prompt(Seat(0));
+    let gx_ids: Vec<CardId> = match gx_p.kind {
+        PromptKind::GuanxingArrange { cards } => cards.iter().map(|c| c.id).collect(),
+        other => panic!("expected GuanxingArrange, got {other:?}"),
+    };
+    gx.act(
+        Seat(0),
+        Action::SubmitGuanxing {
+            top: gx_ids[..1].to_vec(),
+            bottom: gx_ids[1..].to_vec(),
+        },
+    );
+    let _ = gx.expect_prompt(Seat(0));
+    let gx_events = &gx.events()[ev_start..];
+    assert!(verify_zero_leakage_with_events(gx.state(), gx_events).is_ok());
+}

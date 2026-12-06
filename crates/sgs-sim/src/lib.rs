@@ -4,11 +4,12 @@ use std::fmt;
 
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
+use sgs_ai::{AiPreset, choose_action};
 use sgs_core::{
     Action, ActionError, GENERAL_COUNT, GameState, GeneralId, InvariantError, LeakError,
-    MatchConfig, MatchResult, NoopSink, Prompt, Replay, ReplayError, ReplayRecorder, SEAT_COUNT,
-    StepOutcome, apply_action, general_def, legal_actions, step_until_decision, validate_action,
-    verify_zero_leakage,
+    MatchConfig, MatchResult, NoopSink, Prompt, RecordingSink, Replay, ReplayError, ReplayRecorder,
+    SEAT_COUNT, StepOutcome, ViewerScope, apply_action, general_def, legal_actions, project_view,
+    step_until_decision, validate_action, verify_zero_leakage, verify_zero_leakage_with_events,
 };
 
 /// Default number of games run by the M2 32-general headless deep smoke gate.
@@ -41,11 +42,22 @@ pub const fn scaled_min_general_appearances(games: usize) -> Option<u32> {
     }
 }
 
-/// Configuration for running a batch of fixed-seed headless random self-play smoke matches.
+/// Action-selection policy used by all 8 seats in headless self-play.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SimPolicy {
+    /// Uniform random legal action sampled from `sgs_core::legal_actions`.
+    #[default]
+    Random,
+    /// Zero-cheating `sgs_ai::choose_action` receiving ONLY the acting seat's `PlayerView`.
+    Heuristic(AiPreset),
+}
+
+/// Configuration for running a batch of fixed-seed headless self-play smoke matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SmokeConfig {
     pub games: usize,
     pub base_seed: u64,
+    pub policy: SimPolicy,
     pub checkpoint_interval: Option<u32>,
     pub max_actions_per_game: usize,
     /// Optional minimum appearance floor enforced for every one of the 32 generals.
@@ -59,6 +71,7 @@ impl Default for SmokeConfig {
         Self {
             games: DEFAULT_SMOKE_GAMES,
             base_seed: DEFAULT_SMOKE_BASE_SEED,
+            policy: SimPolicy::Random,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
             max_actions_per_game: DEFAULT_MAX_ACTIONS_PER_GAME,
             min_general_appearances: Some(DEFAULT_MIN_GENERAL_APPEARANCES),
@@ -330,18 +343,33 @@ impl std::error::Error for SmokeError {}
 
 /// Run a single complete 8-player 32-general Junzheng match using uniformly random legal
 /// actions driven by a deterministic per-game `ChaCha8Rng`.
+pub fn run_single_random_game(
+    seed: u64,
+    checkpoint_interval: Option<u32>,
+    max_actions: usize,
+) -> Result<GameSummary, SmokeError> {
+    run_single_game(seed, SimPolicy::Random, checkpoint_interval, max_actions)
+}
+
+/// Run a single complete 8-player 32-general Junzheng match under `policy`.
+///
+/// In `SimPolicy::Heuristic(preset)` mode, each decision feeds ONLY
+/// `project_view(&state, ViewerScope::Seat(prompt.seat))` into `sgs_ai::choose_action`
+/// (zero access to `&GameState`), and audits emitted `GameEvent`s via
+/// `verify_zero_leakage_with_events`.
 ///
 /// On step 0 and on every decision step / immediately after every `apply_action`:
 /// - asserts `state.general_skills_enabled_mask == 0xFF` (all 32 generals active);
 /// - asserts `validate_action(&state, &prompt, &action).is_ok()` before every `apply_action`;
 /// - asserts `state.verify_invariants()` (160-card conservation across 7 zones + valid stack);
-/// - asserts `verify_zero_leakage(&state)` (all 8 seats + `PublicObserver`);
+/// - asserts zero information leakage across all 8 seats + `PublicObserver`;
 /// - enforces `max_actions` cap to fail immediately on any deadlock or infinite loop.
 ///
 /// Upon completion, serializes the recorded `Replay` to JSON, deserializes it back, and runs
 /// `Replay::verify_and_replay()` to confirm bit-exact `state_hash` and checkpoint reproduction.
-pub fn run_single_random_game(
+pub fn run_single_game(
     seed: u64,
+    policy: SimPolicy,
     checkpoint_interval: Option<u32>,
     max_actions: usize,
 ) -> Result<GameSummary, SmokeError> {
@@ -368,39 +396,57 @@ pub fn run_single_random_game(
 
     let mut recorder = ReplayRecorder::new(config, seed, checkpoint_interval);
     let mut action_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x9E37_79B9_7F4A_7C15);
-    let mut sink = NoopSink;
+    let mut noop_sink = NoopSink;
+    let mut rec_sink = RecordingSink::new();
     let mut legal = Vec::with_capacity(64);
     let mut step = 0usize;
 
     let result = loop {
-        match step_until_decision(&mut state, &mut sink) {
+        let outcome = match policy {
+            SimPolicy::Random => step_until_decision(&mut state, &mut noop_sink),
+            SimPolicy::Heuristic(_) => step_until_decision(&mut state, &mut rec_sink),
+        };
+        match outcome {
             StepOutcome::NeedDecision(prompt) => {
                 if step >= max_actions {
                     return Err(SmokeError::ActionLimitExceeded { seed, max_actions });
                 }
 
-                // Verify invariants & zero-leakage while the active Prompt is live (covers
-                // DraftLord/DraftOther/ChooseZoneCard/PlayPhase/RespondCard prompt isolation).
+                // Verify invariants & zero-leakage while the active Prompt is live.
                 state
                     .verify_invariants()
                     .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
-                verify_zero_leakage(&state).map_err(|error| SmokeError::LeakageViolation {
-                    seed,
-                    step,
-                    error,
-                })?;
-
-                legal_actions(&state, &prompt, &mut legal);
-                if legal.is_empty() {
-                    return Err(SmokeError::EmptyLegalActions {
-                        seed,
-                        step,
-                        prompt: Box::new(prompt),
-                    });
+                match policy {
+                    SimPolicy::Random => {
+                        verify_zero_leakage(&state)
+                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
+                    }
+                    SimPolicy::Heuristic(_) => {
+                        verify_zero_leakage_with_events(&state, rec_sink.events())
+                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
+                        rec_sink.clear();
+                    }
                 }
 
-                let idx = (action_rng.next_u64() as usize) % legal.len();
-                let action = legal[idx].clone();
+                let action = match policy {
+                    SimPolicy::Random => {
+                        legal_actions(&state, &prompt, &mut legal);
+                        if legal.is_empty() {
+                            return Err(SmokeError::EmptyLegalActions {
+                                seed,
+                                step,
+                                prompt: Box::new(prompt),
+                            });
+                        }
+                        let idx = (action_rng.next_u64() as usize) % legal.len();
+                        legal[idx].clone()
+                    }
+                    SimPolicy::Heuristic(preset) => {
+                        let view = project_view(&state, ViewerScope::Seat(prompt.seat));
+                        let step_seed = action_rng.next_u64();
+                        choose_action(&view, preset, step_seed)
+                    }
+                };
 
                 validate_action(&state, &prompt, &action).map_err(|error| {
                     SmokeError::ValidationRejected {
@@ -411,35 +457,51 @@ pub fn run_single_random_game(
                     }
                 })?;
 
-                apply_action(&mut state, action.clone(), &mut sink).map_err(|error| {
-                    SmokeError::ActionRejected {
-                        seed,
-                        step,
-                        action: Box::new(action.clone()),
-                        error,
+                let apply_res = match policy {
+                    SimPolicy::Random => apply_action(&mut state, action.clone(), &mut noop_sink),
+                    SimPolicy::Heuristic(_) => {
+                        apply_action(&mut state, action.clone(), &mut rec_sink)
                     }
+                };
+                apply_res.map_err(|error| SmokeError::ActionRejected {
+                    seed,
+                    step,
+                    action: Box::new(action.clone()),
+                    error,
                 })?;
 
                 step += 1;
                 state
                     .verify_invariants()
                     .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
-                verify_zero_leakage(&state).map_err(|error| SmokeError::LeakageViolation {
-                    seed,
-                    step,
-                    error,
-                })?;
+                match policy {
+                    SimPolicy::Random => {
+                        verify_zero_leakage(&state)
+                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
+                    }
+                    SimPolicy::Heuristic(_) => {
+                        verify_zero_leakage_with_events(&state, rec_sink.events())
+                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
+                        rec_sink.clear();
+                    }
+                }
                 recorder.record_action(&prompt, &action, &state);
             }
             StepOutcome::Finished(result) => {
                 state
                     .verify_invariants()
                     .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
-                verify_zero_leakage(&state).map_err(|error| SmokeError::LeakageViolation {
-                    seed,
-                    step,
-                    error,
-                })?;
+                match policy {
+                    SimPolicy::Random => {
+                        verify_zero_leakage(&state)
+                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
+                    }
+                    SimPolicy::Heuristic(_) => {
+                        verify_zero_leakage_with_events(&state, rec_sink.events())
+                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
+                        rec_sink.clear();
+                    }
+                }
                 break result;
             }
         }
@@ -479,11 +541,11 @@ pub fn run_single_random_game(
     })
 }
 
-/// Run a deterministic batch of fixed-seed headless random self-play smoke matches.
+/// Run a deterministic batch of fixed-seed headless self-play smoke matches.
 ///
 /// Games are executed concurrently across available CPU threads while preserving
 /// exact deterministic seed ordering in `SmokeReport::summaries`. Enforces configured
-/// M2 DoD assertions (`min_general_appearances`, `< max_draw_rate_percent%`, and 100% replay).
+/// DoD assertions (`min_general_appearances`, `< max_draw_rate_percent%`, and 100% replay).
 pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -494,8 +556,9 @@ pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
         (0..config.games)
             .map(|i| {
                 let seed = config.base_seed.wrapping_add(i as u64);
-                run_single_random_game(
+                run_single_game(
                     seed,
+                    config.policy,
                     config.checkpoint_interval,
                     config.max_actions_per_game,
                 )
@@ -515,8 +578,9 @@ pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
                     let mut local = Vec::with_capacity(end - start);
                     for i in start..end {
                         let seed = config.base_seed.wrapping_add(i as u64);
-                        local.push(run_single_random_game(
+                        local.push(run_single_game(
                             seed,
+                            config.policy,
                             config.checkpoint_interval,
                             config.max_actions_per_game,
                         ));
@@ -644,6 +708,7 @@ mod tests {
         let cfg = SmokeConfig {
             games: 4,
             base_seed: 2026_9900,
+            policy: SimPolicy::Random,
             checkpoint_interval: Some(25),
             max_actions_per_game: DEFAULT_MAX_ACTIONS_PER_GAME,
             min_general_appearances: None,

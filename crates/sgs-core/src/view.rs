@@ -1,3 +1,4 @@
+use crate::events::{GameEvent, ViewEvent};
 use crate::protocol::{
     ActiveDecisionView, CardView, EquipSlotsView, GodView, JudgeCardView, PlayerView,
     ProcessingCardView, Prompt, PromptKind, SeatGodView, SeatPublicView, SpecialPileView,
@@ -6,7 +7,8 @@ use crate::protocol::{
 use crate::queries::{distance, in_attack_range};
 use crate::state::GameState;
 use crate::types::{
-    CardId, EquipSlot, HiddenHandSlot, MatchStatus, SEAT_COUNT, Seat, SpecialPileKind,
+    CardId, EquipSlot, HiddenHandSlot, MatchStatus, MoveReason, SEAT_COUNT, Seat, SpecialPileKind,
+    Zone,
 };
 use crate::visibility;
 
@@ -296,6 +298,249 @@ pub fn project_god_view(state: &GameState) -> GodView {
     }
 }
 
+/// Convert a single `GameEvent` into a viewer-scoped `ViewEvent`, redacting `CardId`s
+/// whenever neither source nor destination `Zone` is visible to `viewer` (ADR-0002).
+pub fn project_event(state: &GameState, viewer: ViewerScope, event: &GameEvent) -> ViewEvent {
+    let reveal_move = |a: Zone, b: Zone| {
+        visibility::can_see_zone(state, viewer, a) || visibility::can_see_zone(state, viewer, b)
+    };
+    project_event_with_policy(event, reveal_move)
+}
+
+/// Project a slice of `GameEvent`s into viewer-scoped `ViewEvent`s in order.
+pub fn project_events(
+    state: &GameState,
+    viewer: ViewerScope,
+    events: &[GameEvent],
+) -> Vec<ViewEvent> {
+    events
+        .iter()
+        .map(|ev| project_event(state, viewer, ev))
+        .collect()
+}
+
+/// Unredacted `ViewEvent` projection for post-game `GodView` replay inspection only.
+pub fn project_god_event(event: &GameEvent) -> ViewEvent {
+    project_event_with_policy(event, |_, _| true)
+}
+
+/// Unredacted `ViewEvent` slice projection for post-game `GodView` replay inspection only.
+pub fn project_god_events(events: &[GameEvent]) -> Vec<ViewEvent> {
+    events.iter().map(project_god_event).collect()
+}
+
+fn project_event_with_policy(
+    event: &GameEvent,
+    mut reveal_move: impl FnMut(Zone, Zone) -> bool,
+) -> ViewEvent {
+    match event {
+        GameEvent::RoundStarted { round } => ViewEvent::RoundStarted { round: *round },
+        GameEvent::TurnStarted { seat, turn_count } => ViewEvent::TurnStarted {
+            seat: *seat,
+            turn_count: *turn_count,
+        },
+        GameEvent::TurnSkippedByTurnedOver { seat } => {
+            ViewEvent::TurnSkippedByTurnedOver { seat: *seat }
+        }
+        GameEvent::TurnEnded { seat } => ViewEvent::TurnEnded { seat: *seat },
+        GameEvent::PhaseStarted { seat, phase } => ViewEvent::PhaseStarted {
+            seat: *seat,
+            phase: *phase,
+        },
+        GameEvent::PhaseSkipped { seat, phase } => ViewEvent::PhaseSkipped {
+            seat: *seat,
+            phase: *phase,
+        },
+        GameEvent::PhaseEnded { seat, phase } => ViewEvent::PhaseEnded {
+            seat: *seat,
+            phase: *phase,
+        },
+        GameEvent::CardsMoved {
+            cards,
+            from,
+            to,
+            reason,
+        } => {
+            let visible = reveal_move(*from, *to);
+            ViewEvent::CardsMoved {
+                card_count: cards.len() as u16,
+                cards: visible.then(|| cards.clone()),
+                from: *from,
+                to: *to,
+                reason: *reason,
+            }
+        }
+        GameEvent::CardMoveSkipped {
+            card_id,
+            expected_from,
+            actual_zone,
+            reason,
+        } => {
+            let visible = reveal_move(*expected_from, *actual_zone);
+            ViewEvent::CardMoveSkipped {
+                card_id: visible.then_some(*card_id),
+                expected_from: *expected_from,
+                actual_zone: *actual_zone,
+                reason: *reason,
+            }
+        }
+        GameEvent::DeckReshuffled { card_count } => ViewEvent::DeckReshuffled {
+            card_count: *card_count,
+        },
+        GameEvent::DrawSkippedEmptyDeck {
+            seat,
+            requested,
+            actual,
+        } => ViewEvent::DrawSkippedEmptyDeck {
+            seat: *seat,
+            requested: *requested,
+            actual: *actual,
+        },
+        GameEvent::SkillTriggered {
+            seat,
+            skill_id,
+            timing,
+        } => ViewEvent::SkillTriggered {
+            seat: *seat,
+            skill_id: *skill_id,
+            timing: *timing,
+        },
+        GameEvent::CardUsed {
+            seat,
+            kind,
+            cards,
+            targets,
+        } => ViewEvent::CardUsed {
+            seat: *seat,
+            kind: *kind,
+            cards: cards.clone(),
+            targets: targets.clone(),
+        },
+        GameEvent::CardResponded { seat, kind, cards } => ViewEvent::CardResponded {
+            seat: *seat,
+            kind: *kind,
+            cards: cards.clone(),
+        },
+        GameEvent::CardRecast { seat, card_id } => ViewEvent::CardRecast {
+            seat: *seat,
+            card_id: *card_id,
+        },
+        GameEvent::CardShown {
+            seat,
+            card_id,
+            suit,
+            rank,
+        } => ViewEvent::CardShown {
+            seat: *seat,
+            card_id: *card_id,
+            suit: *suit,
+            rank: *rank,
+        },
+        GameEvent::PindianResult {
+            initiator,
+            target,
+            initiator_card,
+            initiator_rank,
+            target_card,
+            target_rank,
+            initiator_won,
+        } => ViewEvent::PindianResult {
+            initiator: *initiator,
+            target: *target,
+            initiator_card: *initiator_card,
+            initiator_rank: *initiator_rank,
+            target_card: *target_card,
+            target_rank: *target_rank,
+            initiator_won: *initiator_won,
+        },
+        GameEvent::NullifyResolved {
+            trick_kind,
+            target_seat,
+            depth,
+            was_nullified,
+        } => ViewEvent::NullifyResolved {
+            trick_kind: *trick_kind,
+            target_seat: *target_seat,
+            depth: *depth,
+            was_nullified: *was_nullified,
+        },
+        GameEvent::JudgeStarted {
+            seat,
+            card_id,
+            suit,
+            rank,
+        } => ViewEvent::JudgeStarted {
+            seat: *seat,
+            card_id: *card_id,
+            suit: *suit,
+            rank: *rank,
+        },
+        GameEvent::JudgeRetried {
+            judge_seat,
+            retrier,
+            old_card,
+            new_card,
+            new_suit,
+            new_rank,
+        } => ViewEvent::JudgeRetried {
+            judge_seat: *judge_seat,
+            retrier: *retrier,
+            old_card: *old_card,
+            new_card: *new_card,
+            new_suit: *new_suit,
+            new_rank: *new_rank,
+        },
+        GameEvent::JudgeResolved {
+            seat,
+            card_id,
+            suit,
+            rank,
+        } => ViewEvent::JudgeResolved {
+            seat: *seat,
+            card_id: *card_id,
+            suit: *suit,
+            rank: *rank,
+        },
+        GameEvent::DamageDealt {
+            source,
+            target,
+            amount,
+            element,
+        } => ViewEvent::DamageDealt {
+            source: *source,
+            target: *target,
+            amount: *amount,
+            element: *element,
+        },
+        GameEvent::HpLost { seat, amount } => ViewEvent::HpLost {
+            seat: *seat,
+            amount: *amount,
+        },
+        GameEvent::HpRecovered { seat, amount } => ViewEvent::HpRecovered {
+            seat: *seat,
+            amount: *amount,
+        },
+        GameEvent::PlayerChainedChanged { seat, chained } => ViewEvent::PlayerChainedChanged {
+            seat: *seat,
+            chained: *chained,
+        },
+        GameEvent::PlayerTurnedOverChanged { seat, turned_over } => {
+            ViewEvent::PlayerTurnedOverChanged {
+                seat: *seat,
+                turned_over: *turned_over,
+            }
+        }
+        GameEvent::PlayerDied { seat, killer } => ViewEvent::PlayerDied {
+            seat: *seat,
+            killer: *killer,
+        },
+        GameEvent::CascadeCleanupExecuted { frame_label } => ViewEvent::CascadeCleanupExecuted {
+            frame_label: frame_label.clone(),
+        },
+        GameEvent::MatchFinished { result } => ViewEvent::MatchFinished { result: *result },
+    }
+}
+
 /// Information-leakage violation reported by `verify_zero_leakage`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeakError {
@@ -322,6 +567,164 @@ pub enum LeakError {
         viewer: ViewerScope,
         prompt_seat: Seat,
     },
+    HiddenEventCardLeaked {
+        viewer: ViewerScope,
+        card_id: CardId,
+    },
+}
+
+/// Audit a single projected `ViewEvent` against `state` and `scope` to guarantee zero hidden
+/// `CardId` leakage (covering all 8 seats, dead pre-finish seats, and `PublicObserver`).
+fn audit_projected_event(
+    state: &GameState,
+    scope: ViewerScope,
+    event: &ViewEvent,
+) -> Result<(), LeakError> {
+    let is_finished = state.status == MatchStatus::Finished;
+    let viewer_seat = visibility::viewer_seat(scope);
+    let viewer_is_dead_pre_finish =
+        viewer_seat.is_some_and(|vs| !is_finished && !state.players[vs.index()].alive);
+
+    match event {
+        ViewEvent::CardsMoved {
+            card_count,
+            cards,
+            from,
+            to,
+            ..
+        } => {
+            let may_see = visibility::can_see_zone(state, scope, *from)
+                || visibility::can_see_zone(state, scope, *to);
+            if let Some(exposed) = cards {
+                if !may_see || exposed.len() != usize::from(*card_count) {
+                    return Err(LeakError::HiddenEventCardLeaked {
+                        viewer: scope,
+                        card_id: exposed.first().copied().unwrap_or(CardId(0)),
+                    });
+                }
+                if viewer_is_dead_pre_finish && !(is_public_zone(*from) || is_public_zone(*to)) {
+                    return Err(LeakError::DeadViewerReceivedPrivateData {
+                        viewer: viewer_seat.expect("dead viewer has seat"),
+                    });
+                }
+            }
+        }
+        ViewEvent::CardMoveSkipped {
+            card_id,
+            expected_from,
+            actual_zone,
+            ..
+        } => {
+            let may_see = visibility::can_see_zone(state, scope, *expected_from)
+                || visibility::can_see_zone(state, scope, *actual_zone);
+            if let Some(exposed_id) = card_id {
+                if !may_see {
+                    return Err(LeakError::HiddenEventCardLeaked {
+                        viewer: scope,
+                        card_id: *exposed_id,
+                    });
+                }
+                if viewer_is_dead_pre_finish
+                    && !(is_public_zone(*expected_from) || is_public_zone(*actual_zone))
+                {
+                    return Err(LeakError::DeadViewerReceivedPrivateData {
+                        viewer: viewer_seat.expect("dead viewer has seat"),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[inline]
+fn is_public_zone(zone: Zone) -> bool {
+    match zone {
+        Zone::DiscardPile
+        | Zone::ProcessingZone
+        | Zone::EquipmentZone(_, _)
+        | Zone::JudgeZone(_) => true,
+        Zone::SpecialPile(_, kind) => kind.is_public(),
+        Zone::DrawPile | Zone::Hand(_) => false,
+    }
+}
+
+/// Exhaustively verifies zero event-stream information leakage across all 8 seats + `PublicObserver`.
+pub fn verify_events_zero_leakage(
+    state: &GameState,
+    events: &[GameEvent],
+) -> Result<(), LeakError> {
+    let mut scopes = Vec::with_capacity(usize::from(SEAT_COUNT) + 1);
+    for s in 0..SEAT_COUNT {
+        scopes.push(ViewerScope::Seat(Seat(s)));
+    }
+    scopes.push(ViewerScope::PublicObserver);
+
+    for scope in scopes {
+        for raw in events {
+            let projected = project_event(state, scope, raw);
+            audit_projected_event(state, scope, &projected)?;
+        }
+    }
+    Ok(())
+}
+
+/// Exhaustively verifies zero leakage for both `PlayerView` snapshots and projected `ViewEvent`s
+/// across all 8 seats, dead pre-finish seats, and `PublicObserver`.
+pub fn verify_zero_leakage_with_events(
+    state: &GameState,
+    events: &[GameEvent],
+) -> Result<(), LeakError> {
+    verify_zero_leakage(state)?;
+    verify_events_zero_leakage(state, events)
+}
+
+/// Build representative hidden-zone `GameEvent` probes against `state` so `verify_zero_leakage`
+/// always audits event projection even when called without an external event slice.
+fn synthetic_hidden_event_probes(state: &GameState) -> Vec<GameEvent> {
+    let probe_card = state
+        .zones
+        .draw_pile()
+        .first()
+        .copied()
+        .unwrap_or(CardId(0));
+    let mut probes = Vec::with_capacity(usize::from(SEAT_COUNT) * 3 + 2);
+    probes.push(GameEvent::CardsMoved {
+        cards: vec![probe_card],
+        from: Zone::DrawPile,
+        to: Zone::DrawPile,
+        reason: MoveReason::Rule,
+    });
+    for s in 0..SEAT_COUNT {
+        let seat = Seat(s);
+        let next = Seat((s + 1) % SEAT_COUNT);
+        probes.push(GameEvent::CardsMoved {
+            cards: vec![probe_card],
+            from: Zone::DrawPile,
+            to: Zone::Hand(seat),
+            reason: MoveReason::Draw,
+        });
+        probes.push(GameEvent::CardsMoved {
+            cards: vec![probe_card],
+            from: Zone::Hand(seat),
+            to: Zone::Hand(next),
+            reason: MoveReason::Obtain,
+        });
+        probes.push(GameEvent::CardsMoved {
+            cards: vec![probe_card],
+            from: Zone::Hand(seat),
+            to: Zone::SpecialPile(seat, SpecialPileKind::Qianxun),
+            reason: MoveReason::Rule,
+        });
+    }
+    probes.push(GameEvent::CardMoveSkipped {
+        card_id: probe_card,
+        expected_from: Zone::DrawPile,
+        actual_zone: Zone::Hand(Seat::LORD),
+        reason: MoveReason::Draw,
+    });
+    probes
 }
 
 /// Exhaustively verifies zero information leakage across all 8 seats + `PublicObserver`.
@@ -502,5 +905,67 @@ pub fn verify_zero_leakage(state: &GameState) -> Result<(), LeakError> {
         }
     }
 
+    // 7. Audit projected event streams across all 8 seats, dead pre-finish seats, and PublicObserver
+    let probes = synthetic_hidden_event_probes(state);
+    verify_events_zero_leakage(state, &probes)?;
+
     Ok(())
+}
+
+#[cfg(test)]
+mod event_leak_guard_tests {
+    use super::*;
+    use crate::types::MatchConfig;
+
+    #[test]
+    fn audit_projected_event_rejects_unredacted_hidden_moves_and_dead_private_moves() {
+        let mut state = GameState::new_match(MatchConfig::standard_eight_player(), 9001);
+        state.status = MatchStatus::Playing;
+        state.players[3].alive = false;
+
+        let leaked_draw = ViewEvent::CardsMoved {
+            card_count: 1,
+            cards: Some(vec![CardId(7)]),
+            from: Zone::DrawPile,
+            to: Zone::Hand(Seat(1)),
+            reason: MoveReason::Draw,
+        };
+        assert_eq!(
+            audit_projected_event(&state, ViewerScope::Seat(Seat(2)), &leaked_draw),
+            Err(LeakError::HiddenEventCardLeaked {
+                viewer: ViewerScope::Seat(Seat(2)),
+                card_id: CardId(7),
+            })
+        );
+        assert_eq!(
+            audit_projected_event(&state, ViewerScope::PublicObserver, &leaked_draw),
+            Err(LeakError::HiddenEventCardLeaked {
+                viewer: ViewerScope::PublicObserver,
+                card_id: CardId(7),
+            })
+        );
+        assert_eq!(
+            audit_projected_event(&state, ViewerScope::Seat(Seat(3)), &leaked_draw),
+            Err(LeakError::HiddenEventCardLeaked {
+                viewer: ViewerScope::Seat(Seat(3)),
+                card_id: CardId(7),
+            })
+        );
+        // Alive recipient may see its own draw
+        assert!(audit_projected_event(&state, ViewerScope::Seat(Seat(1)), &leaked_draw).is_ok());
+
+        let leaked_skip = ViewEvent::CardMoveSkipped {
+            card_id: Some(CardId(9)),
+            expected_from: Zone::DrawPile,
+            actual_zone: Zone::Hand(Seat(1)),
+            reason: MoveReason::Draw,
+        };
+        assert_eq!(
+            audit_projected_event(&state, ViewerScope::PublicObserver, &leaked_skip),
+            Err(LeakError::HiddenEventCardLeaked {
+                viewer: ViewerScope::PublicObserver,
+                card_id: CardId(9),
+            })
+        );
+    }
 }

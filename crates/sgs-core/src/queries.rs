@@ -1,9 +1,36 @@
 use crate::deck::card_def;
-use crate::state::GameState;
+use crate::state::{DraftStage, Frame, GameState};
 use crate::types::{
-    CardColor, CardId, CardKind, CardPlay, EquipSlot, FixedVec, MoveReason, Rank, SEAT_COUNT, Seat,
-    Suit,
+    CardColor, CardId, CardKind, CardPlay, EquipSlot, FixedVec, GeneralId, MatchStatus, MoveReason,
+    Rank, SEAT_COUNT, Seat, Suit,
 };
+
+/// Read-only query for `DraftStage::OthersPick`: returns `(lord_general, [GeneralId; 3])`
+/// for any non-Lord `Seat(1..=7)` while the match is in the non-Lord drafting stage.
+///
+/// Returns `None` outside `DraftStage::OthersPick`, for `Seat::LORD`, or for out-of-range seats.
+/// Does not alter `GameState: Copy`, `Replay`, or sequential `Seat Order` execution.
+pub fn draft_other_pool(state: &GameState, seat: Seat) -> Option<(GeneralId, [GeneralId; 3])> {
+    if state.status != MatchStatus::Drafting || seat == Seat::LORD || seat.0 >= SEAT_COUNT {
+        return None;
+    }
+    let frame = state.stack.iter().rev().find_map(|entry| {
+        if entry.interrupted {
+            return None;
+        }
+        match entry.frame {
+            Frame::Draft(f) => Some(f),
+            _ => None,
+        }
+    })?;
+    match frame.stage {
+        DraftStage::OthersPick { .. } => {
+            let pool_idx = usize::from(seat.0 - 1);
+            Some((frame.lord_general, frame.other_pools[pool_idx]))
+        }
+        DraftStage::LordPick => None,
+    }
+}
 
 /// Ordered alive seats starting from `origin` (inclusive if alive) along `Seat Order`.
 pub fn alive_seats_in_order(state: &GameState, origin: Seat) -> FixedVec<Seat, 8> {
