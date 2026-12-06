@@ -8,7 +8,7 @@ use crate::engine::FrameReturn;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
     is_phase_once_used, mark_phase_once_used, push_skill_action, seat_has_active_skill,
-    subject_phase_frame, subject_phase_frame_mut,
+    subject_frame, subject_phase_frame, subject_phase_frame_mut,
 };
 use crate::engine::tricks_single::{can_pindian, push_pindian};
 use crate::events::{EventSink, GameEvent};
@@ -61,19 +61,10 @@ fn qianxun_condition_met(state: &GameState, seat: Seat, subject_frame_idx: Optio
     if state.zones.hand(seat).is_empty() {
         return false;
     }
-    let Some(idx) = subject_frame_idx else {
-        return false;
-    };
-    let Some(entry) = state.stack.get(usize::from(idx)) else {
-        return false;
-    };
-    if entry.interrupted {
-        return false;
-    }
-    match &entry.frame {
-        Frame::DelayedTrick(f) => !f.nullified && f.seat == seat,
-        Frame::SingleTrick(f) => !f.nullified && f.user != seat && f.target == seat,
-        Frame::MultiTrick(f) => {
+    match subject_frame(state, subject_frame_idx) {
+        Some(Frame::DelayedTrick(f)) => !f.nullified && f.seat == seat,
+        Some(Frame::SingleTrick(f)) => !f.nullified && f.user != seat && f.target == seat,
+        Some(Frame::MultiTrick(f)) => {
             !f.current_target_nullified
                 && !f.cancel_current_target
                 && f.user != seat

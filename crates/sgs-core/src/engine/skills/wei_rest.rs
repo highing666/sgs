@@ -7,7 +7,6 @@
 //! - 张郃 (`Qiaobian`)
 
 use crate::engine::combat::push_damage;
-use crate::engine::equip;
 use crate::engine::judge::push_judge;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
@@ -23,11 +22,13 @@ use crate::protocol::{
     Action, ActionError, CardView, ChooseZoneReason, JudgeCardView, PromptKind, SelectCardsReason,
     SelectTargetsReason, SkillSource, UsableSkillHint, ZoneCardPick,
 };
-use crate::queries::{alive_seats_in_order, has_delayed_trick, in_attack_range};
+use crate::queries::{
+    ZoneFilter, alive_seats_in_order, has_delayed_trick, in_attack_range, seat_has_pickable_card,
+};
 use crate::skills::{SkillId, Timing};
 use crate::state::{Frame, GameState, PhaseStage, SkillActionFrame};
 use crate::types::{
-    CARD_COUNT, CardColor, CardId, CardKind, CardMask, DamageElement, EquipSlot, FixedVec,
+    CARD_COUNT, CardColor, CardId, CardKind, CardMask, DamageElement, EquipSlot, FixedVec, Kingdom,
     MoveReason, Phase, Seat, Zone,
 };
 
@@ -257,6 +258,21 @@ fn qiaobian_dests_for_frame(state: &GameState, frame: &SkillActionFrame) -> Fixe
     }
 }
 
+pub(crate) fn collect_cross_seat_trigger_candidates(
+    state: &GameState,
+    seat: Seat,
+    timing: Timing,
+    out: &mut FixedVec<SkillId, 3>,
+) {
+    if timing == Timing::JudgeResolved
+        && state.players[seat.index()].kingdom == Kingdom::Wei
+        && let Some(lord_seat) = find_lord_with_skill(state, SkillId::Songwei)
+        && lord_seat != seat
+    {
+        let _ = out.try_push(SkillId::Songwei);
+    }
+}
+
 pub(crate) fn trigger_condition_met(
     state: &GameState,
     seat: Seat,
@@ -292,7 +308,14 @@ pub(crate) fn trigger_condition_met(
             }),
         (SkillId::Xingshang, Timing::BeforeDeath) => subject_death_frame(state, subject_frame_idx)
             .is_some_and(|death| {
-                death.dead_seat != seat && equip::seat_has_hand_or_equip(state, death.dead_seat)
+                death.dead_seat != seat
+                    && seat_has_pickable_card(
+                        state,
+                        seat,
+                        death.dead_seat,
+                        ZoneFilter::HAND_AND_EQUIP,
+                        MoveReason::Obtain,
+                    )
             }),
         (SkillId::Fangzhu, Timing::Damaged) => subject_damage_frame(state, subject_frame_idx)
             .is_some_and(|dmg| {

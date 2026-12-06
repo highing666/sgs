@@ -1,12 +1,12 @@
 //! M2-1 Wei tracer-bullet generals: 界曹操 (Jianxiong, Hujia) & 界司马懿 (Fankui, Guicai).
 
-use crate::engine::equip;
 use crate::engine::judge::{can_seat_retrial, has_eligible_retrial_card, push_retrial_select};
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{seat_has_active_skill, subject_damage_frame, subject_judge_frame};
 use crate::engine::{ChooseZoneRequest, FrameReturn, push_choose_zone_card};
 use crate::events::EventSink;
 use crate::protocol::{Action, ActionError, ChooseZoneReason, PromptKind};
+use crate::queries::{ZoneFilter, seat_has_pickable_card};
 use crate::skills::{SkillId, Timing};
 use crate::state::{GameState, RequestCardFrame, RetrialMode, SkillActionFrame};
 use crate::types::{CardId, CardKind, FixedVec, Kingdom, MoveReason, SEAT_COUNT, Seat, Zone};
@@ -29,7 +29,13 @@ pub(crate) fn trigger_condition_met(
                     && dmg.source.is_some_and(|src| {
                         src != seat
                             && state.players[src.index()].alive
-                            && equip::seat_has_hand_or_equip(state, src)
+                            && seat_has_pickable_card(
+                                state,
+                                seat,
+                                src,
+                                ZoneFilter::HAND_AND_EQUIP,
+                                MoveReason::Obtain,
+                            )
                     })
             }),
         (SkillId::Guicai, Timing::JudgeRetrial) => {
@@ -94,7 +100,13 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
                 && let Some(src) = dmg.source
                 && src != seat
                 && state.players[src.index()].alive
-                && equip::seat_has_hand_or_equip(state, src)
+                && seat_has_pickable_card(
+                    state,
+                    seat,
+                    src,
+                    ZoneFilter::HAND_AND_EQUIP,
+                    MoveReason::Obtain,
+                )
             {
                 push_choose_zone_card(
                     state,

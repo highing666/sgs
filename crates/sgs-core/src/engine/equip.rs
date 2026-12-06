@@ -5,18 +5,25 @@ use crate::engine::combat::push_slash;
 use crate::engine::judge::push_judge;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::request_card::{CardRequest, push_request_card};
+use crate::engine::subject::{
+    subject_damage_frame, subject_damage_frame_mut, subject_slash_frame, subject_slash_frame_mut,
+};
 use crate::engine::{FrameReturn, deliver_return_to_parent};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
     ChooseOptionReason, ChooseZoneReason, PromptKind, PromptOption, RespondKind, SelectCardsReason,
 };
+use crate::queries::{ZoneFilter, seat_has_pickable_card};
 use crate::skills::{SkillId, Timing};
 use crate::state::{
     AxeFrame, AxeStage, BladeFrame, BladeStage, DoubleSwordsFrame, DoubleSwordsStage,
-    EQUIP_SLOT_ALL_MASK, EightDiagramFrame, EightDiagramStage, Frame, GameState, IceSwordFrame,
-    RequestCardKind, StackEntry,
+    EQUIP_SLOT_ALL_MASK, EQUIP_SLOT_HORSES_MASK, EightDiagramFrame, EightDiagramStage, Frame,
+    GameState, IceSwordFrame, RequestCardKind, StackEntry,
 };
-use crate::types::{CardColor, CardId, CardKind, CardPlay, EquipSlot, MoveReason, Seat, Zone};
+use crate::types::{
+    CardColor, CardId, CardKind, CardPlay, DamageElement, EquipSlot, FixedVec, MoveReason, Seat,
+    Zone,
+};
 
 /// Returns the active weapon `CardKind` currently equipped by `seat`, or `None` if dead/unarmed.
 pub fn active_weapon(state: &GameState, seat: Seat) -> Option<CardKind> {
@@ -735,40 +742,8 @@ pub(crate) fn apply_axe_discard<S: EventSink>(
 }
 
 // =============================================================================
-// KylinBow (麒麟弓) & IceSword (寒冰剑) Helpers & Continuation Frame
+// IceSword (寒冰剑) Continuation Frame
 // =============================================================================
-
-pub(crate) fn seat_has_discardable_horse(state: &GameState, chooser: Seat, target: Seat) -> bool {
-    [EquipSlot::OffensiveHorse, EquipSlot::DefensiveHorse]
-        .iter()
-        .any(|&slot| {
-            state.zones.equip(target, slot).is_some()
-                && !crate::engine::skills::equip_protected_from_other_discard(
-                    state, chooser, target, slot,
-                )
-        })
-}
-
-pub(crate) fn seat_has_hand_or_equip(state: &GameState, seat: Seat) -> bool {
-    !state.zones.hand(seat).is_empty()
-        || EquipSlot::ALL
-            .iter()
-            .any(|&slot| state.zones.equip(seat, slot).is_some())
-}
-
-pub(crate) fn seat_has_discardable_hand_or_equip(
-    state: &GameState,
-    chooser: Seat,
-    target: Seat,
-) -> bool {
-    !state.zones.hand(target).is_empty()
-        || EquipSlot::ALL.iter().any(|&slot| {
-            state.zones.equip(target, slot).is_some()
-                && !crate::engine::skills::equip_protected_from_other_discard(
-                    state, chooser, target, slot,
-                )
-        })
-}
 
 pub(crate) fn push_ice_sword(state: &mut GameState, chooser: Seat, target: Seat) {
     state
@@ -791,7 +766,13 @@ pub(crate) fn step_ice_sword(state: &mut GameState) {
     if frame.remaining_discards == 0
         || !state.players[frame.chooser.index()].alive
         || !state.players[frame.target.index()].alive
-        || !seat_has_discardable_hand_or_equip(state, frame.chooser, frame.target)
+        || !seat_has_pickable_card(
+            state,
+            frame.chooser,
+            frame.target,
+            ZoneFilter::HAND_AND_EQUIP,
+            MoveReason::Discard,
+        )
     {
         state.stack.pop();
         return;
@@ -817,4 +798,247 @@ pub(crate) fn step_ice_sword(state: &mut GameState) {
             move_reason: MoveReason::Discard,
         },
     );
+}
+
+// =============================================================================
+// Equipment Zone Trigger Seam (symmetric with engine/skills)
+// =============================================================================
+
+/// Detect whether `seat` lost `SilverLion` from `EquipmentZone(seat, Armor)` in `move_batch_idx`.
+fn has_lost_silver_lion_in_batch(
+    state: &GameState,
+    seat: Seat,
+    move_batch_idx: Option<u8>,
+) -> bool {
+    move_batch_idx.is_some_and(|idx| {
+        state.move_batches[usize::from(idx)]
+            .entries
+            .iter()
+            .any(|e| {
+                card_def(e.card_id).kind == CardKind::SilverLion
+                    && e.expected_from() == Zone::EquipmentZone(seat, EquipSlot::Armor)
+                    && e.to() != Zone::EquipmentZone(seat, EquipSlot::Armor)
+            })
+    })
+}
+
+/// Collect `Equipment Zone` trigger candidates for `(seat, timing)` as `(local_slot, skill_id)`:
+/// - `0..4`: active `EquipSlot::ALL` slots
+/// - `4`: `SilverLion` lost from `EquipmentZone(seat, Armor)` in `Timing::AfterCardsMove`
+pub(crate) fn collect_trigger_candidates(
+    state: &GameState,
+    seat: Seat,
+    timing: Timing,
+    move_batch_idx: Option<u8>,
+) -> FixedVec<(usize, SkillId), 5> {
+    let mut out = FixedVec::new();
+    for slot in EquipSlot::ALL {
+        if let Some(card_id) = state.zones.equip(seat, slot)
+            && let Some(skill_id) = equip_skill_id(card_def(card_id).kind)
+        {
+            let _ = out.try_push((slot.index(), skill_id));
+        }
+    }
+    // SilverLion leaves EquipmentZone before AfterCardsMove fires, so detect it from the move batch.
+    if timing == Timing::AfterCardsMove
+        && has_lost_silver_lion_in_batch(state, seat, move_batch_idx)
+    {
+        let _ = out.try_push((EquipSlot::ALL.len(), SkillId::SilverLion));
+    }
+    out
+}
+
+/// Pure condition check for all `Equipment Zone` trigger skills.
+pub(crate) fn trigger_condition_met(
+    state: &GameState,
+    seat: Seat,
+    skill_id: SkillId,
+    timing: Timing,
+    move_batch_idx: Option<u8>,
+    subject_frame_idx: Option<u8>,
+) -> bool {
+    match (skill_id, timing) {
+        (SkillId::Fan, Timing::CardUsing) => subject_slash_frame(state, subject_frame_idx)
+            .is_some_and(|slash| slash.user == seat && slash.card_play.kind == CardKind::Slash),
+        (SkillId::DoubleSwords, Timing::TargetSpecified) => {
+            subject_slash_frame(state, subject_frame_idx).is_some_and(|slash| {
+                slash.user == seat
+                    && slash
+                        .targets
+                        .get(usize::from(slash.target_idx))
+                        .is_some_and(|&t| {
+                            state.players[t.index()].alive
+                                && state.players[seat.index()].gender
+                                    != state.players[t.index()].gender
+                        })
+            })
+        }
+        (SkillId::QinggangSword, Timing::TargetSpecified) => {
+            subject_slash_frame(state, subject_frame_idx).is_some_and(|slash| slash.user == seat)
+        }
+        (SkillId::IceSword, Timing::BeforeDamage) => subject_damage_frame(state, subject_frame_idx)
+            .is_some_and(|dmg| {
+                !dmg.prevented
+                    && dmg.amount > 0
+                    && dmg.source == Some(seat)
+                    && !dmg.is_chained_propagation
+                    && dmg.from_card.is_some_and(|cp| cp.kind.is_slash())
+                    && state.players[dmg.target.index()].alive
+                    && seat_has_pickable_card(
+                        state,
+                        seat,
+                        dmg.target,
+                        ZoneFilter::HAND_AND_EQUIP,
+                        MoveReason::Discard,
+                    )
+            }),
+        (SkillId::KylinBow, Timing::DamageTaken) => subject_damage_frame(state, subject_frame_idx)
+            .is_some_and(|dmg| {
+                !dmg.prevented
+                    && dmg.amount > 0
+                    && dmg.source == Some(seat)
+                    && !dmg.is_chained_propagation
+                    && dmg.from_card.is_some_and(|cp| cp.kind.is_slash())
+                    && state.players[dmg.target.index()].alive
+                    && seat_has_pickable_card(
+                        state,
+                        seat,
+                        dmg.target,
+                        ZoneFilter::HORSES,
+                        MoveReason::Discard,
+                    )
+            }),
+        (SkillId::GudingBlade, Timing::DamageModify) => {
+            subject_damage_frame(state, subject_frame_idx).is_some_and(|dmg| {
+                !dmg.prevented
+                    && dmg.amount > 0
+                    && dmg.source == Some(seat)
+                    && !dmg.is_chained_propagation
+                    && dmg.from_card.is_some_and(|cp| cp.kind.is_slash())
+                    && state.zones.hand(dmg.target).is_empty()
+            })
+        }
+        (SkillId::VineArmor, Timing::DamageModify) => {
+            subject_damage_frame(state, subject_frame_idx).is_some_and(|dmg| {
+                !dmg.prevented
+                    && dmg.amount > 0
+                    && dmg.target == seat
+                    && dmg.element == DamageElement::Fire
+                    && !dmg.ignore_armor
+            })
+        }
+        (SkillId::SilverLion, Timing::DamageTaken) => {
+            subject_damage_frame(state, subject_frame_idx).is_some_and(|dmg| {
+                !dmg.prevented && dmg.amount > 1 && dmg.target == seat && !dmg.ignore_armor
+            })
+        }
+        (SkillId::SilverLion, Timing::AfterCardsMove) => {
+            let p = &state.players[seat.index()];
+            p.alive && p.hp < p.max_hp && has_lost_silver_lion_in_batch(state, seat, move_batch_idx)
+        }
+        _ => false,
+    }
+}
+
+/// Execute an `Equipment Zone` trigger skill.
+pub(crate) fn execute_trigger_skill<S: EventSink>(
+    state: &mut GameState,
+    seat: Seat,
+    skill_id: SkillId,
+    timing: Timing,
+    _move_batch_idx: Option<u8>,
+    subject_frame_idx: Option<u8>,
+    sink: &mut S,
+) {
+    match skill_id {
+        SkillId::Fan => {
+            let mut converted_cards = FixedVec::<CardId, 4>::new();
+            if let Some(slash) = subject_slash_frame_mut(state, subject_frame_idx)
+                && slash.card_play.kind == CardKind::Slash
+            {
+                slash.card_play.kind = CardKind::FireSlash;
+                converted_cards = slash.card_play.cards;
+            }
+            for &c in converted_cards.iter() {
+                state
+                    .zones
+                    .set_processing_virtual_as(c, Some(CardKind::FireSlash));
+            }
+        }
+        SkillId::DoubleSwords => {
+            if let Some(slash) = subject_slash_frame(state, subject_frame_idx)
+                && let Some(&target) = slash.targets.get(usize::from(slash.target_idx))
+                && state.players[target.index()].alive
+            {
+                push_double_swords(state, seat, target);
+            }
+        }
+        SkillId::QinggangSword => {
+            if let Some(slash) = subject_slash_frame_mut(state, subject_frame_idx) {
+                slash.ignore_armor = true;
+            }
+        }
+        SkillId::IceSword => {
+            if let Some(dmg) = subject_damage_frame_mut(state, subject_frame_idx) {
+                let target = dmg.target;
+                dmg.prevented = true;
+                push_ice_sword(state, seat, target);
+            }
+        }
+        SkillId::KylinBow => {
+            if let Some(dmg) = subject_damage_frame(state, subject_frame_idx)
+                && state.players[dmg.target.index()].alive
+                && seat_has_pickable_card(
+                    state,
+                    seat,
+                    dmg.target,
+                    ZoneFilter::HORSES,
+                    MoveReason::Discard,
+                )
+            {
+                crate::engine::push_choose_zone_card(
+                    state,
+                    crate::engine::ChooseZoneRequest {
+                        chooser: seat,
+                        target: dmg.target,
+                        allow_hand: false,
+                        allow_equip: true,
+                        allow_judge: false,
+                        equip_slot_mask: EQUIP_SLOT_HORSES_MASK,
+                        reason: ChooseZoneReason::KylinBow,
+                        destination: Zone::DiscardPile,
+                        move_reason: MoveReason::Discard,
+                    },
+                );
+            }
+        }
+        SkillId::GudingBlade => {
+            if let Some(dmg) = subject_damage_frame_mut(state, subject_frame_idx) {
+                dmg.amount = dmg.amount.saturating_add(1);
+            }
+        }
+        SkillId::VineArmor => {
+            if let Some(dmg) = subject_damage_frame_mut(state, subject_frame_idx) {
+                dmg.amount = dmg.amount.saturating_add(1);
+            }
+        }
+        SkillId::SilverLion => match timing {
+            Timing::DamageTaken => {
+                if let Some(dmg) = subject_damage_frame_mut(state, subject_frame_idx)
+                    && dmg.amount > 1
+                {
+                    dmg.amount = 1;
+                }
+            }
+            Timing::AfterCardsMove => {
+                let p = &mut state.players[seat.index()];
+                if p.alive && p.hp < p.max_hp {
+                    p.hp += 1;
+                    sink.emit(GameEvent::HpRecovered { seat, amount: 1 });
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
 }

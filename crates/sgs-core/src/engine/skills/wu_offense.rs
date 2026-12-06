@@ -9,9 +9,9 @@ use crate::deck::card_def;
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
     is_hand_or_equip, is_phase_once_used, mark_limited_skill_used, mark_phase_once_used,
-    push_skill_action, seat_has_active_skill, seat_has_hand_or_equip, subject_lose_hp_frame,
-    subject_multi_trick_frame, subject_multi_trick_frame_mut, subject_phase_frame,
-    subject_phase_frame_mut, subject_slash_frame, subject_slash_frame_mut,
+    push_skill_action, seat_has_active_skill, subject_lose_hp_frame, subject_multi_trick_frame,
+    subject_multi_trick_frame_mut, subject_phase_frame, subject_phase_frame_mut,
+    subject_slash_frame, subject_slash_frame_mut,
 };
 use crate::engine::{FrameReturn, combat, judge};
 use crate::events::{EventSink, GameEvent};
@@ -20,7 +20,8 @@ use crate::protocol::{
     SelectTargetsReason, SkillSource, UsableSkillHint,
 };
 use crate::queries::{
-    alive_seats_in_order, has_delayed_trick, in_attack_range, is_valid_card_target,
+    ZoneFilter, alive_seats_in_order, has_delayed_trick, in_attack_range, is_valid_card_target,
+    seat_has_pickable_card,
 };
 use crate::skills::{SkillId, Timing};
 use crate::state::{
@@ -82,13 +83,18 @@ pub(crate) fn trigger_condition_met(
         (SkillId::Yingzi, Timing::PhaseDrawCount) => subject_phase_frame(state, subject_frame_idx)
             .is_some_and(|pf| pf.seat == seat && pf.phase == Phase::Draw),
         (SkillId::Liuli, Timing::TargetConfirmed) => {
-            seat_has_hand_or_equip(state, seat)
-                && subject_slash_frame(state, subject_frame_idx).is_some_and(|slash| {
-                    !slash.cancel_current_target
-                        && !slash.target_transferred
-                        && slash.targets.get(usize::from(slash.target_idx)) == Some(&seat)
-                        && !liuli_eligible_targets(state, seat, slash).is_empty()
-                })
+            seat_has_pickable_card(
+                state,
+                seat,
+                seat,
+                ZoneFilter::HAND_AND_EQUIP,
+                MoveReason::Discard,
+            ) && subject_slash_frame(state, subject_frame_idx).is_some_and(|slash| {
+                !slash.cancel_current_target
+                    && !slash.target_transferred
+                    && slash.targets.get(usize::from(slash.target_idx)) == Some(&seat)
+                    && !liuli_eligible_targets(state, seat, slash).is_empty()
+            })
         }
         _ => false,
     }
@@ -188,7 +194,13 @@ pub(crate) fn collect_active_skill_hints(
 ) {
     if seat_has_active_skill(state, seat, SkillId::Zhiheng)
         && !is_phase_once_used(state, seat, SkillId::Zhiheng)
-        && seat_has_hand_or_equip(state, seat)
+        && seat_has_pickable_card(
+            state,
+            seat,
+            seat,
+            ZoneFilter::HAND_AND_EQUIP,
+            MoveReason::Discard,
+        )
     {
         hints.push(UsableSkillHint {
             skill_id: SkillId::Zhiheng,
@@ -198,7 +210,13 @@ pub(crate) fn collect_active_skill_hints(
     }
     if seat_has_active_skill(state, seat, SkillId::Kurou)
         && !is_phase_once_used(state, seat, SkillId::Kurou)
-        && seat_has_hand_or_equip(state, seat)
+        && seat_has_pickable_card(
+            state,
+            seat,
+            seat,
+            ZoneFilter::HAND_AND_EQUIP,
+            MoveReason::Discard,
+        )
     {
         hints.push(UsableSkillHint {
             skill_id: SkillId::Kurou,
@@ -796,7 +814,13 @@ pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, _sink: &mut
         }
         SkillId::Liuli => {
             if !state.players[frame.owner.index()].alive
-                || !seat_has_hand_or_equip(state, frame.owner)
+                || !seat_has_pickable_card(
+                    state,
+                    frame.owner,
+                    frame.owner,
+                    ZoneFilter::HAND_AND_EQUIP,
+                    MoveReason::Discard,
+                )
             {
                 state.stack.pop();
                 return false;

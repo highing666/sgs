@@ -19,11 +19,11 @@ use crate::skills::{
     SkillBucket, SkillId, Timing, limited_skill_bit, phase_once_skill_bit, skill_meta,
 };
 use crate::state::{
-    BasicEffectFrame, DamageFrame, DeathFrame, DyingFrame, Frame, GameState, JudgeFrame,
-    LoseHpFrame, MultiTrickFrame, PhaseFrame, RequestCardFrame, RequestCardKind, SkillActionFrame,
-    SlashFrame, StackEntry,
+    Frame, GameState, RequestCardFrame, RequestCardKind, SkillActionFrame, StackEntry,
 };
-use crate::types::{CardId, CardKind, CardPlay, EquipSlot, Kingdom, Role, SEAT_COUNT, Seat, Zone};
+use crate::types::{
+    CardId, CardKind, CardPlay, EquipSlot, FixedVec, Kingdom, Role, SEAT_COUNT, Seat, Zone,
+};
 
 // =============================================================================
 // Shared Skill Ownership & State Helpers
@@ -109,156 +109,12 @@ pub(crate) fn is_hand_or_equip(state: &GameState, seat: Seat, card_id: CardId) -
     )
 }
 
-#[inline]
-pub(crate) fn seat_has_hand_or_equip(state: &GameState, seat: Seat) -> bool {
-    crate::engine::equip::seat_has_hand_or_equip(state, seat)
-}
-
-#[inline]
-fn subject_frame(state: &GameState, subject_frame_idx: Option<u8>) -> Option<&Frame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.get(idx)?;
-    (!entry.interrupted).then_some(&entry.frame)
-}
-
-#[inline]
-fn subject_frame_mut(state: &mut GameState, subject_frame_idx: Option<u8>) -> Option<&mut Frame> {
-    let idx = usize::from(subject_frame_idx?);
-    let entry = state.stack.as_mut_slice().get_mut(idx)?;
-    (!entry.interrupted).then_some(&mut entry.frame)
-}
-
-#[inline]
-pub(crate) fn subject_damage_frame(
-    state: &GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&DamageFrame> {
-    match subject_frame(state, subject_frame_idx) {
-        Some(Frame::Damage(f)) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn subject_judge_frame(
-    state: &GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&JudgeFrame> {
-    match subject_frame(state, subject_frame_idx) {
-        Some(Frame::Judge(f)) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn subject_death_frame(
-    state: &GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&DeathFrame> {
-    match subject_frame(state, subject_frame_idx) {
-        Some(Frame::Death(f)) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn subject_phase_frame(
-    state: &GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&PhaseFrame> {
-    match subject_frame(state, subject_frame_idx) {
-        Some(Frame::Phase(f)) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn subject_phase_frame_mut(
-    state: &mut GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&mut PhaseFrame> {
-    match subject_frame_mut(state, subject_frame_idx) {
-        Some(Frame::Phase(f)) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn subject_slash_frame(
-    state: &GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&SlashFrame> {
-    match subject_frame(state, subject_frame_idx) {
-        Some(Frame::Slash(f)) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn subject_slash_frame_mut(
-    state: &mut GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&mut SlashFrame> {
-    match subject_frame_mut(state, subject_frame_idx) {
-        Some(Frame::Slash(f)) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn subject_multi_trick_frame(
-    state: &GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&MultiTrickFrame> {
-    match subject_frame(state, subject_frame_idx) {
-        Some(Frame::MultiTrick(f)) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn subject_multi_trick_frame_mut(
-    state: &mut GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&mut MultiTrickFrame> {
-    match subject_frame_mut(state, subject_frame_idx) {
-        Some(Frame::MultiTrick(f)) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn subject_lose_hp_frame(
-    state: &GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&LoseHpFrame> {
-    match subject_frame(state, subject_frame_idx) {
-        Some(Frame::LoseHp(f)) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn subject_basic_effect_frame(
-    state: &GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&BasicEffectFrame> {
-    match subject_frame(state, subject_frame_idx) {
-        Some(Frame::BasicEffect(f)) => Some(f),
-        _ => None,
-    }
-}
-
-#[inline]
-pub(crate) fn subject_dying_frame(
-    state: &GameState,
-    subject_frame_idx: Option<u8>,
-) -> Option<&DyingFrame> {
-    match subject_frame(state, subject_frame_idx) {
-        Some(Frame::Dying(f)) => Some(f),
-        _ => None,
-    }
-}
+pub(crate) use crate::engine::subject::{
+    subject_basic_effect_frame, subject_damage_frame, subject_death_frame, subject_dying_frame,
+    subject_frame, subject_judge_frame, subject_lose_hp_frame, subject_multi_trick_frame,
+    subject_multi_trick_frame_mut, subject_phase_frame, subject_phase_frame_mut,
+    subject_slash_frame, subject_slash_frame_mut,
+};
 
 // =============================================================================
 // Slice Ownership Routing
@@ -346,6 +202,18 @@ const fn skill_slice(skill_id: SkillId) -> SkillSlice {
 // =============================================================================
 // 1. TriggerWindow Dispatch
 // =============================================================================
+
+/// Collect cross-seat `General` trigger candidates available to `seat` at `timing`
+/// (e.g., Wei seats triggering Cao Pi's `Lord Skill` `Songwei` on `Timing::JudgeResolved`).
+pub(crate) fn collect_cross_seat_trigger_candidates(
+    state: &GameState,
+    seat: Seat,
+    timing: Timing,
+) -> FixedVec<SkillId, 3> {
+    let mut out = FixedVec::new();
+    wei_rest::collect_cross_seat_trigger_candidates(state, seat, timing, &mut out);
+    out
+}
 
 pub(crate) fn trigger_condition_met(
     state: &GameState,

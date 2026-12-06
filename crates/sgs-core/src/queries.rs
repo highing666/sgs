@@ -1,7 +1,8 @@
 use crate::deck::card_def;
 use crate::state::GameState;
 use crate::types::{
-    CardColor, CardId, CardKind, CardPlay, EquipSlot, FixedVec, Rank, SEAT_COUNT, Seat, Suit,
+    CardColor, CardId, CardKind, CardPlay, EquipSlot, FixedVec, MoveReason, Rank, SEAT_COUNT, Seat,
+    Suit,
 };
 
 /// Ordered alive seats starting from `origin` (inclusive if alive) along `Seat Order`.
@@ -152,10 +153,23 @@ pub fn is_valid_card_target(
             user != target
                 && (crate::engine::skills::trick_ignores_distance(state, user)
                     || distance(state, user, target).is_some_and(|d| d <= 1))
-                && seat_has_any_area_card(state, target)
+                && seat_has_pickable_card(
+                    state,
+                    user,
+                    target,
+                    ZoneFilter::ALL_AREAS,
+                    MoveReason::Obtain,
+                )
         }
         CardKind::Dismantlement => {
-            user != target && seat_has_any_discardable_area_card(state, user, target)
+            user != target
+                && seat_has_pickable_card(
+                    state,
+                    user,
+                    target,
+                    ZoneFilter::ALL_AREAS,
+                    MoveReason::Discard,
+                )
         }
         CardKind::Duel => user != target,
         CardKind::Collateral => {
@@ -183,25 +197,91 @@ pub fn is_valid_card_target(
     }
 }
 
-pub fn seat_has_any_area_card(state: &GameState, seat: Seat) -> bool {
-    !state.zones.hand(seat).is_empty()
-        || EquipSlot::ALL
-            .iter()
-            .any(|&slot| state.zones.equip(seat, slot).is_some())
-        || !state.zones.judge_zone(seat).is_empty()
+/// Parameterized zone filter for `seat_has_pickable_card`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ZoneFilter {
+    pub allow_hand: bool,
+    pub allow_equip: bool,
+    pub allow_judge: bool,
+    pub equip_slot_mask: u8,
 }
 
-/// Pure check whether `chooser` can legally discard at least one card from `target`'s areas
-/// (respects Qicai protection of Armor/Horses against other-seat discards).
-pub fn seat_has_any_discardable_area_card(state: &GameState, chooser: Seat, target: Seat) -> bool {
-    !state.zones.hand(target).is_empty()
-        || !state.zones.judge_zone(target).is_empty()
-        || EquipSlot::ALL.iter().any(|&slot| {
-            state.zones.equip(target, slot).is_some()
-                && !crate::engine::skills::equip_protected_from_other_discard(
-                    state, chooser, target, slot,
-                )
-        })
+impl ZoneFilter {
+    pub(crate) const ALL_AREAS: Self = Self {
+        allow_hand: true,
+        allow_equip: true,
+        allow_judge: true,
+        equip_slot_mask: crate::state::EQUIP_SLOT_ALL_MASK,
+    };
+
+    pub(crate) const HAND_AND_EQUIP: Self = Self {
+        allow_hand: true,
+        allow_equip: true,
+        allow_judge: false,
+        equip_slot_mask: crate::state::EQUIP_SLOT_ALL_MASK,
+    };
+
+    pub(crate) const HORSES: Self = Self {
+        allow_hand: false,
+        allow_equip: true,
+        allow_judge: false,
+        equip_slot_mask: crate::state::EQUIP_SLOT_HORSES_MASK,
+    };
+}
+
+/// Compute the effective `Equipment Zone` slot mask for `chooser` picking from `target` under
+/// `move_reason`, masking out slots protected from other-seat discard (e.g., `Qicai`).
+#[inline]
+pub(crate) fn effective_pickable_equip_mask(
+    state: &GameState,
+    chooser: Seat,
+    target: Seat,
+    equip_slot_mask: u8,
+    move_reason: MoveReason,
+) -> u8 {
+    let mut mask = equip_slot_mask;
+    if move_reason == MoveReason::Discard && chooser != target {
+        for slot in EquipSlot::ALL {
+            if crate::engine::skills::equip_protected_from_other_discard(
+                state, chooser, target, slot,
+            ) {
+                mask &= !(1u8 << slot.index());
+            }
+        }
+    }
+    mask
+}
+
+/// Pure uncached check whether `chooser` can pick at least one card from `target` matching
+/// `zone_filter` for `move_reason` (honors `Qicai` armor/horse protection on other-seat discards).
+pub(crate) fn seat_has_pickable_card(
+    state: &GameState,
+    chooser: Seat,
+    target: Seat,
+    zone_filter: ZoneFilter,
+    move_reason: MoveReason,
+) -> bool {
+    if zone_filter.allow_hand && !state.zones.hand(target).is_empty() {
+        return true;
+    }
+    if zone_filter.allow_judge && !state.zones.judge_zone(target).is_empty() {
+        return true;
+    }
+    if zone_filter.allow_equip {
+        let mask = effective_pickable_equip_mask(
+            state,
+            chooser,
+            target,
+            zone_filter.equip_slot_mask,
+            move_reason,
+        );
+        if EquipSlot::ALL.iter().any(|&slot| {
+            (mask & (1u8 << slot.index())) != 0 && state.zones.equip(target, slot).is_some()
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn has_delayed_trick(state: &GameState, seat: Seat, kind: CardKind) -> bool {
