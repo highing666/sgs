@@ -4,5 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+ts-rs = ["dep:ts-rs", "sgs-core/ts-rs"]
+
 [dependencies]
+serde.workspace = true
 sgs-core = { path = "../sgs-core" }
+ts-rs = { workspace = true, optional = true }

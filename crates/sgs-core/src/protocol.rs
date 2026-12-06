@@ -539,7 +539,7 @@ pub enum ActionError {
 pub fn ts_declarations() -> Vec<String> {
     use ts_rs::TS;
 
-    use crate::events::GameEvent;
+    use crate::events::{GameEvent, ViewEvent};
     use crate::skills::SkillBucket;
     use crate::types::{CardCategory, CardSet, DamageElement, MatchConfig, MoveReason, Zone};
 
@@ -600,5 +600,6 @@ pub fn ts_declarations() -> Vec<String> {
         Action::decl(),
         ActionError::decl(),
         GameEvent::decl(),
+        ViewEvent::decl(),
     ]
 }

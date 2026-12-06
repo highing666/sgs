@@ -26,7 +26,7 @@ pub use engine::{
     active_armor, active_weapon, apply_action, can_pindian, legal_actions, step_until_decision,
     validate_action,
 };
-pub use events::{EventSink, GameEvent, NoopSink, RecordingSink};
+pub use events::{EventSink, GameEvent, NoopSink, RecordingSink, ViewEvent};
 pub use protocol::{
     Action, ActionError, ActiveDecisionView, CardAssignment, CardView, ChooseOptionReason,
     ChooseZoneReason, CollateralTargetHint, DyingContext, EquipSlotsView, GodView, JudgeCardView,
@@ -35,6 +35,7 @@ pub use protocol::{
     SkillSource, SpecialPileView, StepOutcome, TriggerSkillOption, UsableSkillHint, ViewerScope,
     ZoneCardPick,
 };
+pub use queries::draft_other_pool;
 pub use replay::{
     CheckpointHash, ENGINE_VERSION, RULESET_ID, RecordedAction, Replay, ReplayError,
     ReplayRecorder, ReplayTrace,
@@ -57,7 +58,11 @@ pub use types::{
     JudgeCard, Kingdom, MatchConfig, MatchResult, MatchStatus, MoveReason, Phase, PromptId, Rank,
     Role, SEAT_COUNT, Seat, SpecialPileKind, Suit, TURN_LIMIT, Zone,
 };
-pub use view::{LeakError, current_prompt, project_god_view, project_view, verify_zero_leakage};
+pub use view::{
+    LeakError, current_prompt, project_event, project_events, project_god_event,
+    project_god_events, project_god_view, project_view, verify_events_zero_leakage,
+    verify_zero_leakage, verify_zero_leakage_with_events,
+};
 #[cfg(feature = "test-hooks")]
 pub use view::{build_blind_hand_slots, resolve_blind_hand_slot};
 

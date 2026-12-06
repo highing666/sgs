@@ -1,14 +1,37 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
-use clap::{Parser, Subcommand};
-use sgs_ai::{AiPreset, choose_action};
+use clap::{Parser, Subcommand, ValueEnum};
+use sgs_ai::AiPreset;
 use sgs_core::{GeneralId, SEAT_COUNT, general_def};
 use sgs_sim::{
     DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_ACTIONS_PER_GAME, DEFAULT_MAX_DRAW_RATE_PERCENT,
-    DEFAULT_SMOKE_BASE_SEED, DEFAULT_SMOKE_GAMES, SmokeConfig, run_smoke_suite,
+    DEFAULT_SMOKE_BASE_SEED, DEFAULT_SMOKE_GAMES, SimPolicy, SmokeConfig, run_smoke_suite,
     scaled_min_general_appearances,
 };
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliPolicy {
+    Random,
+    Heuristic,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliPreset {
+    Fast,
+    Standard,
+    Master,
+}
+
+impl From<CliPreset> for AiPreset {
+    fn from(value: CliPreset) -> Self {
+        match value {
+            CliPreset::Fast => AiPreset::Fast,
+            CliPreset::Standard => AiPreset::Standard,
+            CliPreset::Master => AiPreset::Master,
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "sgs-sim", about = "Headless simulator & benchmark CLI for SGS")]
@@ -19,7 +42,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Run fixed-seed headless 32-general random self-play smoke with per-step invariants,
+    /// Run fixed-seed headless 32-general self-play smoke with per-step invariants,
     /// zero-leakage, 32-general coverage floor, draw-rate cap, and JSON Replay round-trip
     /// bit-exact state_hash verification.
     Smoke {
@@ -29,6 +52,12 @@ enum Command {
         /// Base deterministic seed (game i uses base_seed + i).
         #[arg(long, default_value_t = DEFAULT_SMOKE_BASE_SEED)]
         base_seed: u64,
+        /// Action-selection policy (`random` or zero-cheat `heuristic`).
+        #[arg(long, value_enum, default_value_t = CliPolicy::Random)]
+        policy: CliPolicy,
+        /// AI preset when `--policy heuristic` is selected.
+        #[arg(long, value_enum, default_value_t = CliPreset::Standard)]
+        preset: CliPreset,
         /// Optional checkpoint hash interval in actions (0 disables checkpoints).
         #[arg(long, default_value_t = DEFAULT_CHECKPOINT_INTERVAL.unwrap_or(0))]
         checkpoint_interval: u32,
@@ -50,23 +79,32 @@ fn main() -> ExitCode {
         Command::Smoke {
             games,
             base_seed,
+            policy,
+            preset,
             checkpoint_interval,
             max_actions,
             min_general_appearances,
             max_draw_rate_percent,
         } => {
-            let _ = choose_action(AiPreset::Standard);
+            let sim_policy = match policy {
+                CliPolicy::Random => SimPolicy::Random,
+                CliPolicy::Heuristic => SimPolicy::Heuristic(preset.into()),
+            };
             let started = Instant::now();
             let resolved_min_floor = match min_general_appearances {
                 Some(0) => None,
                 Some(n) => Some(n),
-                None => scaled_min_general_appearances(games),
+                None => match sim_policy {
+                    SimPolicy::Random => scaled_min_general_appearances(games),
+                    SimPolicy::Heuristic(_) => None,
+                },
             };
             let resolved_max_draw_pct =
                 (max_draw_rate_percent > 0).then_some(max_draw_rate_percent);
             let config = SmokeConfig {
                 games,
                 base_seed,
+                policy: sim_policy,
                 checkpoint_interval: (checkpoint_interval > 0).then_some(checkpoint_interval),
                 max_actions_per_game: max_actions,
                 min_general_appearances: resolved_min_floor,
@@ -78,7 +116,7 @@ fn main() -> ExitCode {
                     let (min_gen, min_cnt) = report.min_general_appearances();
                     let (max_gen, max_cnt) = report.max_general_appearances();
                     println!(
-                        "sgs-sim smoke PASS: seats={SEAT_COUNT} games={} actions={} replays_verified={}/{} \
+                        "sgs-sim smoke PASS: policy={sim_policy:?} seats={SEAT_COUNT} games={} actions={} replays_verified={}/{} \
                          (lord_loyalist={} rebel={} renegade={} draw_limit={} [{:.2}%]) \
                          generals_min={}:{} generals_max={}:{} in {:.2}s",
                         report.games_run,

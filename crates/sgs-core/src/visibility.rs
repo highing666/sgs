@@ -64,6 +64,25 @@ pub(crate) fn can_see_special_pile(
     kind.is_public() || can_see_private_piles(state, viewer, owner)
 }
 
+/// Whether `viewer` is permitted to observe card identities entering or leaving `zone`
+/// in event streams (`CardsMoved` / `CardMoveSkipped`).
+///
+/// Public zones (`DiscardPile`, `ProcessingZone`, `EquipmentZone`, `JudgeZone`) are always
+/// visible; `DrawPile` is never public; `Hand` and `SpecialPile` defer to the single-source
+/// helpers above (including dead-viewer suppression before `MatchStatus::Finished`).
+#[inline]
+pub(crate) fn can_see_zone(state: &GameState, viewer: ViewerScope, zone: Zone) -> bool {
+    match zone {
+        Zone::DiscardPile
+        | Zone::ProcessingZone
+        | Zone::EquipmentZone(_, _)
+        | Zone::JudgeZone(_) => true,
+        Zone::DrawPile => false,
+        Zone::Hand(owner) => can_see_hand(state, viewer, owner),
+        Zone::SpecialPile(owner, kind) => can_see_special_pile(state, viewer, owner, kind),
+    }
+}
+
 /// Top-of-`DrawPile` cards currently revealed to `viewer` by an active `Guanxing` continuation.
 ///
 /// Non-empty only for the active `Guanxing` owner's alive `Seat` (or once the match is `Finished`);
