@@ -273,7 +273,13 @@ test.describe("M3-3 Full Match Lifecycle, Parallel Draft, Reconnect, Governance 
         await expect(toggleBtn).toBeVisible();
         await toggleBtn.click();
       }
-      await pageA.getByTestId("close-governance-btn").click();
+      const closeGovBtn = pageA.getByTestId("close-governance-btn");
+      if (await closeGovBtn.isVisible()) {
+        await closeGovBtn.click({ timeout: 1_000 }).catch(() => {
+          // With 0ms AI step delay, toggling the last human may immediately finish
+          // the match and unmount TabletopView/GovernanceDrawer.
+        });
+      }
 
       // Wait for all 3 pages to reach Finished with full 8-seat role reveal & ReplayReady banner.
       for (const p of pages) {
