@@ -33,8 +33,17 @@ struct ParallelDraftState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AiTaskPurpose {
+    /// Normal AI decision for an AI-controlled or host-managed seat.
+    AiControlled,
+    /// Off-mutex AI fallback triggered when a human seat's turn timer expires on a prompt
+    /// where neither `Action::Pass` nor `Action::EndPlayPhase` is legal.
+    TimeoutFallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScheduledTaskKind {
-    Ai,
+    Ai(AiTaskPurpose),
     Timeout,
 }
 
@@ -60,9 +69,9 @@ pub(crate) enum AiEventSync {
     Rebuild(Vec<ViewEvent>),
 }
 
-/// Lightweight copyable identity for completing a scheduled AI decision task.
+/// Lightweight copyable identity shared by scheduled AI and human-timeout tasks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AiTaskKey {
+pub(crate) struct TaskKey {
     pub generation: u64,
     pub task_token: u64,
     pub seat: Seat,
@@ -88,10 +97,8 @@ pub(crate) struct ReplayPersistTask {
 /// Self-contained specification for an off-mutex stateful `AiSeat` decision task.
 #[derive(Clone, Debug)]
 pub(crate) struct AiTaskSpec {
-    pub generation: u64,
-    pub task_token: u64,
-    pub seat: Seat,
-    pub prompt_id: PromptId,
+    pub key: TaskKey,
+    pub purpose: AiTaskPurpose,
     pub view: Box<PlayerView>,
     pub determinizer: SeatDeterminizer,
     pub event_sync: AiEventSync,
@@ -101,26 +108,22 @@ pub(crate) struct AiTaskSpec {
     pub step_seed: u64,
 }
 
-impl AiTaskSpec {
-    #[inline]
-    pub const fn key(&self) -> AiTaskKey {
-        AiTaskKey {
-            generation: self.generation,
-            task_token: self.task_token,
-            seat: self.seat,
-            prompt_id: self.prompt_id,
-        }
-    }
-}
-
 /// Self-contained specification for a human turn timeout timer task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TimeoutTaskSpec {
-    pub generation: u64,
-    pub task_token: u64,
-    pub seat: Seat,
-    pub prompt_id: PromptId,
+    pub key: TaskKey,
     pub duration: Duration,
+}
+
+/// Outcome of handling a human turn timeout inside `MatchSession::complete_timeout`.
+#[derive(Debug)]
+pub(crate) enum TimeoutOutcome {
+    /// Timer was stale or superseded; no state changed.
+    Ignored,
+    /// Safe synchronous fallback (`Action::Pass` or `Action::EndPlayPhase`) applied with zero AI compute.
+    Applied(MatchStepDelta),
+    /// Neither `Pass` nor `EndPlayPhase` is legal; offload AI fallback off the room mutex.
+    OffloadAi(Box<AiTaskSpec>),
 }
 
 #[derive(Clone, Debug)]
@@ -287,6 +290,7 @@ impl MatchSession {
     }
 
     /// Read-only emit-time-projected `ViewEvent` log for one `Seat` (ADR-0006 zero-amnesia AI takeover).
+    #[cfg(test)]
     pub fn seat_event_log(&self, seat: Seat) -> &[ViewEvent] {
         &self.seat_event_logs[seat.index()]
     }
@@ -389,54 +393,42 @@ impl MatchSession {
         let is_ai = self.is_seat_ai_controlled(prompt.seat, is_member_ai_managed);
 
         if is_ai {
-            if self.is_task_scheduled(ScheduledTaskKind::Ai, prompt.seat, prompt.id) {
-                return None;
-            }
-            let seat_idx = prompt.seat.index();
-            let synced_event_len = self.seat_event_logs[seat_idx].len();
-            let event_sync = if self.ai_needs_rebuild[seat_idx] {
-                AiEventSync::Rebuild(self.seat_event_logs[seat_idx].clone())
-            } else {
-                let cursor = self.ai_event_cursors[seat_idx].min(synced_event_len);
-                AiEventSync::Incremental(
-                    self.seat_event_logs[seat_idx][cursor..synced_event_len].to_vec(),
-                )
-            };
-            let token = self.allocate_task(
-                ScheduledTaskKind::Ai,
+            if self.is_task_scheduled(
+                |k| k == ScheduledTaskKind::Ai(AiTaskPurpose::AiControlled),
                 prompt.seat,
                 prompt.id,
-                synced_event_len,
-            );
-            let step_seed = self.step_seed(prompt.id);
-            // Zero-cheating boundary: AI task receives ONLY the acting seat's projected `PlayerView`,
-            // its emit-time `ViewEvent`s, and an opaque `SeatDeterminizer` pinned to `prompt.seat`.
-            let view = project_view(&self.state, ViewerScope::Seat(prompt.seat));
-            let determinizer = SeatDeterminizer::from_state(&self.state, prompt.seat);
-            let budget = SearchBudget::TimeLimit(Duration::from_millis(u64::from(max_think_ms)));
-            Some(PlayingTask::Ai(Box::new(AiTaskSpec {
-                generation: self.generation,
-                task_token: token,
-                seat: prompt.seat,
-                prompt_id: prompt.id,
-                view: Box::new(view),
-                determinizer,
-                event_sync,
+            ) {
+                return None;
+            }
+            Some(PlayingTask::Ai(Box::new(self.allocate_ai_task_spec(
+                &prompt,
+                AiTaskPurpose::AiControlled,
                 preset,
-                budget,
+                max_think_ms,
                 min_delay_ms,
-                step_seed,
-            })))
+            ))))
         } else if let Some(duration) = human_timeout {
-            if self.is_task_scheduled(ScheduledTaskKind::Timeout, prompt.seat, prompt.id) {
+            if self.is_task_scheduled(
+                |k| {
+                    matches!(
+                        k,
+                        ScheduledTaskKind::Timeout
+                            | ScheduledTaskKind::Ai(AiTaskPurpose::TimeoutFallback)
+                    )
+                },
+                prompt.seat,
+                prompt.id,
+            ) {
                 return None;
             }
             let token = self.allocate_task(ScheduledTaskKind::Timeout, prompt.seat, prompt.id, 0);
             Some(PlayingTask::Timeout(TimeoutTaskSpec {
-                generation: self.generation,
-                task_token: token,
-                seat: prompt.seat,
-                prompt_id: prompt.id,
+                key: TaskKey {
+                    generation: self.generation,
+                    task_token: token,
+                    seat: prompt.seat,
+                    prompt_id: prompt.id,
+                },
                 duration,
             }))
         } else {
@@ -444,37 +436,30 @@ impl MatchSession {
         }
     }
 
-    /// Complete a scheduled AI task. Rejects stale/superseded tasks structurally via
-    /// `(generation, task_token, kind == Ai, seat, prompt_id)` and current AI control check.
+    /// Complete a scheduled AI task (`AiControlled` or offloaded `TimeoutFallback`).
+    /// Rejects stale/superseded tasks structurally via `verify_scheduled_task` and current
+    /// seat control ownership.
     pub fn complete_ai_action<F>(
         &mut self,
-        key: AiTaskKey,
+        key: TaskKey,
         candidate: Action,
         is_member_ai_managed: &F,
     ) -> Result<Option<MatchStepDelta>, String>
     where
         F: Fn(&MemberId) -> bool,
     {
-        if self.generation != key.generation || self.state.status != MatchStatus::Playing {
-            return Ok(None);
-        }
-        let Some(scheduled) = self.scheduled_task else {
-            return Ok(None);
-        };
-        if scheduled.token != key.task_token
-            || scheduled.kind != ScheduledTaskKind::Ai
-            || scheduled.seat != key.seat
-            || scheduled.prompt_id != key.prompt_id
-        {
-            return Ok(None);
-        }
-        if !self.is_seat_ai_controlled(key.seat, is_member_ai_managed) {
-            return Ok(None);
-        }
-        let Some(prompt) = current_prompt(&self.state) else {
+        let Some((scheduled, prompt)) =
+            self.verify_scheduled_task(key, |k| matches!(k, ScheduledTaskKind::Ai(_)))
+        else {
             return Ok(None);
         };
-        if prompt.id != key.prompt_id || prompt.seat != key.seat {
+        let is_ai_controlled = self.is_seat_ai_controlled(key.seat, is_member_ai_managed);
+        let control_matches = match scheduled.kind {
+            ScheduledTaskKind::Ai(AiTaskPurpose::AiControlled) => is_ai_controlled,
+            ScheduledTaskKind::Ai(AiTaskPurpose::TimeoutFallback) => !is_ai_controlled,
+            ScheduledTaskKind::Timeout => false,
+        };
+        if !control_matches {
             return Ok(None);
         }
 
@@ -493,48 +478,48 @@ impl MatchSession {
 
     /// Complete a scheduled human timeout timer. Rejects stale timers from before
     /// `SetAiManaged` / `ReclaimSeat` / prior steps via monotonic `task_token`.
+    ///
+    /// Applies `Action::Pass` or `Action::EndPlayPhase` immediately synchronously (zero AI
+    /// compute) when legal; otherwise emits `TimeoutOutcome::OffloadAi` so heavy AI fallback
+    /// executes off the room mutex on `spawn_blocking`.
     pub fn complete_timeout<F>(
         &mut self,
-        generation: u64,
-        task_token: u64,
-        seat: Seat,
-        prompt_id: PromptId,
+        key: TaskKey,
+        max_think_ms: u32,
         is_member_ai_managed: &F,
-    ) -> Result<Option<MatchStepDelta>, String>
+    ) -> Result<TimeoutOutcome, String>
     where
         F: Fn(&MemberId) -> bool,
     {
-        if self.generation != generation || self.state.status != MatchStatus::Playing {
-            return Ok(None);
-        }
-        let Some(scheduled) = self.scheduled_task else {
-            return Ok(None);
+        let Some((_, prompt)) =
+            self.verify_scheduled_task(key, |k| k == ScheduledTaskKind::Timeout)
+        else {
+            return Ok(TimeoutOutcome::Ignored);
         };
-        if scheduled.token != task_token
-            || scheduled.kind != ScheduledTaskKind::Timeout
-            || scheduled.seat != seat
-            || scheduled.prompt_id != prompt_id
-        {
-            return Ok(None);
-        }
-        if self.is_seat_ai_controlled(seat, is_member_ai_managed) {
-            return Ok(None);
-        }
-        let Some(prompt) = current_prompt(&self.state) else {
-            return Ok(None);
-        };
-        if prompt.id != prompt_id || prompt.seat != seat {
-            return Ok(None);
+        if self.is_seat_ai_controlled(key.seat, is_member_ai_managed) {
+            return Ok(TimeoutOutcome::Ignored);
         }
 
-        let action = self.choose_timeout_fallback_action(&prompt);
-        let before_offsets = self.event_offsets();
-        let finished = self.apply_validated_step(seat, prompt_id, action)?;
-        let persist_replay = finished.and_then(|res| self.take_finished_replay(res));
-        Ok(Some(MatchStepDelta::from_offsets(
-            before_offsets,
-            persist_replay,
-        )))
+        for safe in [Action::Pass, Action::EndPlayPhase] {
+            if validate_action(&self.state, &prompt, &safe).is_ok() {
+                let before_offsets = self.event_offsets();
+                let finished = self.apply_validated_step(key.seat, key.prompt_id, safe)?;
+                let persist_replay = finished.and_then(|res| self.take_finished_replay(res));
+                return Ok(TimeoutOutcome::Applied(MatchStepDelta::from_offsets(
+                    before_offsets,
+                    persist_replay,
+                )));
+            }
+        }
+
+        let spec = self.allocate_ai_task_spec(
+            &prompt,
+            AiTaskPurpose::TimeoutFallback,
+            AiPreset::Fast,
+            max_think_ms,
+            0,
+        );
+        Ok(TimeoutOutcome::OffloadAi(Box::new(spec)))
     }
 
     /// Build a strictly viewer-scoped `ServerMessage::GameFrame` for one human member using
@@ -647,9 +632,86 @@ impl MatchSession {
         }
     }
 
-    fn is_task_scheduled(&self, kind: ScheduledTaskKind, seat: Seat, prompt_id: PromptId) -> bool {
+    fn is_task_scheduled(
+        &self,
+        kind_matches: impl FnOnce(ScheduledTaskKind) -> bool,
+        seat: Seat,
+        prompt_id: PromptId,
+    ) -> bool {
         self.scheduled_task
-            .is_some_and(|t| t.kind == kind && t.seat == seat && t.prompt_id == prompt_id)
+            .is_some_and(|t| kind_matches(t.kind) && t.seat == seat && t.prompt_id == prompt_id)
+    }
+
+    /// Structural staleness guard shared by `complete_ai_action` and `complete_timeout`.
+    fn verify_scheduled_task(
+        &self,
+        key: TaskKey,
+        kind_matches: impl FnOnce(ScheduledTaskKind) -> bool,
+    ) -> Option<(ScheduledTask, Prompt)> {
+        if self.generation != key.generation || self.state.status != MatchStatus::Playing {
+            return None;
+        }
+        let scheduled = self.scheduled_task?;
+        if scheduled.token != key.task_token
+            || !kind_matches(scheduled.kind)
+            || scheduled.seat != key.seat
+            || scheduled.prompt_id != key.prompt_id
+        {
+            return None;
+        }
+        let prompt = current_prompt(&self.state)?;
+        if prompt.id != key.prompt_id || prompt.seat != key.seat {
+            return None;
+        }
+        Some((scheduled, prompt))
+    }
+
+    fn allocate_ai_task_spec(
+        &mut self,
+        prompt: &Prompt,
+        purpose: AiTaskPurpose,
+        preset: AiPreset,
+        max_think_ms: u32,
+        min_delay_ms: u32,
+    ) -> AiTaskSpec {
+        let seat_idx = prompt.seat.index();
+        let synced_event_len = self.seat_event_logs[seat_idx].len();
+        let event_sync = if self.ai_needs_rebuild[seat_idx] {
+            AiEventSync::Rebuild(self.seat_event_logs[seat_idx].clone())
+        } else {
+            let cursor = self.ai_event_cursors[seat_idx].min(synced_event_len);
+            AiEventSync::Incremental(
+                self.seat_event_logs[seat_idx][cursor..synced_event_len].to_vec(),
+            )
+        };
+        let token = self.allocate_task(
+            ScheduledTaskKind::Ai(purpose),
+            prompt.seat,
+            prompt.id,
+            synced_event_len,
+        );
+        let step_seed = self.step_seed(prompt.id);
+        // Zero-cheating boundary: AI task receives ONLY the acting seat's projected `PlayerView`,
+        // its emit-time `ViewEvent`s, and an opaque `SeatDeterminizer` pinned to `prompt.seat`.
+        let view = project_view(&self.state, ViewerScope::Seat(prompt.seat));
+        let determinizer = SeatDeterminizer::from_state(&self.state, prompt.seat);
+        let budget = SearchBudget::TimeLimit(Duration::from_millis(u64::from(max_think_ms)));
+        AiTaskSpec {
+            key: TaskKey {
+                generation: self.generation,
+                task_token: token,
+                seat: prompt.seat,
+                prompt_id: prompt.id,
+            },
+            purpose,
+            view: Box::new(view),
+            determinizer,
+            event_sync,
+            preset,
+            budget,
+            min_delay_ms,
+            step_seed,
+        }
     }
 
     fn allocate_task(
@@ -942,27 +1004,6 @@ impl MatchSession {
         }
     }
 
-    /// Choose a safe legal fallback action when a human player's optional turn timer expires.
-    /// Prefers `Action::Pass` or `Action::EndPlayPhase`, falling back to fast Heuristic AI.
-    fn choose_timeout_fallback_action(&self, prompt: &Prompt) -> Action {
-        for safe in [Action::Pass, Action::EndPlayPhase] {
-            if validate_action(&self.state, prompt, &safe).is_ok() {
-                return safe;
-            }
-        }
-        let view = project_view(&self.state, ViewerScope::Seat(prompt.seat));
-        let determinizer = SeatDeterminizer::from_state(&self.state, prompt.seat);
-        let mut ai = AiSeat::new(prompt.seat, AiPreset::Fast);
-        ai.rebuild_from_history(self.seat_event_log(prompt.seat));
-        let candidate = ai.decide(
-            &view,
-            Some(determinizer),
-            SearchBudget::default_for_preset(AiPreset::Fast),
-            self.step_seed(prompt.id),
-        );
-        self.resolve_valid_action(prompt, candidate)
-    }
-
     /// Finalize `ReplayRecorder` into a pure `ReplayPersistTask` without performing any disk I/O.
     fn take_finished_replay(&mut self, result: MatchResult) -> Option<ReplayPersistTask> {
         let recorder = self.recorder.take()?;
@@ -989,8 +1030,8 @@ mod tests {
     use super::*;
 
     fn drive_ai_spec(ai_seats: &mut [Option<AiSeat>; 8], spec: &AiTaskSpec) -> Action {
-        let ai =
-            ai_seats[spec.seat.index()].get_or_insert_with(|| AiSeat::new(spec.seat, spec.preset));
+        let ai = ai_seats[spec.key.seat.index()]
+            .get_or_insert_with(|| AiSeat::new(spec.key.seat, spec.preset));
         ai.set_preset(spec.preset);
         match &spec.event_sync {
             AiEventSync::Rebuild(history) => ai.rebuild_from_history(history),
@@ -1084,7 +1125,7 @@ mod tests {
             };
             let candidate = drive_ai_spec(&mut ai_seats, &spec);
             let mut step_delta = session
-                .complete_ai_action(spec.key(), candidate, &all_ai)
+                .complete_ai_action(spec.key, candidate, &all_ai)
                 .expect("complete ai step")
                 .expect("task token matched");
 
@@ -1197,7 +1238,7 @@ mod tests {
             };
             let cand = drive_ai_spec(&mut ai_seats, &spec);
             let mut delta = session
-                .complete_ai_action(spec.key(), cand, &all_ai)
+                .complete_ai_action(spec.key, cand, &all_ai)
                 .expect("ai step")
                 .expect("matched token");
             if let Some(t) = delta.take_persist_replay() {
@@ -1289,11 +1330,11 @@ mod tests {
                 PlayingTask::Ai(spec) => {
                     let cand = drive_ai_spec(&mut ai_seats, &spec);
                     session
-                        .complete_ai_action(spec.key(), cand, &no_ai)
+                        .complete_ai_action(spec.key, cand, &no_ai)
                         .expect("ai step");
                 }
                 PlayingTask::Timeout(spec) => {
-                    assert_eq!(spec.seat, m1_seat);
+                    assert_eq!(spec.key.seat, m1_seat);
                     break spec;
                 }
             }
@@ -1315,7 +1356,7 @@ mod tests {
         else {
             panic!("expected PlayingTask::Ai");
         };
-        assert!(ai_spec.task_token > timeout_1.task_token);
+        assert!(ai_spec.key.task_token > timeout_1.key.task_token);
 
         // Human reclaims seat before AI finishes -> schedules a NEW timeout with an even higher token!
         session.on_member_reclaimed(&m1);
@@ -1331,43 +1372,31 @@ mod tests {
         else {
             panic!("expected PlayingTask::Timeout");
         };
-        assert!(timeout_2.task_token > ai_spec.task_token);
-        assert_eq!(timeout_2.prompt_id, timeout_1.prompt_id);
+        assert!(timeout_2.key.task_token > ai_spec.key.task_token);
+        assert_eq!(timeout_2.key.prompt_id, timeout_1.key.prompt_id);
 
-        // Stale timeout_1 fires -> MUST be rejected (Ok(None)) and NOT advance the prompt!
+        // Stale timeout_1 fires -> MUST be rejected (Ignored) and NOT advance the prompt!
         let stale_timeout_res = session
-            .complete_timeout(
-                timeout_1.generation,
-                timeout_1.task_token,
-                timeout_1.seat,
-                timeout_1.prompt_id,
-                &no_ai,
-            )
+            .complete_timeout(timeout_1.key, 2000, &no_ai)
             .expect("stale timeout must not error");
         assert!(
-            stale_timeout_res.is_none(),
+            matches!(stale_timeout_res, TimeoutOutcome::Ignored),
             "stale timeout from before SetAiManaged+ReclaimSeat must be ignored"
         );
 
         // Stale AI task completes -> MUST also be rejected!
         let stale_ai_res = session
-            .complete_ai_action(ai_spec.key(), Action::Pass, &no_ai)
+            .complete_ai_action(ai_spec.key, Action::Pass, &no_ai)
             .expect("stale AI must not error");
         assert!(stale_ai_res.is_none(), "stale AI task must be ignored");
 
         // Fresh timeout_2 fires -> MUST succeed and advance the prompt!
         let valid_timeout_res = session
-            .complete_timeout(
-                timeout_2.generation,
-                timeout_2.task_token,
-                timeout_2.seat,
-                timeout_2.prompt_id,
-                &no_ai,
-            )
+            .complete_timeout(timeout_2.key, 2000, &no_ai)
             .expect("fresh timeout must succeed");
         assert!(
-            valid_timeout_res.is_some(),
-            "fresh timeout_2 must execute fallback"
+            matches!(valid_timeout_res, TimeoutOutcome::Applied(_)),
+            "fresh timeout_2 must execute safe synchronous fallback"
         );
     }
 }

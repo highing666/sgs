@@ -8,7 +8,7 @@ use sgs_core::SEAT_COUNT;
 use tokio::sync::mpsc;
 use tracing::{debug, error};
 
-use crate::match_session::{AiEventSync, AiTaskSpec, persist_replay_to_disk};
+use crate::match_session::{AiEventSync, AiTaskSpec, TaskKey, persist_replay_to_disk};
 use crate::protocol::{Action, PromptId, RoomControl, ServerMessage};
 use crate::room_core::{RoomCore, RoomCoreConfig, RoomEffect};
 
@@ -139,12 +139,9 @@ impl RoomHub {
                     let hub = self.clone();
                     let ai_seats = Arc::clone(&self.ai_seats);
                     tokio::spawn(async move {
-                        let key = spec.key();
                         let AiTaskSpec {
-                            generation,
-                            task_token,
-                            seat,
-                            prompt_id,
+                            key,
+                            purpose,
                             view,
                             determinizer,
                             event_sync,
@@ -153,11 +150,18 @@ impl RoomHub {
                             min_delay_ms,
                             step_seed,
                         } = *spec;
+                        let TaskKey {
+                            generation,
+                            task_token,
+                            seat,
+                            prompt_id,
+                        } = key;
                         debug!(
                             generation,
                             task_token,
                             seat = ?seat,
                             prompt_id = ?prompt_id,
+                            purpose = ?purpose,
                             preset = ?preset,
                             budget = ?budget,
                             "running off-mutex stateful AiSeat decision task"
@@ -228,7 +232,7 @@ impl RoomHub {
                         tokio::time::sleep(spec.duration).await;
                         let next_effects = {
                             let mut core = hub.core.lock().expect("room core mutex poisoned");
-                            core.on_timeout(&spec)
+                            core.on_timeout(spec.key)
                         };
                         hub.execute_effects(next_effects);
                     });

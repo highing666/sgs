@@ -5,6 +5,7 @@ import type {
   DraftingPublicState,
   MatchResult,
   PlayerView,
+  PromptId,
   Seat,
   SkillId,
   ViewEvent,
@@ -55,7 +56,7 @@ interface TableStoreState {
     drafting: DraftingPublicState | null,
   ) => void;
   setReplayReady: (info: ReplayReadyInfo) => void;
-  setActionError: (reason: string) => void;
+  setActionError: (promptId: PromptId | null, reason: string) => void;
   clearActionError: () => void;
   toggleCard: (cardId: CardId) => void;
   toggleTarget: (seat: Seat) => void;
@@ -127,14 +128,10 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
 
   setReplayReady: (info) => set({ replayReady: info }),
 
-  setActionError: (reason) => {
-    const { view, promptSession } = get();
+  setActionError: (promptId, reason) => {
+    const { promptSession } = get();
     set({
-      promptSession: applyActionRejected(
-        promptSession,
-        view?.my_prompt?.id ?? null,
-        reason,
-      ),
+      promptSession: applyActionRejected(promptSession, promptId, reason),
     });
   },
 

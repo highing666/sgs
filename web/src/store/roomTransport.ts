@@ -2,6 +2,7 @@ import type {
   DraftingPublicState,
   HealthResponse,
   PlayerView,
+  PromptId,
   ViewEvent,
 } from "../generated/protocol";
 import type { ReplayReadyInfo } from "./useTableStore";
@@ -44,7 +45,7 @@ export interface TableIngressSink {
     drafting: DraftingPublicState | null,
   ) => void;
   setReplayReady: (info: ReplayReadyInfo) => void;
-  setActionError: (reason: string) => void;
+  setActionError: (promptId: PromptId | null, reason: string) => void;
   clearActionError: () => void;
   resetTable: () => void;
 }

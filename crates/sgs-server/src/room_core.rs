@@ -8,8 +8,8 @@ use rand_core::{RngCore, SeedableRng};
 use tracing::error;
 
 use crate::match_session::{
-    AiTaskKey, AiTaskSpec, MatchSession, MatchStepDelta, PlayingTask, ReplayPersistTask,
-    ReplayReadyInfo, TimeoutTaskSpec,
+    AiTaskSpec, MatchSession, MatchStepDelta, PlayingTask, ReplayPersistTask, ReplayReadyInfo,
+    TaskKey, TimeoutOutcome, TimeoutTaskSpec,
 };
 use crate::protocol::{
     Action, ErrorCode, MAX_HUMAN_MEMBERS, MemberId, PromptId, RoomControl, RoomId, RoomMemberView,
@@ -1036,7 +1036,7 @@ impl RoomCore {
         effects
     }
 
-    pub fn on_ai_action_completed(&mut self, key: AiTaskKey, candidate: Action) -> Vec<RoomEffect> {
+    pub fn on_ai_action_completed(&mut self, key: TaskKey, candidate: Action) -> Vec<RoomEffect> {
         let mut effects = Vec::new();
         let room_id = self.default_room_id.clone();
         let timing = self.timing;
@@ -1066,7 +1066,7 @@ impl RoomCore {
         effects
     }
 
-    pub fn on_timeout(&mut self, spec: &TimeoutTaskSpec) -> Vec<RoomEffect> {
+    pub fn on_timeout(&mut self, key: TaskKey) -> Vec<RoomEffect> {
         let mut effects = Vec::new();
         let room_id = self.default_room_id.clone();
         let timing = self.timing;
@@ -1078,23 +1078,21 @@ impl RoomCore {
             return effects;
         }
 
+        let max_think_ms = room.settings.ai_max_think_ms;
         let ai_managed = room.ai_managed_map();
         let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
         let Some(session) = room.active_match.as_mut() else {
             return effects;
         };
 
-        match session.complete_timeout(
-            spec.generation,
-            spec.task_token,
-            spec.seat,
-            spec.prompt_id,
-            &is_ai_managed,
-        ) {
-            Ok(Some(delta)) => {
+        match session.complete_timeout(key, max_think_ms, &is_ai_managed) {
+            Ok(TimeoutOutcome::Applied(delta)) => {
                 sync_room_phase_and_emit(room, delta, false, timing, &mut effects);
             }
-            Ok(None) => {}
+            Ok(TimeoutOutcome::OffloadAi(spec)) => {
+                effects.push(RoomEffect::ScheduleAi(spec));
+            }
+            Ok(TimeoutOutcome::Ignored) => {}
             Err(err) => {
                 error!(error = %err, "human timeout fallback failed unexpectedly");
             }
@@ -1279,7 +1277,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::match_session::AiEventSync;
+    use crate::match_session::{AiEventSync, AiTaskPurpose};
     use crate::protocol::{AiPreset, DraftingPublicState};
 
     fn test_config(fixed_seed: Option<u64>) -> RoomCoreConfig {
@@ -1441,10 +1439,10 @@ mod tests {
         fn decide_ai_spec(&mut self, spec: &AiTaskSpec) -> Action {
             let slots = self
                 .ai_seats
-                .entry(spec.generation)
+                .entry(spec.key.generation)
                 .or_insert_with(|| std::array::from_fn(|_| None));
-            let ai =
-                slots[spec.seat.index()].get_or_insert_with(|| AiSeat::new(spec.seat, spec.preset));
+            let ai = slots[spec.key.seat.index()]
+                .get_or_insert_with(|| AiSeat::new(spec.key.seat, spec.preset));
             ai.set_preset(spec.preset);
             match &spec.event_sync {
                 AiEventSync::Rebuild(history) => ai.rebuild_from_history(history),
@@ -1467,7 +1465,7 @@ mod tests {
             while let Some(spec) = self.pending_ai.pop() {
                 assert!(steps < max_steps, "AI loop exceeded {max_steps} steps");
                 let candidate = self.decide_ai_spec(&spec);
-                let effects = core.on_ai_action_completed(spec.key(), candidate);
+                let effects = core.on_ai_action_completed(spec.key, candidate);
                 self.ingest(effects);
                 steps += 1;
             }
@@ -2171,7 +2169,7 @@ mod tests {
         );
 
         // Timeout fires -> safe fallback advances frame_seq.
-        let eff = core.on_timeout(&timeout_spec);
+        let eff = core.on_timeout(timeout_spec.key);
         h.ingest(eff);
         assert!(h.last_view(active_conn).unwrap().frame_seq > frame_seq_before);
     }
@@ -2222,7 +2220,7 @@ mod tests {
             .pending_ai
             .pop()
             .expect("SetAiManaged(true) emits ScheduleAi");
-        assert!(stale_ai.task_token > timeout_t1.task_token);
+        assert!(stale_ai.key.task_token > timeout_t1.key.task_token);
 
         // Before AI completes, human reclaims seat -> schedules NEW Timeout T2 with higher token.
         let eff = core.handle_room_control(c1, true, RoomControl::ReclaimSeat);
@@ -2231,11 +2229,11 @@ mod tests {
             .pending_timeouts
             .pop()
             .expect("ReclaimSeat emits fresh timeout T2");
-        assert!(timeout_t2.task_token > stale_ai.task_token);
-        assert_eq!(timeout_t2.prompt_id, timeout_t1.prompt_id);
+        assert!(timeout_t2.key.task_token > stale_ai.key.task_token);
+        assert_eq!(timeout_t2.key.prompt_id, timeout_t1.key.prompt_id);
 
         // Stale Timeout T1 arrives -> MUST be ignored!
-        let stale_t1_eff = core.on_timeout(&timeout_t1);
+        let stale_t1_eff = core.on_timeout(timeout_t1.key);
         assert!(
             stale_t1_eff.is_empty(),
             "stale timeout T1 must never auto-pass reclaimed turn"
@@ -2243,12 +2241,12 @@ mod tests {
         assert_eq!(h.last_view(c1).unwrap().frame_seq, frame_seq_before);
 
         // Stale AI task completes -> MUST also be ignored!
-        let stale_ai_eff = core.on_ai_action_completed(stale_ai.key(), Action::Pass);
+        let stale_ai_eff = core.on_ai_action_completed(stale_ai.key, Action::Pass);
         assert!(stale_ai_eff.is_empty(), "stale AI task must be ignored");
         assert_eq!(h.last_view(c1).unwrap().frame_seq, frame_seq_before);
 
         // Fresh Timeout T2 arrives -> executes cleanly and advances frame_seq!
-        let valid_eff = core.on_timeout(&timeout_t2);
+        let valid_eff = core.on_timeout(timeout_t2.key);
         assert!(!valid_eff.is_empty());
         h.ingest(valid_eff);
         assert!(h.last_view(c1).unwrap().frame_seq > frame_seq_before);
@@ -2312,7 +2310,7 @@ mod tests {
             .pop()
             .expect("takeover schedules AI immediately");
         let cand = h.decide_ai_spec(&ai_spec);
-        let eff = core.on_ai_action_completed(ai_spec.key(), cand);
+        let eff = core.on_ai_action_completed(ai_spec.key, cand);
         h.ingest(eff);
         assert!(h.last_view(c1).unwrap().frame_seq > seq_before);
 
@@ -2356,7 +2354,7 @@ mod tests {
 
         if let Some(spec) = stale_pre_abort_ai {
             assert!(
-                core.on_ai_action_completed(spec.key(), Action::Pass)
+                core.on_ai_action_completed(spec.key, Action::Pass)
                     .is_empty()
             );
         }
@@ -2648,16 +2646,16 @@ mod tests {
                 spec.budget,
                 SearchBudget::TimeLimit(Duration::from_millis(4250))
             );
-            assert_eq!(spec.determinizer.viewer_seat(), spec.seat);
+            assert_eq!(spec.determinizer.viewer_seat(), spec.key.seat);
 
-            let idx = spec.seat.index();
-            let ai = seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.seat, spec.preset));
+            let idx = spec.key.seat.index();
+            let ai = seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.key.seat, spec.preset));
             match &spec.event_sync {
                 AiEventSync::Rebuild(history) => {
                     assert!(
                         !seat_saw_rebuild[idx],
                         "pure AI seat {:?} must only Rebuild on its first turn",
-                        spec.seat
+                        spec.key.seat
                     );
                     assert!(
                         !history.is_empty(),
@@ -2670,7 +2668,7 @@ mod tests {
                     assert!(
                         seat_saw_rebuild[idx],
                         "seat {:?} must Rebuild before receiving Incremental events",
-                        spec.seat
+                        spec.key.seat
                     );
                     for ev in delta {
                         ai.observe(ev);
@@ -2683,7 +2681,7 @@ mod tests {
                 spec.budget,
                 spec.step_seed,
             );
-            let eff = core.on_ai_action_completed(spec.key(), cand);
+            let eff = core.on_ai_action_completed(spec.key, cand);
             h.ingest(eff);
         }
 
@@ -2707,7 +2705,7 @@ mod tests {
             .pending_ai
             .pop()
             .expect("SetAiManaged(true) must immediately schedule AI task");
-        assert_eq!(takeover_spec.seat, m1_seat);
+        assert_eq!(takeover_spec.key.seat, m1_seat);
         assert_eq!(takeover_spec.preset, AiPreset::Master);
         assert_eq!(
             takeover_spec.budget,
@@ -2754,7 +2752,7 @@ mod tests {
             takeover_spec.budget,
             takeover_spec.step_seed,
         );
-        let eff = core.on_ai_action_completed(takeover_spec.key(), cand);
+        let eff = core.on_ai_action_completed(takeover_spec.key, cand);
         h.ingest(eff);
 
         // Advance until m1_seat gets a SECOND AI turn while still AI-managed -> MUST be Incremental!
@@ -2763,7 +2761,7 @@ mod tests {
             let Some(spec) = h.pending_ai.pop() else {
                 break;
             };
-            if spec.seat == m1_seat {
+            if spec.key.seat == m1_seat {
                 match &spec.event_sync {
                     AiEventSync::Incremental(delta) => {
                         for ev in delta {
@@ -2781,7 +2779,7 @@ mod tests {
                             spec.budget,
                             spec.step_seed,
                         );
-                        let eff = core.on_ai_action_completed(spec.key(), cand);
+                        let eff = core.on_ai_action_completed(spec.key, cand);
                         h.ingest(eff);
                         break;
                     }
@@ -2792,8 +2790,9 @@ mod tests {
                     }
                 }
             } else {
-                let idx = spec.seat.index();
-                let ai = seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.seat, spec.preset));
+                let idx = spec.key.seat.index();
+                let ai =
+                    seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.key.seat, spec.preset));
                 match &spec.event_sync {
                     AiEventSync::Rebuild(hist) => ai.rebuild_from_history(hist),
                     AiEventSync::Incremental(delta) => {
@@ -2808,7 +2807,7 @@ mod tests {
                     spec.budget,
                     spec.step_seed,
                 );
-                let eff = core.on_ai_action_completed(spec.key(), cand);
+                let eff = core.on_ai_action_completed(spec.key, cand);
                 h.ingest(eff);
             }
         }
@@ -2836,7 +2835,7 @@ mod tests {
             let Some(spec) = h.pending_ai.pop() else {
                 break;
             };
-            if spec.seat == m1_seat {
+            if spec.key.seat == m1_seat {
                 match &spec.event_sync {
                     AiEventSync::Rebuild(hist) => {
                         assert!(
@@ -2858,8 +2857,9 @@ mod tests {
                     }
                 }
             } else {
-                let idx = spec.seat.index();
-                let ai = seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.seat, spec.preset));
+                let idx = spec.key.seat.index();
+                let ai =
+                    seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.key.seat, spec.preset));
                 match &spec.event_sync {
                     AiEventSync::Rebuild(hist) => ai.rebuild_from_history(hist),
                     AiEventSync::Incremental(delta) => {
@@ -2874,7 +2874,7 @@ mod tests {
                     spec.budget,
                     spec.step_seed,
                 );
-                let eff = core.on_ai_action_completed(spec.key(), cand);
+                let eff = core.on_ai_action_completed(spec.key, cand);
                 h.ingest(eff);
             }
         }
@@ -2882,5 +2882,240 @@ mod tests {
             saw_second_rebuild || h.rooms[&c1].phase == RoomPhase::Finished,
             "m1_seat must Rebuild after ReclaimSeat + SetAiManaged(true) unless match ended first"
         );
+    }
+
+    fn advance_human_to_discard_phase(
+        core: &mut RoomCore,
+        h: &mut TestHarness,
+        conn: u64,
+    ) -> (TimeoutTaskSpec, PromptId, Vec<sgs_core::CardId>, u8) {
+        for _ in 0..200 {
+            h.pump_ai(core, 500);
+            let Some(view) = h.last_view(conn).cloned() else {
+                panic!("missing view for human conn");
+            };
+            let Some(prompt) = view.my_prompt else {
+                panic!("expected active human prompt after pumping AI");
+            };
+            let timeout = h
+                .pending_timeouts
+                .pop()
+                .expect("human prompt must emit ScheduleTimeout");
+            match prompt.kind {
+                PromptKind::SelectCards {
+                    reason: sgs_core::SelectCardsReason::DiscardPhase,
+                    allow_pass: false,
+                    min_count,
+                    selectable_cards,
+                    ..
+                } => {
+                    return (timeout, prompt.id, selectable_cards, min_count);
+                }
+                PromptKind::PlayPhase { .. } => {
+                    // Ending PlayPhase immediately after drawing 2 cards triggers mandatory DiscardPhase.
+                    let eff = core.submit_action(conn, prompt.id, Action::EndPlayPhase);
+                    h.ingest(eff);
+                }
+                _ => {
+                    let eff = core.on_timeout(timeout.key);
+                    h.ingest(eff);
+                    h.pump_ai(core, 50);
+                }
+            }
+        }
+        panic!("human never reached mandatory DiscardPhase");
+    }
+
+    #[test]
+    fn non_passable_human_timeout_offloads_ai_fallback_and_rejects_stale_if_human_acts_first() {
+        // Sub-case A: DiscardPhase timeout offloads AI via ScheduleAi and completes for human seat.
+        let mut cfg = test_config(Some(2026_0530));
+        cfg.human_turn_timeout_override = Some(Duration::from_millis(500));
+        let mut core = RoomCore::new_deterministic(cfg.clone(), 55);
+        let mut h = TestHarness::default();
+
+        let (c1, _, _, _) = join_new(&mut core, "超时测试甲");
+        let eff = core.handle_room_control(
+            c1,
+            true,
+            RoomControl::UpdateSettings {
+                settings: RoomSettings {
+                    human_turn_timeout_secs: Some(15),
+                    ..Default::default()
+                },
+            },
+        );
+        h.ingest(eff);
+        let eff = core.handle_room_control(c1, true, RoomControl::StartMatch);
+        h.ingest(eff);
+        complete_human_draft(&mut core, &mut h, &[c1]);
+
+        let (discard_timeout, discard_pid, _selectable, _min_count) =
+            advance_human_to_discard_phase(&mut core, &mut h, c1);
+        let seq_before = h.last_view(c1).unwrap().frame_seq;
+        assert!(h.pending_ai.is_empty());
+
+        // Firing timeout on non-passable DiscardPhase MUST NOT advance state synchronously;
+        // it must emit RoomEffect::ScheduleAi instead!
+        let timeout_eff = core.on_timeout(discard_timeout.key);
+        assert!(
+            timeout_eff.iter().all(|e| !matches!(
+                e,
+                RoomEffect::Send {
+                    msg: ServerMessage::GameFrame { .. },
+                    ..
+                }
+            )),
+            "non-passable timeout must offload AI off mutex rather than emitting GameFrame synchronously"
+        );
+        h.ingest(timeout_eff);
+        assert_eq!(h.last_view(c1).unwrap().frame_seq, seq_before);
+
+        let fallback_ai = h
+            .pending_ai
+            .pop()
+            .expect("non-passable DiscardPhase timeout must emit RoomEffect::ScheduleAi");
+        assert_eq!(fallback_ai.purpose, AiTaskPurpose::TimeoutFallback);
+        assert_eq!(fallback_ai.preset, AiPreset::Fast);
+        assert_eq!(fallback_ai.min_delay_ms, 0);
+        assert!(fallback_ai.key.task_token > discard_timeout.key.task_token);
+        assert_eq!(fallback_ai.key.seat, discard_timeout.key.seat);
+        assert_eq!(fallback_ai.key.prompt_id, discard_pid);
+        assert_eq!(
+            fallback_ai.determinizer.viewer_seat(),
+            discard_timeout.key.seat
+        );
+
+        // Duplicate firing of the expired timeout must now be ignored.
+        assert!(core.on_timeout(discard_timeout.key).is_empty());
+
+        // Completing the offloaded TimeoutFallback AI advances the human-controlled seat cleanly!
+        let cand = h.decide_ai_spec(&fallback_ai);
+        let done_eff = core.on_ai_action_completed(fallback_ai.key, cand);
+        assert!(!done_eff.is_empty());
+        h.ingest(done_eff);
+        assert!(
+            h.last_view(c1).unwrap().frame_seq > seq_before,
+            "offloaded TimeoutFallback AI must advance frame_seq for human seat"
+        );
+
+        // Sub-case B: Human submits valid discard BEFORE offloaded TimeoutFallback AI completes ->
+        // late TimeoutFallback AI completion MUST be rejected by task_token!
+        let mut core2 = RoomCore::new_deterministic(cfg.clone(), 56);
+        let mut h2 = TestHarness::default();
+
+        let (c2, _, _, _) = join_new(&mut core2, "超时测试乙");
+        let eff = core2.handle_room_control(
+            c2,
+            true,
+            RoomControl::UpdateSettings {
+                settings: RoomSettings {
+                    human_turn_timeout_secs: Some(15),
+                    ..Default::default()
+                },
+            },
+        );
+        h2.ingest(eff);
+        let eff = core2.handle_room_control(c2, true, RoomControl::StartMatch);
+        h2.ingest(eff);
+        complete_human_draft(&mut core2, &mut h2, &[c2]);
+
+        let (discard_timeout2, discard_pid2, selectable2, min_count2) =
+            advance_human_to_discard_phase(&mut core2, &mut h2, c2);
+        let seq_before2 = h2.last_view(c2).unwrap().frame_seq;
+
+        let timeout_eff2 = core2.on_timeout(discard_timeout2.key);
+        h2.ingest(timeout_eff2);
+        let stale_fallback_ai = h2
+            .pending_ai
+            .pop()
+            .expect("non-passable DiscardPhase timeout must emit ScheduleAi");
+        assert_eq!(stale_fallback_ai.purpose, AiTaskPurpose::TimeoutFallback);
+
+        // Human submits valid discard before the offloaded AI finishes!
+        let human_cards = selectable2[..usize::from(min_count2)].to_vec();
+        let human_eff = core2.submit_action(
+            c2,
+            discard_pid2,
+            Action::ConfirmCards { cards: human_cards },
+        );
+        h2.ingest(human_eff);
+        let seq_after_human = h2.last_view(c2).unwrap().frame_seq;
+        assert!(seq_after_human > seq_before2);
+
+        // Late TimeoutFallback AI result arrives -> MUST be structurally rejected!
+        let stale_cand = h2.decide_ai_spec(&stale_fallback_ai);
+        let late_eff = core2.on_ai_action_completed(stale_fallback_ai.key, stale_cand);
+        assert!(
+            late_eff.is_empty(),
+            "stale TimeoutFallback AI result must be rejected after human already acted"
+        );
+        assert_eq!(h2.last_view(c2).unwrap().frame_seq, seq_after_human);
+
+        // Sub-case C: Host switches SetAiManaged(true) while TimeoutFallback AI is in-flight ->
+        // TimeoutFallback is superseded by a higher-token AiControlled task and rejected!
+        let mut core3 = RoomCore::new_deterministic(cfg, 57);
+        let mut h3 = TestHarness::default();
+
+        let (c3, m3, _, _) = join_new(&mut core3, "超时测试丙");
+        let eff = core3.handle_room_control(
+            c3,
+            true,
+            RoomControl::UpdateSettings {
+                settings: RoomSettings {
+                    human_turn_timeout_secs: Some(15),
+                    ..Default::default()
+                },
+            },
+        );
+        h3.ingest(eff);
+        let eff = core3.handle_room_control(c3, true, RoomControl::StartMatch);
+        h3.ingest(eff);
+        complete_human_draft(&mut core3, &mut h3, &[c3]);
+
+        let (discard_timeout3, _, _, _) = advance_human_to_discard_phase(&mut core3, &mut h3, c3);
+        let seq_before3 = h3.last_view(c3).unwrap().frame_seq;
+
+        let eff = core3.on_timeout(discard_timeout3.key);
+        h3.ingest(eff);
+        let superseded_fallback = h3
+            .pending_ai
+            .pop()
+            .expect("DiscardPhase timeout must emit TimeoutFallback ScheduleAi");
+        assert_eq!(superseded_fallback.purpose, AiTaskPurpose::TimeoutFallback);
+
+        // Host enables AI management before TimeoutFallback finishes.
+        let eff = core3.handle_room_control(
+            c3,
+            true,
+            RoomControl::SetAiManaged {
+                member_id: m3,
+                enabled: true,
+            },
+        );
+        h3.ingest(eff);
+        let takeover_ai = h3
+            .pending_ai
+            .pop()
+            .expect("SetAiManaged(true) must schedule AiControlled task");
+        assert_eq!(takeover_ai.purpose, AiTaskPurpose::AiControlled);
+        assert!(takeover_ai.key.task_token > superseded_fallback.key.task_token);
+
+        // Stale TimeoutFallback completes -> rejected!
+        let stale_cand3 = h3.decide_ai_spec(&superseded_fallback);
+        assert!(
+            core3
+                .on_ai_action_completed(superseded_fallback.key, stale_cand3)
+                .is_empty(),
+            "stale TimeoutFallback AI must be rejected after SetAiManaged(true)"
+        );
+        assert_eq!(h3.last_view(c3).unwrap().frame_seq, seq_before3);
+
+        // Authoritative AiControlled task completes -> advances!
+        let takeover_cand = h3.decide_ai_spec(&takeover_ai);
+        let eff = core3.on_ai_action_completed(takeover_ai.key, takeover_cand);
+        assert!(!eff.is_empty());
+        h3.ingest(eff);
+        assert!(h3.last_view(c3).unwrap().frame_seq > seq_before3);
     }
 }

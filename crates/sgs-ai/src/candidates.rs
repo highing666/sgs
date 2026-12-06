@@ -60,3 +60,34 @@ pub fn generate_candidates(
         }
     }
 }
+
+/// Score, stably sort descending by heuristic priority, and truncate `candidates` to
+/// `max_candidates.max(1)`. When `preserve_fallback` is `Some(fallback)` and `cap > 1`,
+/// ensures `fallback` remains present in the returned Top-K set so `PolicyPrior` can still
+/// opt out even under tight candidate caps.
+pub(crate) fn trim_top_k_candidates(
+    candidates: Vec<Action>,
+    max_candidates: usize,
+    preserve_fallback: Option<Action>,
+    scorer: impl Fn(&Action) -> i32,
+) -> Vec<Action> {
+    let cap = max_candidates.max(1);
+    if candidates.len() <= cap {
+        return candidates;
+    }
+    let mut ranked: Vec<(i32, usize, Action)> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(idx, a)| (scorer(&a), idx, a))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut trimmed: Vec<Action> = ranked.into_iter().take(cap).map(|(_, _, a)| a).collect();
+    if let Some(fallback) = preserve_fallback
+        && cap > 1
+        && !trimmed.contains(&fallback)
+    {
+        trimmed.pop();
+        trimmed.push(fallback);
+    }
+    trimmed
+}

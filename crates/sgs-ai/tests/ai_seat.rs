@@ -823,3 +823,163 @@ fn equal_score_tie_breaking_hashes_action_identity_deterministically() {
         "Equal-score candidates must break ties using candidate action identity across seeds (got {distinct_choices:?})"
     );
 }
+
+#[test]
+fn skills_sealed_preserves_locked_skills_weimu_and_wushuang_while_sealing_non_locked_skills() {
+    // 1. Sealed Jia Xu (GeneralId(31)): Weimu is a Locked Skill (GLOSSARY.md + sgs-core::skill_meta),
+    //    so sealed Jia Xu remains immune to Black AOE tricks (SavageAssault) while Red AOE
+    //    (ArcheryAttack) still damages him. Verify AI scoring matches sgs-core truth.
+    //    Seat(0) is Lord, Seat(1) is sealed Jia Xu (1 HP), Seat(2) wears VineArmor (immune to AOE).
+    let mut runner = ScenarioBuilder::new(9140)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(0)) // Jie Cao Cao (Lord, acting seat)
+        .seat_general(Seat(1), GeneralId(31)) // Jia Xu (Weimu [Locked])
+        .seat_general(Seat(2), GeneralId(10)) // Jie Zhang Fei (wearing VineArmor)
+        .enable_all_general_skills()
+        .seat_skills_sealed(Seat(1))
+        .seat_hp(Seat(1), 1, 3)
+        .seat_equip(Seat(2), CardSpec::kind(CardKind::VineArmor))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::with_suit(CardKind::SavageAssault, Suit::Spade), // Black AOE -> skipped by Locked Weimu & VineArmor!
+                CardSpec::with_suit(CardKind::ArcheryAttack, Suit::Heart), // Red AOE -> hits sealed Jia Xu!
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _prompt = runner.expect_prompt(Seat(0));
+    let view = project_view(runner.state(), ViewerScope::Seat(Seat(0)));
+    let ctx = EvalContext::from_view(&view, AiPreset::Standard);
+    let hand = &runner.state().zones.hand(Seat(0));
+    let black_aoe = hand
+        .iter()
+        .copied()
+        .find(|&id| card_def(id).kind == CardKind::SavageAssault)
+        .unwrap();
+    let red_aoe = hand
+        .iter()
+        .copied()
+        .find(|&id| card_def(id).kind == CardKind::ArcheryAttack)
+        .unwrap();
+
+    let black_score = HeuristicPrior.score_action(
+        &ctx,
+        &view,
+        &Action::UseCard {
+            cards: vec![black_aoe],
+            targets: vec![],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let red_score = HeuristicPrior.score_action(
+        &ctx,
+        &view,
+        &Action::UseCard {
+            cards: vec![red_aoe],
+            targets: vec![],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    assert!(
+        black_score < 0,
+        "Black SavageAssault skips sealed Jia Xu (Locked Weimu) and only hurts ally; expected negative score, got {black_score}"
+    );
+    assert!(
+        red_score > black_score,
+        "Red ArcheryAttack hits sealed Jia Xu while Black SavageAssault does not (red={red_score}, black={black_score})"
+    );
+
+    // 2. Sealed Lv Bu (GeneralId(27)): Wushuang is also a Locked Skill, so Duel against sealed Lv Bu
+    //    with < 2 Slashes in hand must still be penalized by HeuristicPrior.
+    let mut lvbu_runner = ScenarioBuilder::new(9141)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(0))
+        .seat_general(Seat(1), GeneralId(27)) // Jie Lv Bu (Wushuang [Locked])
+        .enable_all_general_skills()
+        .seat_skills_sealed(Seat(1))
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Duel),
+                CardSpec::with_suit(CardKind::Slash, Suit::Spade),
+            ],
+        )
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _p = lvbu_runner.expect_prompt(Seat(0));
+    let lvbu_view = project_view(lvbu_runner.state(), ViewerScope::Seat(Seat(0)));
+    let lvbu_ctx = EvalContext::from_view(&lvbu_view, AiPreset::Standard);
+    let duel_card = lvbu_runner
+        .state()
+        .zones
+        .hand(Seat(0))
+        .iter()
+        .copied()
+        .find(|&id| card_def(id).kind == CardKind::Duel)
+        .unwrap();
+    let duel_score = HeuristicPrior.score_action(
+        &lvbu_ctx,
+        &lvbu_view,
+        &Action::UseCard {
+            cards: vec![duel_card],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    assert!(
+        duel_score < 0,
+        "Duel against sealed Lv Bu with only 1 Slash must still respect Locked Wushuang (got {duel_score})"
+    );
+
+    // 3. Sealed Sun Shangxiang (GeneralId(23)): Xiaoji is a NON-locked skill, so sealing suppresses
+    //    her equipment-replacement draw bonus (unsealed > 0, sealed < 0).
+    let build_ssx = |sealed: bool| {
+        let mut b = ScenarioBuilder::new(9142)
+            .seat_role(Seat(0), Role::Lord)
+            .seat_general(Seat(0), GeneralId(23)) // Sun Shangxiang (Xiaoji [non-locked])
+            .enable_all_general_skills()
+            .seat_equip(Seat(0), CardSpec::kind(CardKind::ZhugeCrossbow))
+            .seat_hand(Seat(0), &[CardSpec::kind(CardKind::ZhugeCrossbow)]);
+        if sealed {
+            b = b.seat_skills_sealed(Seat(0));
+        }
+        let mut r = b.start_at(Seat(0), Phase::Play).build();
+        let _ = r.expect_prompt(Seat(0));
+        let v = project_view(r.state(), ViewerScope::Seat(Seat(0)));
+        let c = EvalContext::from_view(&v, AiPreset::Standard);
+        let card = r.state().zones.hand(Seat(0))[0];
+        HeuristicPrior.score_action(
+            &c,
+            &v,
+            &Action::UseCard {
+                cards: vec![card],
+                targets: vec![],
+                as_card: None,
+                recast: false,
+                skill_id: None,
+            },
+        )
+    };
+    let unsealed_xiaoji = build_ssx(false);
+    let sealed_xiaoji = build_ssx(true);
+    assert!(
+        unsealed_xiaoji > 0 && sealed_xiaoji < 0,
+        "Non-locked Xiaoji must trigger equip-swap bonus only when unsealed (unsealed={unsealed_xiaoji}, sealed={sealed_xiaoji})"
+    );
+}

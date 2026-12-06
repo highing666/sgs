@@ -3,6 +3,7 @@ import type {
   ErrorCode,
   MemberId,
   PlayerView,
+  PromptId,
   RoomPublicState,
   ServerMessage,
   ViewEvent,
@@ -41,7 +42,7 @@ export type RoomEffect =
       drafting: DraftingPublicState | null;
     }
   | { type: "SetReplayReady"; info: ReplayReadyInfo }
-  | { type: "SetActionError"; reason: string };
+  | { type: "SetActionError"; promptId: PromptId | null; reason: string };
 
 export interface RoomTransition {
   state: RoomProtocolState;
@@ -193,7 +194,13 @@ export function applyServerMessage(
     case "ActionRejected":
       return {
         state,
-        effects: [{ type: "SetActionError", reason: msg.reason }],
+        effects: [
+          {
+            type: "SetActionError",
+            promptId: msg.prompt_id,
+            reason: msg.reason,
+          },
+        ],
       };
 
     case "Pong":

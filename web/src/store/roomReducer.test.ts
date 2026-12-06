@@ -271,7 +271,7 @@ describe("applyServerMessage", () => {
       reason: "目标不合法",
     });
     expect(ar.effects).toEqual([
-      { type: "SetActionError", reason: "目标不合法" },
+      { type: "SetActionError", promptId: 7, reason: "目标不合法" },
     ]);
 
     const pong: ServerMessage = { type: "Pong", seq: 3 };
