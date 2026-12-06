@@ -4,7 +4,7 @@ use rand_core::RngCore;
 
 use crate::deck::card_def;
 use crate::protocol::ViewerScope;
-use crate::rng::gen_range_u64;
+use crate::rng::{GameRng, gen_range_u64};
 use crate::state::{Frame, GameState, ShuStrategySkillState, SkillActionFrame, SkillActionState};
 use crate::types::{CardColor, CardId, CardKind, FixedVec, Role, SEAT_COUNT, Seat, Zone};
 use crate::visibility;
@@ -284,4 +284,57 @@ pub fn determinize(
     }
 
     out
+}
+
+/// Opaque, `Copy + Send + Sync` per-`Seat` determinizer handle constructed by trusted hosts
+/// (`sgs-server`, `sgs-sim`) and passed into `sgs-ai` (ADR-0002, ADR-0006).
+///
+/// Preserves compile-time zero-cheating isolation: exposes ZERO read access to the underlying
+/// truth `GameState` (including redacted `Debug`) — callers can only inspect the pinned viewer
+/// `Seat` and sample determinized `GameState` worlds consistent with `viewer`'s `PlayerView`.
+#[derive(Copy, Clone)]
+pub struct SeatDeterminizer {
+    state: GameState,
+    viewer: Seat,
+}
+
+impl core::fmt::Debug for SeatDeterminizer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SeatDeterminizer")
+            .field("viewer", &self.viewer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SeatDeterminizer {
+    /// Construct an opaque determinizer pinned to `viewer`'s information scope.
+    pub const fn from_state(state: &GameState, viewer: Seat) -> Self {
+        Self {
+            state: *state,
+            viewer,
+        }
+    }
+
+    /// Return the `Seat` whose `PlayerView` is preserved across every sampled world.
+    pub const fn viewer_seat(&self) -> Seat {
+        self.viewer
+    }
+
+    /// Sample a self-consistent determinized `GameState` from `viewer`'s perspective.
+    pub fn sample(
+        &self,
+        sampled_roles: [Role; SEAT_COUNT as usize],
+        neg_evidence: &HandNegEvidence,
+        rng: &mut GameRng,
+    ) -> GameState {
+        rng.with_rng(|sim_rng| {
+            determinize(
+                &self.state,
+                self.viewer,
+                sampled_roles,
+                neg_evidence,
+                sim_rng,
+            )
+        })
+    }
 }

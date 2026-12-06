@@ -4,12 +4,13 @@ use std::fmt;
 
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
-use sgs_ai::{AiPreset, choose_action};
+use sgs_ai::{AiPreset, AiSeat, SearchBudget};
 use sgs_core::{
     Action, ActionError, GENERAL_COUNT, GameState, GeneralId, InvariantError, LeakError,
     MatchConfig, MatchResult, NoopSink, Prompt, RecordingSink, Replay, ReplayError, ReplayRecorder,
-    SEAT_COUNT, StepOutcome, ViewerScope, apply_action, general_def, legal_actions, project_view,
-    step_until_decision, validate_action, verify_zero_leakage, verify_zero_leakage_with_events,
+    SEAT_COUNT, Seat, SeatDeterminizer, StepOutcome, ViewerScope, apply_action, general_def,
+    legal_actions, project_events, project_view, step_until_decision, validate_action,
+    verify_zero_leakage, verify_zero_leakage_with_events,
 };
 
 /// Default number of games run by the M2 32-general headless deep smoke gate.
@@ -48,7 +49,8 @@ pub enum SimPolicy {
     /// Uniform random legal action sampled from `sgs_core::legal_actions`.
     #[default]
     Random,
-    /// Zero-cheating `sgs_ai::choose_action` receiving ONLY the acting seat's `PlayerView`.
+    /// Eight zero-cheating stateful `sgs_ai::AiSeat` instances fed emit-time per-`Seat`
+    /// `ViewEvent`s, an opaque `SeatDeterminizer`, and `SearchBudget::FixedSimulations`.
     Heuristic(AiPreset),
 }
 
@@ -353,10 +355,10 @@ pub fn run_single_random_game(
 
 /// Run a single complete 8-player 32-general Junzheng match under `policy`.
 ///
-/// In `SimPolicy::Heuristic(preset)` mode, each decision feeds ONLY
-/// `project_view(&state, ViewerScope::Seat(prompt.seat))` into `sgs_ai::choose_action`
-/// (zero access to `&GameState`), and audits emitted `GameEvent`s via
-/// `verify_zero_leakage_with_events`.
+/// In `SimPolicy::Heuristic(preset)` mode, eight stateful `AiSeat` instances each receive ONLY
+/// their own `ViewerScope::Seat(seat)` emit-time `ViewEvent`s, `PlayerView`, opaque
+/// `SeatDeterminizer`, and wall-clock-independent `SearchBudget::FixedSimulations` (zero access
+/// to `&GameState`), and emitted `GameEvent`s are audited via `verify_zero_leakage_with_events`.
 ///
 /// On step 0 and on every decision step / immediately after every `apply_action`:
 /// - asserts `state.general_skills_enabled_mask == 0xFF` (all 32 generals active);
@@ -398,6 +400,12 @@ pub fn run_single_game(
     let mut action_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x9E37_79B9_7F4A_7C15);
     let mut noop_sink = NoopSink;
     let mut rec_sink = RecordingSink::new();
+    let mut ai_seats: Option<[AiSeat; SEAT_COUNT as usize]> = match policy {
+        SimPolicy::Random => None,
+        SimPolicy::Heuristic(preset) => {
+            Some(core::array::from_fn(|s| AiSeat::new(Seat(s as u8), preset)))
+        }
+    };
     let mut legal = Vec::with_capacity(64);
     let mut step = 0usize;
 
@@ -422,31 +430,40 @@ pub fn run_single_game(
                             .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
                     }
                     SimPolicy::Heuristic(_) => {
-                        verify_zero_leakage_with_events(&state, rec_sink.events())
-                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
-                        rec_sink.clear();
+                        audit_and_observe_events(
+                            &state,
+                            &mut rec_sink,
+                            ai_seats.as_mut().expect("heuristic ai_seats"),
+                            seed,
+                            step,
+                        )?;
                     }
                 }
 
-                let action = match policy {
-                    SimPolicy::Random => {
-                        legal_actions(&state, &prompt, &mut legal);
-                        if legal.is_empty() {
-                            return Err(SmokeError::EmptyLegalActions {
-                                seed,
-                                step,
-                                prompt: Box::new(prompt),
-                            });
+                let action =
+                    match policy {
+                        SimPolicy::Random => {
+                            legal_actions(&state, &prompt, &mut legal);
+                            if legal.is_empty() {
+                                return Err(SmokeError::EmptyLegalActions {
+                                    seed,
+                                    step,
+                                    prompt: Box::new(prompt),
+                                });
+                            }
+                            let idx = (action_rng.next_u64() as usize) % legal.len();
+                            legal[idx].clone()
                         }
-                        let idx = (action_rng.next_u64() as usize) % legal.len();
-                        legal[idx].clone()
-                    }
-                    SimPolicy::Heuristic(preset) => {
-                        let view = project_view(&state, ViewerScope::Seat(prompt.seat));
-                        let step_seed = action_rng.next_u64();
-                        choose_action(&view, preset, step_seed)
-                    }
-                };
+                        SimPolicy::Heuristic(preset) => {
+                            let view = project_view(&state, ViewerScope::Seat(prompt.seat));
+                            let determinizer = SeatDeterminizer::from_state(&state, prompt.seat);
+                            let budget =
+                                SearchBudget::FixedSimulations(preset.default_simulations());
+                            let step_seed = action_rng.next_u64();
+                            ai_seats.as_mut().expect("heuristic ai_seats")[prompt.seat.index()]
+                                .decide(&view, Some(determinizer), budget, step_seed)
+                        }
+                    };
 
                 validate_action(&state, &prompt, &action).map_err(|error| {
                     SmokeError::ValidationRejected {
@@ -480,9 +497,13 @@ pub fn run_single_game(
                             .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
                     }
                     SimPolicy::Heuristic(_) => {
-                        verify_zero_leakage_with_events(&state, rec_sink.events())
-                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
-                        rec_sink.clear();
+                        audit_and_observe_events(
+                            &state,
+                            &mut rec_sink,
+                            ai_seats.as_mut().expect("heuristic ai_seats"),
+                            seed,
+                            step,
+                        )?;
                     }
                 }
                 recorder.record_action(&prompt, &action, &state);
@@ -497,9 +518,13 @@ pub fn run_single_game(
                             .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
                     }
                     SimPolicy::Heuristic(_) => {
-                        verify_zero_leakage_with_events(&state, rec_sink.events())
-                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
-                        rec_sink.clear();
+                        audit_and_observe_events(
+                            &state,
+                            &mut rec_sink,
+                            ai_seats.as_mut().expect("heuristic ai_seats"),
+                            seed,
+                            step,
+                        )?;
                     }
                 }
                 break result;
@@ -539,6 +564,32 @@ pub fn run_single_game(
         replay_bytes,
         generals,
     })
+}
+
+fn audit_and_observe_events(
+    state: &GameState,
+    rec_sink: &mut RecordingSink,
+    ai_seats: &mut [AiSeat; SEAT_COUNT as usize],
+    seed: u64,
+    step: usize,
+) -> Result<(), SmokeError> {
+    let raw = rec_sink.events();
+    verify_zero_leakage_with_events(state, raw).map_err(|error| SmokeError::LeakageViolation {
+        seed,
+        step,
+        error,
+    })?;
+    if !raw.is_empty() {
+        for s in 0..SEAT_COUNT {
+            let projected = project_events(state, ViewerScope::Seat(Seat(s)), raw);
+            let seat_ai = &mut ai_seats[usize::from(s)];
+            for ev in &projected {
+                seat_ai.observe(ev);
+            }
+        }
+    }
+    rec_sink.clear();
+    Ok(())
 }
 
 /// Run a deterministic batch of fixed-seed headless self-play smoke matches.

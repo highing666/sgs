@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 
 use crate::AppState;
 use crate::protocol::{ClientMessage, ErrorCode, PROTOCOL_VERSION, ServerMessage};
-use crate::room::{ConnContext, WsCommand};
+use crate::room::WsCommand;
 
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
@@ -28,14 +28,6 @@ pub(crate) fn is_loopback_ip(ip: IpAddr) -> bool {
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, is_loopback: bool) {
-    let conn_id = state.hub.allocate_conn_id().await;
-    let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
-    let conn = ConnContext {
-        conn_id,
-        is_loopback,
-        tx: tx.clone(),
-    };
-
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let welcome = ServerMessage::Welcome {
@@ -46,6 +38,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, is_loopback: bool) {
     if send_json(&mut ws_tx, &welcome).await.is_err() {
         return;
     }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<WsCommand>();
+    let conn_id = state.hub.register_connection(tx.clone());
 
     loop {
         tokio::select! {
@@ -72,13 +67,13 @@ async fn handle_socket(socket: WebSocket, state: AppState, is_loopback: bool) {
                                 let _ = tx.send(WsCommand::Send(ServerMessage::Pong { seq }));
                             }
                             Ok(ClientMessage::JoinRoom { nickname, session_token }) => {
-                                state.hub.join_room(&conn, nickname, session_token).await;
+                                state.hub.join_room(conn_id, nickname, session_token);
                             }
                             Ok(ClientMessage::RoomControl { control }) => {
-                                state.hub.handle_room_control(&conn, control).await;
+                                state.hub.handle_room_control(conn_id, is_loopback, control);
                             }
                             Ok(ClientMessage::SubmitAction { prompt_id, action }) => {
-                                state.hub.submit_action(&conn, prompt_id, action).await;
+                                state.hub.submit_action(conn_id, prompt_id, action);
                             }
                             Err(err) => {
                                 debug!(error = %err, "invalid client ws message");
@@ -100,7 +95,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, is_loopback: bool) {
         }
     }
 
-    state.hub.disconnect(conn_id).await;
+    state.hub.disconnect(conn_id);
 }
 
 async fn send_json(

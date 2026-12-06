@@ -1,41 +1,41 @@
-import { create } from "zustand";
+import { create, type StoreApi, type UseBoundStore } from "zustand";
 
 import type {
   Action,
   ClientMessage,
-  ErrorCode,
   HealthResponse,
-  MemberId,
   PromptId,
   RoomControl,
-  RoomPublicState,
-  RoomSettings,
   ServerMessage,
 } from "../generated/protocol";
+import {
+  NICKNAME_STORAGE_KEY,
+  SESSION_TOKEN_STORAGE_KEY,
+  applyServerMessage,
+  createInitialRoomProtocolState,
+  type ErrorNotice,
+  type RoomEffect,
+  type RoomProtocolState,
+} from "./roomReducer";
+import {
+  WS_READY_STATE,
+  createBrowserRoomTransport,
+  type RoomSocket,
+  type RoomTransport,
+  type TableIngressSink,
+  type TimerHandle,
+} from "./roomTransport";
 import { useTableStore } from "./useTableStore";
+
+export { NICKNAME_STORAGE_KEY, SESSION_TOKEN_STORAGE_KEY };
+export type { ErrorNotice, RoomEffect, RoomProtocolState };
 
 export type WsStatus = "disconnected" | "connecting" | "connected" | "error";
 
-export const SESSION_TOKEN_STORAGE_KEY = "sgs.session_token";
-export const NICKNAME_STORAGE_KEY = "sgs.nickname";
-
-export interface ErrorNotice {
-  code: ErrorCode;
-  reason: string;
-}
-
-interface RoomStoreState {
+export interface RoomStoreState extends RoomProtocolState {
   wsStatus: WsStatus;
   health: HealthResponse | null;
-  isLoopback: boolean;
-  room: RoomPublicState | null;
-  myMemberId: MemberId | null;
-  myNickname: string | null;
-  sessionToken: string | null;
-  savedNickname: string;
-  supersededNotice: string | null;
-  errorNotice: ErrorNotice | null;
-  socket: WebSocket | null;
+  socket: RoomSocket | null;
   intentionalClose: boolean;
   reconnectAttempt: number;
 
@@ -46,397 +46,295 @@ interface RoomStoreState {
   retakeSession: () => void;
   returnToJoinForm: () => void;
   sendRoomControl: (control: RoomControl) => void;
-  updateSettings: (settings: RoomSettings) => void;
-  kickOfflineMember: (memberId: MemberId) => void;
-  transferHost: (targetMemberId: MemberId) => void;
-  takeoverHost: (passcode: string | null) => void;
   leaveRoom: () => void;
-  startMatch: () => void;
-  setAiManaged: (memberId: MemberId, enabled: boolean) => void;
-  reclaimSeat: () => void;
-  abortMatch: (confirmed: boolean) => void;
-  rematch: () => void;
   submitAction: (promptId: PromptId, action: Action) => void;
   clearError: () => void;
 }
 
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-
-function clearReconnectTimer() {
-  if (reconnectTimer !== null) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-}
-
-function readStorage(key: string): string | null {
-  try {
-    return window.localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function writeStorage(key: string, value: string) {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {
-    // Ignore storage quota/privacy failures.
-  }
-}
-
-function removeStorage(key: string) {
-  try {
-    window.localStorage.removeItem(key);
-  } catch {
-    // Ignore storage failures.
-  }
-}
-
-function buildWsUrl(): string {
-  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${window.location.host}/ws`;
-}
-
-function sendClientMessage(ws: WebSocket | null, msg: ClientMessage): boolean {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
+function sendClientMessage(ws: RoomSocket | null, msg: ClientMessage): boolean {
+  if (!ws || ws.readyState !== WS_READY_STATE.OPEN) {
     return false;
   }
   ws.send(JSON.stringify(msg));
   return true;
 }
 
-export const useRoomStore = create<RoomStoreState>((set, get) => ({
-  wsStatus: "disconnected",
-  health: null,
-  isLoopback: false,
-  room: null,
-  myMemberId: null,
-  myNickname: null,
-  sessionToken: readStorage(SESSION_TOKEN_STORAGE_KEY),
-  savedNickname: readStorage(NICKNAME_STORAGE_KEY) ?? "",
-  supersededNotice: null,
-  errorNotice: null,
-  socket: null,
-  intentionalClose: false,
-  reconnectAttempt: 0,
+function selectProtocolState(state: RoomStoreState): RoomProtocolState {
+  return {
+    isLoopback: state.isLoopback,
+    room: state.room,
+    myMemberId: state.myMemberId,
+    myNickname: state.myNickname,
+    sessionToken: state.sessionToken,
+    savedNickname: state.savedNickname,
+    supersededNotice: state.supersededNotice,
+    errorNotice: state.errorNotice,
+  };
+}
 
-  fetchHealth: async () => {
-    try {
-      const resp = await fetch("/api/health");
-      if (!resp.ok) {
-        return;
-      }
-      const health = (await resp.json()) as HealthResponse;
-      set({ health });
-    } catch {
-      set({ health: null });
+export function createRoomStore(
+  transport: RoomTransport,
+): UseBoundStore<StoreApi<RoomStoreState>> {
+  let reconnectTimer: TimerHandle | null = null;
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimer !== null) {
+      transport.timers.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
     }
-  },
+  };
 
-  connect: () => {
-    const existing = get().socket;
-    if (
-      existing &&
-      (existing.readyState === WebSocket.OPEN ||
-        existing.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
+  const runEffect = (effect: RoomEffect) => {
+    switch (effect.type) {
+      case "WriteStorage":
+        transport.storage.setItem(effect.key, effect.value);
+        break;
+      case "RemoveStorage":
+        transport.storage.removeItem(effect.key);
+        break;
+      case "ClearReconnectTimer":
+        clearReconnectTimer();
+        break;
+      case "ResetTable":
+        transport.table.resetTable();
+        break;
+      case "ApplyGameFrame":
+        transport.table.applyGameFrame(
+          effect.matchId,
+          effect.view,
+          effect.events,
+          effect.drafting,
+        );
+        break;
+      case "SetReplayReady":
+        transport.table.setReplayReady(effect.info);
+        break;
+      case "SetActionError":
+        transport.table.setActionError(effect.promptId, effect.reason);
+        break;
     }
+  };
 
-    clearReconnectTimer();
-    set({ wsStatus: "connecting", intentionalClose: false });
+  const initialProtocol = createInitialRoomProtocolState({
+    sessionToken: transport.storage.getItem(SESSION_TOKEN_STORAGE_KEY),
+    savedNickname: transport.storage.getItem(NICKNAME_STORAGE_KEY) ?? "",
+  });
 
-    const ws = new WebSocket(buildWsUrl());
+  return create<RoomStoreState>((set, get) => ({
+    ...initialProtocol,
+    wsStatus: "disconnected",
+    health: null,
+    socket: null,
+    intentionalClose: false,
+    reconnectAttempt: 0,
 
-    ws.onopen = () => {
-      if (get().socket !== ws) {
-        return;
-      }
-      set({ wsStatus: "connected", reconnectAttempt: 0 });
-
-      const { sessionToken, savedNickname, supersededNotice } = get();
-      if (sessionToken && !supersededNotice) {
-        sendClientMessage(ws, {
-          type: "JoinRoom",
-          nickname: savedNickname,
-          session_token: sessionToken,
-        });
-      }
-    };
-
-    ws.onmessage = (event) => {
-      if (get().socket !== ws || typeof event.data !== "string") {
-        return;
-      }
-
-      let msg: ServerMessage;
+    fetchHealth: async () => {
       try {
-        msg = JSON.parse(event.data) as ServerMessage;
+        const health = await transport.fetchHealth();
+        if (health !== null) {
+          set({ health });
+        }
       } catch {
+        set({ health: null });
+      }
+    },
+
+    connect: () => {
+      const existing = get().socket;
+      if (
+        existing &&
+        (existing.readyState === WS_READY_STATE.OPEN ||
+          existing.readyState === WS_READY_STATE.CONNECTING)
+      ) {
         return;
       }
 
-      switch (msg.type) {
-        case "Welcome":
-          set({ isLoopback: msg.is_loopback });
-          break;
+      clearReconnectTimer();
+      set({ wsStatus: "connecting", intentionalClose: false });
 
-        case "SessionAssigned":
-          writeStorage(SESSION_TOKEN_STORAGE_KEY, msg.session_token);
-          writeStorage(NICKNAME_STORAGE_KEY, msg.nickname);
-          set({
-            myMemberId: msg.member_id,
-            myNickname: msg.nickname,
-            sessionToken: msg.session_token,
-            savedNickname: msg.nickname,
-            supersededNotice: null,
-            errorNotice: null,
+      const ws = transport.createSocket(transport.buildWsUrl());
+
+      ws.onopen = () => {
+        if (get().socket !== ws) {
+          return;
+        }
+        set({ wsStatus: "connected", reconnectAttempt: 0 });
+
+        const { sessionToken, savedNickname, supersededNotice } = get();
+        if (sessionToken && !supersededNotice) {
+          sendClientMessage(ws, {
+            type: "JoinRoom",
+            nickname: savedNickname,
+            session_token: sessionToken,
           });
-          break;
+        }
+      };
 
-        case "RoomSnapshot": {
-          const { myMemberId } = get();
-          if (
-            myMemberId &&
-            !msg.room.members.some((m) => m.member_id === myMemberId)
-          ) {
-            // Member left or was kicked from the Lobby.
-            removeStorage(SESSION_TOKEN_STORAGE_KEY);
-            useTableStore.getState().resetTable();
-            set({
-              room: null,
-              myMemberId: null,
-              myNickname: null,
-              sessionToken: null,
-            });
-          } else {
-            if (msg.room.phase === "Lobby") {
-              useTableStore.getState().resetTable();
-            }
-            set({ room: msg.room });
-          }
-          break;
+      ws.onmessage = (event) => {
+        if (get().socket !== ws || typeof event.data !== "string") {
+          return;
         }
 
-        case "GameFrame":
-          useTableStore
-            .getState()
-            .applyGameFrame(msg.match_id, msg.view, msg.events, msg.drafting);
-          break;
+        let msg: ServerMessage;
+        try {
+          msg = JSON.parse(event.data) as ServerMessage;
+        } catch {
+          return;
+        }
 
-        case "ReplayReady":
-          useTableStore.getState().setReplayReady({
-            matchId: msg.match_id,
-            result: msg.result,
-            finalStateHashHex: msg.final_state_hash_hex,
-            totalActions: msg.total_actions,
-          });
-          break;
+        const { state: nextProtocol, effects } = applyServerMessage(
+          selectProtocolState(get()),
+          msg,
+        );
+        set(nextProtocol);
+        for (const effect of effects) {
+          runEffect(effect);
+        }
+      };
 
-        case "Error":
-          if (msg.code === "SessionSuperseded") {
-            // CRITICAL: Do NOT wipe localStorage here because the new tab in the
-            // same browser shares localStorage and now owns this active SessionToken.
-            clearReconnectTimer();
-            set({
-              supersededNotice: msg.reason,
-              errorNotice: null,
-            });
-          } else if (msg.code === "InvalidSessionToken") {
-            removeStorage(SESSION_TOKEN_STORAGE_KEY);
-            set({
-              sessionToken: null,
-              myMemberId: null,
-              myNickname: null,
-              room: null,
-              errorNotice: { code: msg.code, reason: msg.reason },
-            });
-          } else {
-            set({
-              errorNotice: { code: msg.code, reason: msg.reason },
-            });
-          }
-          break;
+      ws.onerror = () => {
+        if (get().socket !== ws) {
+          return;
+        }
+        set({ wsStatus: "error" });
+      };
 
-        case "ActionRejected":
-          useTableStore.getState().setActionError(msg.reason);
-          break;
+      ws.onclose = () => {
+        if (get().socket !== ws) {
+          return;
+        }
+        const { intentionalClose, supersededNotice, reconnectAttempt } = get();
+        set({
+          socket: null,
+          wsStatus: "disconnected",
+        });
 
-        case "Pong":
-          break;
+        if (!intentionalClose && !supersededNotice) {
+          const delayMs = Math.min(300 * Math.pow(2, reconnectAttempt), 2000);
+          set({ reconnectAttempt: reconnectAttempt + 1 });
+          clearReconnectTimer();
+          reconnectTimer = transport.timers.setTimeout(() => {
+            get().connect();
+          }, delayMs);
+        }
+      };
+
+      set({ socket: ws });
+    },
+
+    disconnect: () => {
+      clearReconnectTimer();
+      const { socket } = get();
+      set({ intentionalClose: true, socket: null, wsStatus: "disconnected" });
+      if (socket) {
+        socket.close();
       }
-    };
+    },
 
-    ws.onerror = () => {
-      if (get().socket !== ws) {
-        return;
+    joinRoom: (nickname: string) => {
+      const trimmed = nickname.trim();
+      const { socket } = get();
+      set({ errorNotice: null, supersededNotice: null, savedNickname: trimmed });
+      if (
+        !sendClientMessage(socket, {
+          type: "JoinRoom",
+          nickname: trimmed,
+          session_token: null,
+        })
+      ) {
+        set({
+          errorNotice: {
+            code: "InvalidMessage",
+            reason: "尚未连接到服务器，请稍候重试",
+          },
+        });
       }
-      set({ wsStatus: "error" });
-    };
+    },
 
-    ws.onclose = () => {
-      if (get().socket !== ws) {
-        return;
-      }
-      const { intentionalClose, supersededNotice, reconnectAttempt } = get();
+    retakeSession: () => {
+      const token =
+        transport.storage.getItem(SESSION_TOKEN_STORAGE_KEY) ??
+        get().sessionToken;
+      set({ supersededNotice: null, errorNotice: null, sessionToken: token });
+      get().connect();
+    },
+
+    returnToJoinForm: () => {
       set({
-        socket: null,
-        wsStatus: "disconnected",
+        supersededNotice: null,
+        errorNotice: null,
+        room: null,
+        myMemberId: null,
+        myNickname: null,
+        sessionToken: null,
       });
+      get().connect();
+    },
 
-      if (!intentionalClose && !supersededNotice) {
-        const delayMs = Math.min(300 * Math.pow(2, reconnectAttempt), 2000);
-        set({ reconnectAttempt: reconnectAttempt + 1 });
-        clearReconnectTimer();
-        reconnectTimer = setTimeout(() => {
-          get().connect();
-        }, delayMs);
+    sendRoomControl: (control: RoomControl) => {
+      const { socket } = get();
+      set({ errorNotice: null });
+      if (
+        !sendClientMessage(socket, {
+          type: "RoomControl",
+          control,
+        })
+      ) {
+        set({
+          errorNotice: {
+            code: "InvalidMessage",
+            reason: "当前连接未就绪，无法发送房间指令",
+          },
+        });
       }
-    };
+    },
 
-    set({ socket: ws });
-  },
-
-  disconnect: () => {
-    clearReconnectTimer();
-    const { socket } = get();
-    set({ intentionalClose: true, socket: null, wsStatus: "disconnected" });
-    if (socket) {
-      socket.close();
-    }
-  },
-
-  joinRoom: (nickname: string) => {
-    const trimmed = nickname.trim();
-    const { socket } = get();
-    set({ errorNotice: null, supersededNotice: null, savedNickname: trimmed });
-    if (
-      !sendClientMessage(socket, {
-        type: "JoinRoom",
-        nickname: trimmed,
-        session_token: null,
-      })
-    ) {
-      set({
-        errorNotice: {
-          code: "InvalidMessage",
-          reason: "尚未连接到服务器，请稍候重试",
-        },
-      });
-    }
-  },
-
-  retakeSession: () => {
-    const token = readStorage(SESSION_TOKEN_STORAGE_KEY) ?? get().sessionToken;
-    set({ supersededNotice: null, errorNotice: null, sessionToken: token });
-    get().connect();
-  },
-
-  returnToJoinForm: () => {
-    set({
-      supersededNotice: null,
-      errorNotice: null,
-      room: null,
-      myMemberId: null,
-      myNickname: null,
-      sessionToken: null,
-    });
-    get().connect();
-  },
-
-  sendRoomControl: (control: RoomControl) => {
-    const { socket } = get();
-    set({ errorNotice: null });
-    if (
-      !sendClientMessage(socket, {
+    leaveRoom: () => {
+      const { socket } = get();
+      sendClientMessage(socket, {
         type: "RoomControl",
-        control,
-      })
-    ) {
-      set({
-        errorNotice: {
-          code: "InvalidMessage",
-          reason: "当前连接未就绪，无法发送房间指令",
-        },
+        control: { type: "LeaveRoom" },
       });
-    }
-  },
+      transport.storage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+      transport.table.resetTable();
+      set({
+        room: null,
+        myMemberId: null,
+        myNickname: null,
+        sessionToken: null,
+        supersededNotice: null,
+        errorNotice: null,
+      });
+    },
 
-  updateSettings: (settings: RoomSettings) => {
-    get().sendRoomControl({ type: "UpdateSettings", settings });
-  },
+    submitAction: (promptId: PromptId, action: Action) => {
+      const { socket } = get();
+      transport.table.clearActionError();
+      if (
+        !sendClientMessage(socket, {
+          type: "SubmitAction",
+          prompt_id: promptId,
+          action,
+        })
+      ) {
+        transport.table.setActionError(promptId, "当前连接未就绪，无法提交操作");
+      }
+    },
 
-  kickOfflineMember: (memberId: MemberId) => {
-    get().sendRoomControl({ type: "KickOfflineMember", member_id: memberId });
-  },
+    clearError: () => set({ errorNotice: null }),
+  }));
+}
 
-  transferHost: (targetMemberId: MemberId) => {
-    get().sendRoomControl({
-      type: "TransferHost",
-      target_member_id: targetMemberId,
-    });
-  },
+const tableStoreIngress: TableIngressSink = {
+  applyGameFrame: (matchId, view, events, drafting) =>
+    useTableStore.getState().applyGameFrame(matchId, view, events, drafting),
+  setReplayReady: (info) => useTableStore.getState().setReplayReady(info),
+  setActionError: (promptId, reason) =>
+    useTableStore.getState().setActionError(promptId, reason),
+  clearActionError: () => useTableStore.getState().clearActionError(),
+  resetTable: () => useTableStore.getState().resetTable(),
+};
 
-  takeoverHost: (passcode: string | null) => {
-    get().sendRoomControl({ type: "TakeoverHost", passcode });
-  },
-
-  leaveRoom: () => {
-    const { socket } = get();
-    sendClientMessage(socket, {
-      type: "RoomControl",
-      control: { type: "LeaveRoom" },
-    });
-    removeStorage(SESSION_TOKEN_STORAGE_KEY);
-    useTableStore.getState().resetTable();
-    set({
-      room: null,
-      myMemberId: null,
-      myNickname: null,
-      sessionToken: null,
-      supersededNotice: null,
-      errorNotice: null,
-    });
-  },
-
-  startMatch: () => {
-    get().sendRoomControl({ type: "StartMatch" });
-  },
-
-  setAiManaged: (memberId: MemberId, enabled: boolean) => {
-    get().sendRoomControl({
-      type: "SetAiManaged",
-      member_id: memberId,
-      enabled,
-    });
-  },
-
-  reclaimSeat: () => {
-    get().sendRoomControl({ type: "ReclaimSeat" });
-  },
-
-  abortMatch: (confirmed: boolean) => {
-    get().sendRoomControl({ type: "AbortMatch", confirmed });
-  },
-
-  rematch: () => {
-    get().sendRoomControl({ type: "Rematch" });
-  },
-
-  submitAction: (promptId: PromptId, action: Action) => {
-    const { socket } = get();
-    useTableStore.getState().clearActionError();
-    if (
-      !sendClientMessage(socket, {
-        type: "SubmitAction",
-        prompt_id: promptId,
-        action,
-      })
-    ) {
-      useTableStore.getState().setActionError("当前连接未就绪，无法提交操作");
-    }
-  },
-
-  clearError: () => set({ errorNotice: null }),
-}));
+export const useRoomStore = createRoomStore(
+  createBrowserRoomTransport(tableStoreIngress),
+);

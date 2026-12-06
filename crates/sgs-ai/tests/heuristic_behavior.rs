@@ -1,8 +1,9 @@
-use sgs_ai::{AiPreset, choose_action, choose_draft_general};
+use sgs_ai::{AiPreset, AiSeat, SearchBudget};
 use sgs_core::{
     Action, CardKind, CardSpec, EquipSlot, GeneralId, MatchConfig, MatchStatus, NoopSink, Phase,
-    PromptKind, Role, ScenarioBuilder, Seat, SkillId, StepOutcome, Suit, ViewerScope, ZoneCardPick,
-    apply_action, card_def, project_view, step_until_decision, validate_action,
+    PromptKind, Role, ScenarioBuilder, Seat, SeatDeterminizer, SkillId, StepOutcome, Suit,
+    ViewerScope, ZoneCardPick, apply_action, card_def, project_view, step_until_decision,
+    validate_action,
 };
 
 fn assert_legal_heuristic_action(
@@ -11,7 +12,14 @@ fn assert_legal_heuristic_action(
     seed: u64,
 ) -> Action {
     let view = project_view(state, ViewerScope::Seat(prompt.seat));
-    let action = choose_action(&view, AiPreset::Standard, seed);
+    let determinizer = SeatDeterminizer::from_state(state, prompt.seat);
+    let mut ai = AiSeat::new(prompt.seat, AiPreset::Standard);
+    let action = ai.decide(
+        &view,
+        Some(determinizer),
+        SearchBudget::default_for_preset(AiPreset::Standard),
+        seed,
+    );
     validate_action(state, prompt, &action).unwrap_or_else(|err| {
         panic!(
             "Heuristic AI produced illegal action {action:?} for {:?} ({:?}): {err:?}",
@@ -31,8 +39,9 @@ fn draft_prefers_role_appropriate_generals_and_is_deterministic() {
         GeneralId(7),  // Zhang He
         GeneralId(12), // Jie Ma Chao
     ];
-    let pick1 = choose_draft_general(Role::Lord, &lord_candidates, None, AiPreset::Standard, 42);
-    let pick2 = choose_draft_general(Role::Lord, &lord_candidates, None, AiPreset::Standard, 42);
+    let lord_ai = AiSeat::new(Seat::LORD, AiPreset::Standard);
+    let pick1 = lord_ai.choose_draft(Role::Lord, &lord_candidates, None, 42);
+    let pick2 = lord_ai.choose_draft(Role::Lord, &lord_candidates, None, 42);
     assert_eq!(pick1, pick2);
     assert_eq!(pick1, GeneralId(17));
 
@@ -563,7 +572,417 @@ fn respond_card_nullifies_enemy_ex_nihilo_and_protects_self_and_huatuo_jijiu_sav
     // 3. All 3 AiPreset variants produce legal actions
     for preset in [AiPreset::Fast, AiPreset::Standard, AiPreset::Master] {
         let view = project_view(ht.state(), ViewerScope::Seat(dying_p.seat));
-        let act = choose_action(&view, preset, 99);
+        let determinizer = SeatDeterminizer::from_state(ht.state(), dying_p.seat);
+        let mut ai = AiSeat::new(dying_p.seat, preset);
+        let act = ai.decide(
+            &view,
+            Some(determinizer),
+            SearchBudget::default_for_preset(preset),
+            99,
+        );
         assert!(validate_action(ht.state(), &dying_p, &act).is_ok());
     }
+}
+
+#[test]
+fn hujia_and_reactive_jijiang_respect_hostility_via_respond_reason() {
+    // 1. Rebel Wei general asked by Lord Cao Cao's Hujia MUST Pass (never donate Jink to enemy Lord!)
+    let mut hujia_rebel = ScenarioBuilder::new(7030)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(0)) // Lord Cao Cao (Hujia)
+        .seat_general(Seat(1), GeneralId(1)) // Wei Rebel
+        .seat_general(Seat(2), GeneralId(18)) // Wu attacker
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::with_suit(CardKind::Jink, Suit::Diamond)],
+        )
+        .seat_hand(
+            Seat(2),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .seat_equip(Seat(2), CardSpec::with_suit(CardKind::Chitu, Suit::Heart))
+        .seat_equip(
+            Seat(2),
+            CardSpec::with_suit(CardKind::QinggangSword, Suit::Spade),
+        )
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let atk_slash = hujia_rebel.state().zones.hand(Seat(2))[0];
+    hujia_rebel.act(
+        Seat(2),
+        Action::UseCard {
+            cards: vec![atk_slash],
+            targets: vec![Seat(0)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    hujia_rebel.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Hujia,
+        },
+    );
+    let p_rebel = hujia_rebel.expect_prompt(Seat(1));
+    let act_rebel = assert_legal_heuristic_action(hujia_rebel.state(), &p_rebel, 41);
+    assert_eq!(
+        act_rebel,
+        Action::Pass,
+        "Rebel Wei general must NEVER donate Jink to enemy Lord via Hujia"
+    );
+
+    // 2. Loyalist Wei general asked by Lord Cao Cao's Hujia DOES donate Jink
+    let mut hujia_loyal = ScenarioBuilder::new(7031)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(0)) // Lord Cao Cao (Hujia)
+        .seat_general(Seat(1), GeneralId(1)) // Wei Loyalist
+        .seat_general(Seat(2), GeneralId(18)) // Wu attacker
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::with_suit(CardKind::Jink, Suit::Diamond)],
+        )
+        .seat_hand(
+            Seat(2),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .seat_equip(Seat(2), CardSpec::with_suit(CardKind::Chitu, Suit::Heart))
+        .seat_equip(
+            Seat(2),
+            CardSpec::with_suit(CardKind::QinggangSword, Suit::Spade),
+        )
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let atk_slash2 = hujia_loyal.state().zones.hand(Seat(2))[0];
+    hujia_loyal.act(
+        Seat(2),
+        Action::UseCard {
+            cards: vec![atk_slash2],
+            targets: vec![Seat(0)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    hujia_loyal.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Hujia,
+        },
+    );
+    let p_loyal = hujia_loyal.expect_prompt(Seat(1));
+    let act_loyal = assert_legal_heuristic_action(hujia_loyal.state(), &p_loyal, 42);
+    assert!(
+        matches!(act_loyal, Action::SubmitResponse { .. }),
+        "Loyalist Wei general should donate Jink to Lord via Hujia, got {act_loyal:?}"
+    );
+
+    // 3. Rebel Shu general asked by reactive Jijiang during enemy Duel outside Lord's turn MUST Pass
+    let mut jj_rebel = ScenarioBuilder::new(7032)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(8)) // Lord Liu Bei (Jijiang)
+        .seat_general(Seat(1), GeneralId(9)) // Shu Rebel
+        .seat_general(Seat(2), GeneralId(18)) // Wu Duel user
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .seat_hand(Seat(2), &[CardSpec::with_suit(CardKind::Duel, Suit::Spade)])
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let duel_card = jj_rebel.state().zones.hand(Seat(2))[0];
+    jj_rebel.act(
+        Seat(2),
+        Action::UseCard {
+            cards: vec![duel_card],
+            targets: vec![Seat(0)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let _ = jj_rebel.pass_until(|p| {
+        p.seat == Seat(0) && matches!(p.kind, PromptKind::ChooseTriggerSkill { .. })
+    });
+    jj_rebel.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Jijiang,
+        },
+    );
+    let p_jj_rebel = jj_rebel.expect_prompt(Seat(1));
+    let act_jj_rebel = assert_legal_heuristic_action(jj_rebel.state(), &p_jj_rebel, 43);
+    assert_eq!(
+        act_jj_rebel,
+        Action::Pass,
+        "Rebel Shu general must NEVER donate Slash to enemy Lord via reactive Jijiang"
+    );
+}
+
+#[test]
+fn respond_card_under_hand_ban_uses_red_equipment_jijiu_instead_of_banned_hand() {
+    let mut ht = ScenarioBuilder::new(7033)
+        .seat_general(Seat(0), GeneralId(18))
+        .seat_general(Seat(1), GeneralId(26)) // Hua Tuo (Jijiu)
+        .seat_hp(Seat(1), 1, 3)
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(0),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::with_suit(CardKind::Peach, Suit::Heart)],
+        )
+        .seat_equip(Seat(1), CardSpec::with_suit(CardKind::Chitu, Suit::Heart))
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let sl = ht.state().zones.hand(Seat(0))[0];
+    let chitu = ht
+        .state()
+        .zones
+        .equip(Seat(1), EquipSlot::OffensiveHorse)
+        .unwrap();
+    ht.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![sl],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    ht.act(Seat(1), Action::Pass); // take Slash -> Dying
+    let dying_p = ht.pass_until(|p| p.seat == Seat(1));
+    // Apply Hand Ban (keeping skills unsealed): physical Peach is banned, Red Equip Chitu via Jijiu is legal!
+    ht.state_mut().players[1].hand_cards_banned_until_turn_end = true;
+    let act = assert_legal_heuristic_action(ht.state(), &dying_p, 44);
+    assert_eq!(
+        act,
+        Action::SubmitResponse {
+            cards: vec![chitu],
+            as_card: Some(CardKind::Peach),
+            skill_id: Some(SkillId::Jijiu),
+        }
+    );
+}
+
+#[test]
+fn qixi_ai_considers_black_equipment_cards_and_honors_hint_targets() {
+    // Rebel Gan Ning at Seat(1) with NO hand cards and a Black Weapon (Spear Spade) equipped.
+    // Lord Seat(0) has hand cards; Seat(2) is Jia Xu (Weimu).
+    // AI MUST use Qixi with the Black Equipment card against Lord Seat(0)!
+    let mut qx = ScenarioBuilder::new(7040)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(0))
+        .seat_general(Seat(1), GeneralId(18)) // Jie Ganning (Qixi)
+        .seat_general(Seat(2), GeneralId(31)) // Jia Xu (Weimu)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Peach)])
+        .seat_hand(Seat(1), &[])
+        .seat_equip(Seat(1), CardSpec::with_suit(CardKind::Spear, Suit::Spade))
+        .seat_hand(Seat(2), &[CardSpec::kind(CardKind::Peach)])
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let prompt = qx.expect_prompt(Seat(1));
+    let spear_id = qx
+        .state()
+        .zones
+        .equip(Seat(1), EquipSlot::Weapon)
+        .expect("Spear equipped");
+    let action = assert_legal_heuristic_action(qx.state(), &prompt, 11);
+    assert_eq!(
+        action,
+        Action::UseCard {
+            cards: vec![spear_id],
+            targets: vec![Seat(0)],
+            as_card: Some(CardKind::Dismantlement),
+            recast: false,
+            skill_id: Some(SkillId::Qixi),
+        },
+        "Qixi AI must consider Black Equipment Zone cards from UsableSkillHint::eligible_cards"
+    );
+}
+
+#[test]
+fn lianhuan_ai_supports_both_cast_and_recast_from_hint() {
+    // Part A: Pang Tong (Rebel at Seat(1)) holds a Club Jink? No, Club Slash + FireAttack (elemental damage!)
+    // Use Club Alcohol + FireAttack (no physical Slash target issue, FireAttack is elemental and we want to cast Lianhuan first?
+    // Even cleaner: hold FireSlash (unplayable because Slash quota already used? No, hold FireAttack and targets have 0 hand so FireAttack isn't playable yet, OR hold FireSlash with no enemy in range 1 while Lord Seat(0) & Seat(2) are unchained? Wait: Seat(0) IS in range 1 of Seat(1)!).
+    // Even simpler: Pang Tong at Seat(3) (Rebel) holding FireSlash (Diamond, out of range of Lord Seat(0) and Loyalists?) + Club Slash (out of range of Lord Seat(0) if unarmed, wait Seat(2) and Seat(4) are in range 1).
+    // Let's set slash_used_in_play = 1 so FireSlash is in hand (has_elemental_damage = true) but NOT playable itself, and Club Jink? No, Club Slash is not playable either, ONLY Lianhuan is usable!
+    let mut lh_cast = ScenarioBuilder::new(7041)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_general(Seat(0), GeneralId(0))
+        .seat_general(Seat(1), GeneralId(16)) // Pang Tong (Lianhuan)
+        .seat_general(Seat(2), GeneralId(31)) // Jia Xu (Weimu - excluded from Black IronChain!)
+        .seat_general(Seat(3), GeneralId(8))
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::with_suit(CardKind::Slash, Suit::Club),
+                CardSpec::with_suit(CardKind::FireSlash, Suit::Heart),
+            ],
+        )
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let _ = lh_cast.expect_prompt(Seat(1));
+    // Exhaust Slash quota so FireSlash stays in hand (elemental damage) while Lianhuan is the play!
+    lh_cast.state_mut().players[1].slash_used_in_play = 1;
+    // Also chain Seat(0) already? No, leave Seat(0) & Seat(3) unchained; make Seat(3) known Loyalist?
+    // Or make Seat(0) (Lord, hostility=145) & Seat(3) (hostile) — wait, Rebel has hostility > 0 ONLY for Lord when others are hidden!
+    // Make Pang Tong be Lord (Seat(0)) with 2 dead Loyalists so ALL alive non-Lord seats are known Rebel/Renegade (hostility >= 40)!
+    let mut lh_lord = ScenarioBuilder::new(7042)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Rebel)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_dead(Seat(1))
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .seat_general(Seat(0), GeneralId(16)) // Lord Pang Tong (Lianhuan)
+        .seat_general(Seat(3), GeneralId(8)) // Alive Rebel #1
+        .seat_general(Seat(4), GeneralId(9)) // Alive Rebel #2
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::with_suit(CardKind::Slash, Suit::Club),
+                CardSpec::with_suit(CardKind::FireSlash, Suit::Heart),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = lh_lord.expect_prompt(Seat(0));
+    lh_lord.state_mut().players[0].slash_used_in_play = 1;
+    let prompt_cast = sgs_core::current_prompt(lh_lord.state()).unwrap();
+    let club_card = lh_lord.state().zones.hand(Seat(0))[0];
+    let action_cast = assert_legal_heuristic_action(lh_lord.state(), &prompt_cast, 21);
+    assert_eq!(
+        action_cast,
+        Action::UseCard {
+            cards: vec![club_card],
+            targets: vec![Seat(3), Seat(4)],
+            as_card: Some(CardKind::IronChain),
+            recast: false,
+            skill_id: Some(SkillId::Lianhuan),
+        },
+        "Lianhuan AI must cast IronChain on 2 hostile unchained targets when holding elemental damage"
+    );
+
+    // Part B: Without elemental damage and no chained ally, Pang Tong recasts Club card via Lianhuan!
+    let mut lh_recast = ScenarioBuilder::new(7043)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_general(Seat(0), GeneralId(16)) // Pang Tong (Lianhuan)
+        .enable_all_general_skills()
+        .seat_hand(Seat(0), &[CardSpec::with_suit(CardKind::Slash, Suit::Club)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _ = lh_recast.expect_prompt(Seat(0));
+    lh_recast.state_mut().players[0].slash_used_in_play = 1;
+    let prompt_recast = sgs_core::current_prompt(lh_recast.state()).unwrap();
+    let club_recast = lh_recast.state().zones.hand(Seat(0))[0];
+    let action_recast = assert_legal_heuristic_action(lh_recast.state(), &prompt_recast, 22);
+    assert_eq!(
+        action_recast,
+        Action::UseCard {
+            cards: vec![club_recast],
+            targets: vec![],
+            as_card: Some(CardKind::IronChain),
+            recast: true,
+            skill_id: Some(SkillId::Lianhuan),
+        },
+        "Lianhuan AI must recast Club card when cast is not advantageous"
+    );
+}
+
+#[test]
+fn play_phase_ai_uses_server_range_bypass_and_hand_ban_options() {
+    // 1. Taishici (Rebel at Seat(4)) with Tianyi::Won + Spear hits out-of-range Lord Seat(0)!
+    let mut sp = ScenarioBuilder::new(7044)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_general(Seat(4), GeneralId(25)) // Taishici
+        .seat_hp(Seat(4), 1, 4) // over hand limit (2 > 1) so AI spends 2 Jinks via Spear
+        .enable_all_general_skills()
+        .seat_equip(Seat(4), CardSpec::with_suit(CardKind::Spear, Suit::Spade))
+        .seat_hand(
+            Seat(4),
+            &[
+                CardSpec::with_suit(CardKind::Jink, Suit::Heart),
+                CardSpec::with_suit(CardKind::Jink, Suit::Diamond),
+            ],
+        )
+        .start_at(Seat(4), Phase::Play)
+        .build();
+    let _ = sp.expect_prompt(Seat(4));
+    sp.state_mut().players[4].tianyi_state = sgs_core::TianyiState::Won;
+    let prompt_sp = sgs_core::current_prompt(sp.state()).unwrap();
+    let action_sp = assert_legal_heuristic_action(sp.state(), &prompt_sp, 31);
+    match action_sp {
+        Action::UseCard {
+            targets,
+            skill_id: Some(SkillId::Spear),
+            ..
+        } => {
+            assert!(
+                targets.contains(&Seat(0)),
+                "Spear AI under Tianyi::Won must target out-of-range Lord Seat(0), got {targets:?}"
+            );
+        }
+        other => panic!("expected Spear UseCard targeting Lord Seat(0), got {other:?}"),
+    }
+
+    // 2. Daqiao (Loyalist at Seat(1)) under Hand Ban with Diamond Hand card & Lord has Indulgence
+    //    MUST pick Guose option 1 (discard Indulgence), NOT option 0 (banned by Hand Ban)!
+    let mut gs = ScenarioBuilder::new(7045)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_general(Seat(1), GeneralId(21)) // Jie Daqiao
+        .enable_all_general_skills()
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::with_suit(CardKind::Jink, Suit::Diamond)],
+        )
+        .seat_judge(
+            Seat(0),
+            CardSpec::with_suit(CardKind::Indulgence, Suit::Heart),
+            Some(CardKind::Indulgence),
+        )
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let _ = gs.expect_prompt(Seat(1));
+    gs.state_mut().players[1].hand_cards_banned_until_turn_end = true;
+    let prompt_gs = sgs_core::current_prompt(gs.state()).unwrap();
+    let d_card = gs.state().zones.hand(Seat(1))[0];
+    let action_gs = assert_legal_heuristic_action(gs.state(), &prompt_gs, 32);
+    assert_eq!(
+        action_gs,
+        Action::UseActiveSkill {
+            skill_id: SkillId::Guose,
+            cards: vec![d_card],
+            targets: vec![Seat(0)],
+            option: Some(1),
+        }
+    );
 }

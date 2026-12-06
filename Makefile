@@ -26,13 +26,25 @@ check-sandbox:
 		echo "ERROR: web UI strings violate GLOSSARY.md terms (use 使用/打出 and 失去体力)" >&2; \
 		exit 1; \
 	fi
+	@if grep -nE 'sgs-worktrees|file:.*worktree' web/package-lock.json; then \
+		echo "ERROR: web/package-lock.json contains worktree paths (run npm install in main workspace)" >&2; \
+		exit 1; \
+	fi
+	@if awk '/^mod tests \{/{exit} {print NR ":" $$0}' crates/sgs-server/src/room_core.rs | grep -vE '^[0-9]+:[[:space:]]*//' | grep -E '(^|[^[:alnum:]_])(tokio|axum|sgs_core|sgs_ai)::|std::fs'; then \
+		echo "ERROR: room_core.rs must stay pure and synchronous (no tokio/axum/sgs_core/sgs_ai/std::fs)" >&2; \
+		exit 1; \
+	fi
+	@if grep -rn 'GameState' crates/sgs-ai/src/ | grep -vE ':[0-9]+:[[:space:]]*//'; then \
+		echo "ERROR: sgs-ai must not reference GameState (ADR-0002 / ADR-0006 zero-cheating isolation)" >&2; \
+		exit 1; \
+	fi
 	cargo clippy -p sgs-core --lib -- -D warnings
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
 	cargo test --workspace --exclude sgs-server
 	cargo test -p sgs-server --features ts-rs --lib
 	cargo test -p sgs-server --all-features --lib
-	cd web && npm run typecheck && npm run build
+	cd web && npm run typecheck && npm run test && npm run build
 
 check-fast: check-sandbox
 	cargo test -p sgs-server
@@ -48,11 +60,12 @@ check-e2e:
 check-deep:
 	cargo test --workspace --all-features
 	cargo run --release -p sgs-sim -- smoke
+	cargo run --release -p sgs-sim -- smoke --policy heuristic --games 100
 	$(MAKE) check-e2e
 
 build-release:
 	$(MAKE) gen-ts
-	cd web && npm run typecheck && npm run build
+	cd web && npm run typecheck && npm run test && npm run build
 	SGS_REQUIRE_WEB_DIST=1 cargo build --release -p sgs-server
 
 # Create a shared git worktree under /tmp/sgs-worktrees/<NAME> (writable by all

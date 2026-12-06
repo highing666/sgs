@@ -12,18 +12,18 @@ use crate::engine::movement::{
     push_move_cards, push_move_cards_to_draw_top, reshuffle_discard_into_draw_pile,
 };
 use crate::engine::skills::{
-    is_hand_or_equip, is_phase_once_used, mark_phase_once_used, push_skill_action,
-    seat_has_active_skill, subject_frame, subject_slash_frame, subject_slash_frame_mut,
+    hand_and_equip_cards, is_hand_or_equip, is_phase_once_used, mark_phase_once_used,
+    push_skill_action, seat_has_active_skill, subject_frame, subject_slash_frame,
+    subject_slash_frame_mut,
 };
 use crate::engine::{FrameReturn, combat, equip, request_card};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, ChooseOptionReason, RespondKind, SelectCardsReason, SelectTargetsReason,
-    SkillSource, UsableSkillHint,
+    Action, ActionError, ChooseOptionReason, PromptOptionKey, RangeBypassRule, RespondKind,
+    SelectCardsReason, SelectTargetsReason, UsableSkillHint,
 };
 use crate::queries::{
-    ZoneFilter, alive_seats_in_order, can_use_slash_in_play_phase, in_attack_range,
-    is_valid_card_target, seat_has_pickable_card,
+    alive_seats_in_order, can_use_slash_in_play_phase, in_attack_range, is_valid_card_target,
 };
 use crate::skills::{SkillId, Timing};
 use crate::state::{
@@ -143,17 +143,28 @@ pub(crate) fn collect_active_skill_hints(
     seat: Seat,
     hints: &mut Vec<UsableSkillHint>,
 ) {
-    if seat_has_active_skill(state, seat, SkillId::Rende)
-        && !state.zones.hand(seat).is_empty()
-        && alive_seats_in_order(state, seat).iter().any(|&t| {
-            t != seat && (state.players[seat.index()].rende_given_targets_mask & (1u8 << t.0)) == 0
-        })
-    {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Rende,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+    if seat_has_active_skill(state, seat, SkillId::Rende) && !state.zones.hand(seat).is_empty() {
+        let valid_targets: Vec<Seat> = alive_seats_in_order(state, seat)
+            .iter()
+            .copied()
+            .filter(|&t| {
+                t != seat
+                    && (state.players[seat.index()].rende_given_targets_mask & (1u8 << t.0)) == 0
+            })
+            .collect();
+        if !valid_targets.is_empty() {
+            let eligible_cards = state.zones.hand(seat).to_vec();
+            let max_cards = eligible_cards.len().min(u8::MAX as usize) as u8;
+            hints.push(UsableSkillHint::active_general(
+                SkillId::Rende,
+                eligible_cards,
+                1,
+                max_cards,
+                valid_targets,
+                1,
+                1,
+            ));
+        }
     }
     if seat_has_active_skill(state, seat, SkillId::Jijiang)
         && !state.players[seat.index()].jijiang_locked_in_play
@@ -161,35 +172,60 @@ pub(crate) fn collect_active_skill_hints(
         && has_other_alive_shu(state, seat)
     {
         let play = CardPlay::from_virtual(CardKind::Slash, &[], Some(SkillId::Jijiang));
-        if alive_seats_in_order(state, seat)
-            .iter()
-            .any(|&t| is_valid_card_target(state, seat, &play, t))
-        {
-            hints.push(UsableSkillHint {
-                skill_id: SkillId::Jijiang,
-                source: SkillSource::General,
-                equip_slot: None,
-            });
+        let tianyi_won = state.players[seat.index()].tianyi_state == crate::state::TianyiState::Won;
+        let mut valid_targets = Vec::new();
+        let mut range_bypass_targets = Vec::new();
+        for &t in alive_seats_in_order(state, seat).iter() {
+            if !is_valid_card_target(state, seat, &play, t) {
+                continue;
+            }
+            if in_attack_range(state, seat, t) {
+                valid_targets.push(t);
+            } else if tianyi_won {
+                range_bypass_targets.push(t);
+            }
+        }
+        let total_reachable = valid_targets.len() + range_bypass_targets.len();
+        if total_reachable > 0 {
+            let max_targets = 1u8
+                .saturating_add(u8::from(tianyi_won))
+                .min(total_reachable as u8);
+            let mut hint = UsableSkillHint::active_general(
+                SkillId::Jijiang,
+                Vec::new(),
+                0,
+                0,
+                valid_targets,
+                1,
+                max_targets,
+            );
+            if tianyi_won {
+                hint.range_bypass = RangeBypassRule::Always;
+                hint.range_bypass_targets = range_bypass_targets;
+            }
+            hints.push(hint);
         }
     }
     if seat_has_active_skill(state, seat, SkillId::Yijue)
         && !is_phase_once_used(state, seat, SkillId::Yijue)
-        && seat_has_pickable_card(
-            state,
-            seat,
-            seat,
-            ZoneFilter::HAND_AND_EQUIP,
-            MoveReason::Discard,
-        )
-        && alive_seats_in_order(state, seat)
-            .iter()
-            .any(|&t| t != seat && !state.zones.hand(t).is_empty())
     {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Yijue,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+        let eligible_cards = hand_and_equip_cards(state, seat);
+        let valid_targets: Vec<Seat> = alive_seats_in_order(state, seat)
+            .iter()
+            .copied()
+            .filter(|&t| t != seat && !state.zones.hand(t).is_empty())
+            .collect();
+        if !eligible_cards.is_empty() && !valid_targets.is_empty() {
+            hints.push(UsableSkillHint::active_general(
+                SkillId::Yijue,
+                eligible_cards,
+                1,
+                1,
+                valid_targets,
+                1,
+                1,
+            ));
+        }
     }
 }
 
@@ -346,8 +382,8 @@ pub(crate) fn skill_action_decision(
         )),
         ShuCombatSkillState::YijueCheckHeal { .. } => Some(Decision::choose_binary_option(
             ChooseOptionReason::YijueHeal,
-            "heal_target",
-            "decline",
+            PromptOptionKey::HealTarget,
+            PromptOptionKey::Decline,
         )),
         ShuCombatSkillState::YajiaoSameGive { .. } => Some(
             Decision::select_targets(
@@ -360,8 +396,8 @@ pub(crate) fn skill_action_decision(
         ),
         ShuCombatSkillState::YajiaoDiffChoice { .. } => Some(Decision::choose_binary_option(
             ChooseOptionReason::YajiaoDiscard,
-            "discard",
-            "keep_on_top",
+            PromptOptionKey::Discard,
+            PromptOptionKey::KeepOnTop,
         )),
         ShuCombatSkillState::TieqiAwaitDiscard { target, suit, .. } => {
             let pool = CardPool::hand_or_equip_matching(state, *target, true, true, |c| {
@@ -498,14 +534,14 @@ impl RendeBasicOption {
         }
     }
 
-    const fn key(self) -> &'static str {
+    const fn key(self) -> PromptOptionKey {
         match self {
-            Self::Slash => "slash",
-            Self::FireSlash => "fire_slash",
-            Self::ThunderSlash => "thunder_slash",
-            Self::Peach => "peach",
-            Self::Alcohol => "alcohol",
-            Self::Pass => "pass",
+            Self::Slash => PromptOptionKey::Slash,
+            Self::FireSlash => PromptOptionKey::FireSlash,
+            Self::ThunderSlash => PromptOptionKey::ThunderSlash,
+            Self::Peach => PromptOptionKey::Peach,
+            Self::Alcohol => PromptOptionKey::Alcohol,
+            Self::Pass => PromptOptionKey::Pass,
         }
     }
 }

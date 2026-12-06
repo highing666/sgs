@@ -15,3 +15,4 @@
 - 对【制衡】、【观星】、【弃牌阶段】等组合数爆炸窗口，`validate_action` 仍接受任意合法结构化 `Action`，而 `sgs-ai` 需通过专用候选生成器做结构化动作裁剪（不得直接暴力全枚举）。
 - `sgs-server` 无需单独维护盲选槽位映射表，直接透传内核 `PlayerView` 与 `Prompt`，由 `ts-rs` 导出端到端协议类型。
 - **M3 并行 `OthersPick` 选将例外说明**：为缩短局域网联机选将等待，在 `Drafting` 阶段二（`OthersPick`）期间，`sgs-server` 经由内核只读查询 `draft_other_pool` 向各非主公席位并行下发其专属 3 选池 `Prompt` 与公开 `locked_seats` 位图，并在服务端缓存各席秘密提交的 `PickGeneral`；待全部 7 个非主公席位锁定后，服务端再按确定性 `Seat Order`（`Seat(1)..Seat(7)`）依次提交至 `sgs-core` 与 `ReplayRecorder`。由此保证命令溯源 `Replay` 档案及 `sgs-core` 内核状态机仍严格保持单决策序贯与 100% 比特级确定性。
+- **单快照内核合法性提示契约**：`PlayPhase` 的 `UsableSkillHint` 与 `RespondCard`（含合法手牌、转化技能、`RespondReason`）以及 `SeatPublicView`（`hand_cards_banned`、`max_hand_size`）均由 `sgs-core` 在单帧 `PlayerView` 中权威计算下发（含少数动态规则如【缔盟】手牌差与距离无视的结构化约束），且静态武将结构目录随 `ts-rs` 契约一并导出；客户端与 `sgs-ai` 严禁另行维护影子规则表，也不引入多步往返合法性查询 RPC。

@@ -14,5 +14,6 @@ v1 高手机器人引擎（`sgs-ai`）采用 100% 运行于 Mac 本地的纯 Rus
 
 - 每个 AI 席位必须独立维护仅基于公开事件流与自身私有信息的 105 维贝叶斯滤波器和手牌负证据状态，严禁跨席位共享暗牌或偷窥全局 `GameState`；滤波器须支持从公开历史即时确定性重建，以保证联机房主中途切「AI 托管」时零失忆无缝接管。
 - `sgs-core::determinize` 需支持接收 `sgs-ai` 传入的轻量手牌负证据权重，以防止采样世界与公开历史明显矛盾。
+- **零作弊不透明 `SeatDeterminizer` 句柄**：为在不破坏 `sgs-ai`「编译期绝不接收 `&GameState`」隔离红线的前提下支撑 SO-ISMCTS 并行世界采样，由宿主（`sgs-server` / `sgs-sim`）通过 `sgs-core::determinize` 构造仅绑定单一目标 `Seat` 的不透明 `Copy + Send + Sync` 句柄 `SeatDeterminizer` 传入 `sgs-ai`；该句柄唯一公开能力即在给定 `(sampled_roles, &HandNegEvidence, &mut rng)` 后产出已重采样隐藏牌区与身份的模拟 `GameState`，不暴露真实全局状态读取途径。
 - `sgs-ai` 必须同时支持「线上动态时间预算 + Early Stopping」与「无头评测 `sgs-sim` 固定模拟次数 + 确定性种子」双模式，分别服务联机体验与统计可复现的棋力回归评测。
 - 未来启动 Phase 2（RTX 3060 轻量多头网络训练 + M1 Pro 纯 CPU 推理）时，只需实现 `Evaluator` / `PolicyPrior` 并消费 `sgs-sim` 导出的搜索轨迹样本，无需改动核心搜索框架或服务端协议。

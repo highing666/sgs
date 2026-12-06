@@ -14,7 +14,9 @@ pub mod view;
 pub(crate) mod visibility;
 
 pub use deck::{CardDef, DECK_CARDS, GENERALS, GeneralDef, card_def, general_def};
-pub use determinize::{HandNegEvidence, MIN_NEG_EVIDENCE_WEIGHT, SeatHandEvidence, determinize};
+pub use determinize::{
+    HandNegEvidence, MIN_NEG_EVIDENCE_WEIGHT, SeatDeterminizer, SeatHandEvidence, determinize,
+};
 #[cfg(feature = "test-hooks")]
 pub use engine::{
     ChooseZoneRequest, apply_judge_retrial, armor_blocks_slash, armor_blocks_trick,
@@ -28,12 +30,13 @@ pub use engine::{
 };
 pub use events::{EventSink, GameEvent, NoopSink, RecordingSink, ViewEvent};
 pub use protocol::{
-    Action, ActionError, ActiveDecisionView, CardAssignment, CardView, ChooseOptionReason,
-    ChooseZoneReason, CollateralTargetHint, DyingContext, EquipSlotsView, GodView, JudgeCardView,
-    NullifyContext, PlayableCardHint, PlayerView, ProcessingCardView, Prompt, PromptKind,
-    PromptOption, RespondKind, SeatGodView, SeatPublicView, SelectCardsReason, SelectTargetsReason,
-    SkillSource, SpecialPileView, StepOutcome, TriggerSkillOption, UsableSkillHint, ViewerScope,
-    ZoneCardPick,
+    Action, ActionError, ActiveDecisionView, CardAssignment, CardTargetCapOverride, CardView,
+    ChooseOptionReason, ChooseZoneReason, CollateralTargetHint, DyingContext, EquipSlotsView,
+    EquipZoneCardView, GodView, JudgeCardView, NullifyContext, PlayableCardHint, PlayerView,
+    ProcessingCardView, Prompt, PromptKind, PromptOption, PromptOptionKey, RangeBypassRule,
+    RespondKind, RespondReason, RespondSkillHint, SeatGodView, SeatPublicView, SelectCardsReason,
+    SelectTargetsReason, SkillCardCountRule, SkillOptionHint, SkillSource, SkillWireKind,
+    SpecialPileView, StepOutcome, TriggerSkillOption, UsableSkillHint, ViewerScope, ZoneCardPick,
 };
 pub use queries::draft_other_pool;
 pub use replay::{

@@ -18,7 +18,9 @@ import type {
   Seat,
   SeatPublicView,
   ServerMessage,
+  SkillId,
   Suit,
+  UsableSkillHint,
   ViewEvent,
 } from "../../src/generated/protocol";
 
@@ -212,9 +214,40 @@ export function makeSeat(
     turned_over: false,
     drunk: false,
     skills_sealed: false,
+    hand_cards_banned: false,
+    max_hand_size: seat === 0 ? 5 : 4,
     role: seat === 0 ? "Lord" : null,
     distance_from_me: seat === 0 ? null : Math.min(seat, 8 - seat),
     in_my_attack_range: seat === 1 || seat === 7,
+    ...overrides,
+  };
+}
+
+export function makeSkillHint(
+  skillId: SkillId,
+  overrides: Partial<UsableSkillHint> = {},
+): UsableSkillHint {
+  return {
+    skill_id: skillId,
+    source: "General",
+    equip_slot: null,
+    wire_kind: "UseActiveSkill",
+    output_kind: null,
+    eligible_cards: [],
+    min_cards: 0,
+    max_cards: 0,
+    card_count_rule: "Fixed",
+    same_suit: false,
+    valid_targets: [],
+    secondary_valid_targets: [],
+    min_targets: 0,
+    max_targets: 0,
+    card_target_cap_override: null,
+    ordered_targets: false,
+    can_recast: false,
+    range_bypass: "Never",
+    range_bypass_targets: [],
+    options: [],
     ...overrides,
   };
 }

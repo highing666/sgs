@@ -6,6 +6,10 @@ import { getGeneralInfo } from "../i18n/generals";
 import { SKILL_DICT } from "../i18n/skills";
 import { useRoomStore } from "../store/useRoomStore";
 import { useTableStore } from "../store/useTableStore";
+import {
+  buildPickGeneralAction,
+  derivePromptViewModel,
+} from "../table/promptSession";
 import { GovernanceDrawer } from "./GovernanceDrawer";
 
 export function DraftView() {
@@ -14,7 +18,7 @@ export function DraftView() {
   const submitAction = useRoomStore((s) => s.submitAction);
   const view = useTableStore((s) => s.view);
   const drafting = useTableStore((s) => s.drafting);
-  const actionError = useTableStore((s) => s.actionError);
+  const promptSession = useTableStore((s) => s.promptSession);
   const clearActionError = useTableStore((s) => s.clearActionError);
 
   const [govOpen, setGovOpen] = useState(false);
@@ -30,30 +34,27 @@ export function DraftView() {
     );
   }
 
+  const vm = derivePromptViewModel(view, promptSession);
+  const actionError = vm.actionError;
   const selfMember = room.members.find((m) => m.member_id === myMemberId) ?? null;
   const mySeat = view.viewer_seat;
   const myRole = view.my_role;
-  const prompt = view.my_prompt;
   const isLordPick = drafting?.is_lord_pick ?? true;
-  const lordGeneral = drafting?.lord_general ?? null;
+  const lordGeneral = drafting?.lord_general ?? vm.draft?.lordGeneral ?? null;
   const lockedSeats = drafting?.locked_seats ?? 0;
 
-  let candidates: GeneralId[] = [];
-  let stageTitle = isLordPick ? "阶段一：主公选将（5 选 1）" : "阶段二：非主公并行秘密选将（3 选 1）";
-
-  if (prompt?.kind.type === "DraftLord") {
-    candidates = prompt.kind.candidates;
-  } else if (prompt?.kind.type === "DraftOther") {
-    candidates = prompt.kind.candidates;
-  }
+  const candidates: readonly GeneralId[] = vm.draft?.candidates ?? [];
+  const stageTitle = isLordPick
+    ? "阶段一：主公选将（5 选 1）"
+    : "阶段二：非主公并行秘密选将（3 选 1）";
 
   const lordInfo = getGeneralInfo(lordGeneral);
 
   const handlePick = (generalId: GeneralId) => {
-    if (!prompt) {
-      return;
+    const submission = buildPickGeneralAction(view, generalId);
+    if (submission) {
+      submitAction(submission.promptId, submission.action);
     }
-    submitAction(prompt.id, { type: "PickGeneral", general_id: generalId });
   };
 
   return (
@@ -193,7 +194,7 @@ export function DraftView() {
         {candidates.length > 0 ? (
           <section className="space-y-3">
             <p className="text-sm text-stone-300">
-              {prompt?.kind.type === "DraftLord"
+              {vm.draft?.isLord
                 ? "请从以下 5 名候选武将中点击选择你的主公武将（主公额外 +1 体力上限）："
                 : "请从你的专属 3 名候选武将中点击秘密选择 1 名（他席不可见你的候选池）："}
             </p>
@@ -206,8 +207,7 @@ export function DraftView() {
                 const info = getGeneralInfo(gid);
                 if (!info) return null;
                 const km = KINGDOM_META[info.kingdom];
-                const hpDisplay =
-                  prompt?.kind.type === "DraftLord" ? info.maxHp + 1 : info.maxHp;
+                const hpDisplay = vm.draft?.isLord ? info.maxHp + 1 : info.maxHp;
                 return (
                   <button
                     key={gid}

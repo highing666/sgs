@@ -1,11 +1,6 @@
-import { useEffect, useState } from "react";
-
 import type {
   Action,
-  CardAssignment,
   CardId,
-  CardView,
-  EquipSlot,
   PlayerView,
   Prompt,
   PromptId,
@@ -25,63 +20,46 @@ import {
   SELECT_CARDS_REASON_NAMES,
   TIMING_NAMES,
   formatOptionKey,
-  inferEquipSlotFromCardKind,
 } from "../i18n/prompts";
 import { SKILL_DICT } from "../i18n/skills";
+import {
+  buildConfirmAction,
+  buildPassAction,
+  buildPickZoneCardAction,
+  buildSelectOptionAction,
+  buildTriggerSkillAction,
+  type GuanxingMoveDirection,
+  type PromptSessionState,
+  type PromptSubmission,
+  type PromptViewModel,
+} from "../table/promptSession";
 
 interface PromptPanelProps {
   view: PlayerView;
   prompt: Prompt;
-  selectedCardIds: readonly CardId[];
-  cardSelectionMax: number;
-  onToggleCard: (cardId: CardId, maxCount: number) => void;
+  session: PromptSessionState;
+  vm: PromptViewModel;
+  onToggleCard: (cardId: CardId) => void;
+  onGuanxingMove: (cardId: CardId, direction: GuanxingMoveDirection) => void;
+  onToggleDistribute: (cardId: CardId, target: Seat) => void;
   onSubmitAction: (promptId: PromptId, action: Action) => void;
-}
-
-function resolveEquipSlot(
-  view: PlayerView,
-  targetSeat: Seat,
-  card: CardView,
-): EquipSlot {
-  const equips = view.seats[targetSeat]?.equips;
-  if (equips?.weapon?.id === card.id) return "Weapon";
-  if (equips?.armor?.id === card.id) return "Armor";
-  if (equips?.offensive_horse?.id === card.id) return "OffensiveHorse";
-  if (equips?.defensive_horse?.id === card.id) return "DefensiveHorse";
-  return inferEquipSlotFromCardKind(card.kind);
-}
-
-function moveItem<T>(list: readonly T[], index: number, delta: number): T[] {
-  const target = index + delta;
-  if (target < 0 || target >= list.length) return [...list];
-  const next = [...list];
-  const tmp = next[index];
-  next[index] = next[target];
-  next[target] = tmp;
-  return next;
 }
 
 export function PromptPanel({
   view,
   prompt,
-  selectedCardIds,
-  cardSelectionMax,
+  session,
+  vm,
   onToggleCard,
+  onGuanxingMove,
+  onToggleDistribute,
   onSubmitAction,
 }: PromptPanelProps) {
-  const [guanxingTop, setGuanxingTop] = useState<CardId[]>([]);
-  const [guanxingBottom, setGuanxingBottom] = useState<CardId[]>([]);
-  const [distMap, setDistMap] = useState<Record<number, Seat>>({});
-
-  // Auto-reset local prompt draft state whenever prompt_id changes.
-  useEffect(() => {
-    if (prompt.kind.type === "GuanxingArrange") {
-      setGuanxingTop(prompt.kind.cards.map((c) => c.id));
-      setGuanxingBottom([]);
-    } else if (prompt.kind.type === "DistributeCards") {
-      setDistMap({});
+  const submit = (submission: PromptSubmission | null) => {
+    if (submission) {
+      onSubmitAction(submission.promptId, submission.action);
     }
-  }, [prompt.id, prompt.kind]);
+  };
 
   switch (prompt.kind.type) {
     case "ChooseZoneCard": {
@@ -110,10 +88,9 @@ export function PromptPanel({
                   data-testid={`zone-pick-hand-${slot}`}
                   type="button"
                   onClick={() =>
-                    onSubmitAction(prompt.id, {
-                      type: "PickZoneCard",
-                      pick: { zone: "Hand", slot },
-                    })
+                    submit(
+                      buildPickZoneCardAction(view, { zone: "Hand", slot }),
+                    )
                   }
                   className="flex h-16 w-14 flex-col items-center justify-center rounded-lg border border-stone-500/70 bg-[repeating-linear-gradient(135deg,#292524,#292524_5px,#1c1917_5px,#1c1917_10px)] px-1.5 py-2 text-[11px] font-semibold text-stone-200 shadow hover:-translate-y-0.5 hover:border-amber-400 hover:text-amber-200"
                 >
@@ -124,8 +101,7 @@ export function PromptPanel({
 
             {/* Face-up Equipment Zone cards */}
             {kind.allow_equip &&
-              kind.equips.map((eq) => {
-                const slot = resolveEquipSlot(view, kind.target, eq);
+              kind.equips.map(({ slot, card: eq }) => {
                 const sm = SUIT_META[eq.suit];
                 return (
                   <button
@@ -133,10 +109,9 @@ export function PromptPanel({
                     data-testid={`zone-pick-equip-${slot}`}
                     type="button"
                     onClick={() =>
-                      onSubmitAction(prompt.id, {
-                        type: "PickZoneCard",
-                        pick: { zone: "Equip", slot },
-                      })
+                      submit(
+                        buildPickZoneCardAction(view, { zone: "Equip", slot }),
+                      )
                     }
                     className="rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 hover:bg-amber-500/25"
                   >
@@ -166,10 +141,12 @@ export function PromptPanel({
                     data-testid={`zone-pick-judge-${idx}`}
                     type="button"
                     onClick={() =>
-                      onSubmitAction(prompt.id, {
-                        type: "PickZoneCard",
-                        pick: { zone: "Judge", index: idx },
-                      })
+                      submit(
+                        buildPickZoneCardAction(view, {
+                          zone: "Judge",
+                          index: idx,
+                        }),
+                      )
                     }
                     className="rounded-lg border border-purple-500/45 bg-purple-500/15 px-3 py-2 text-xs text-purple-200 hover:bg-purple-500/30"
                   >
@@ -192,11 +169,12 @@ export function PromptPanel({
     }
 
     case "GuanxingArrange": {
-      const cardMap = new Map(prompt.kind.cards.map((c) => [c.id, c]));
+      const gx = vm.guanxing;
+      if (!gx) return null;
 
       const renderRow = (
         label: string,
-        ids: CardId[],
+        ids: readonly CardId[],
         isTop: boolean,
       ) => (
         <div className="space-y-1">
@@ -208,7 +186,7 @@ export function PromptPanel({
               <span className="text-[11px] text-stone-500">空</span>
             ) : (
               ids.map((cid, idx) => {
-                const cv = cardMap.get(cid);
+                const cv = gx.cardsById.get(cid);
                 return (
                   <div
                     key={cid}
@@ -223,13 +201,7 @@ export function PromptPanel({
                       type="button"
                       disabled={idx === 0}
                       title="左移一位"
-                      onClick={() => {
-                        if (isTop) {
-                          setGuanxingTop((t) => moveItem(t, idx, -1));
-                        } else {
-                          setGuanxingBottom((b) => moveItem(b, idx, -1));
-                        }
-                      }}
+                      onClick={() => onGuanxingMove(cid, "left")}
                       className="rounded border border-stone-700 px-1 text-[10px] text-stone-200 hover:bg-stone-800 disabled:opacity-30"
                     >
                       ←
@@ -239,13 +211,7 @@ export function PromptPanel({
                       type="button"
                       disabled={idx === ids.length - 1}
                       title="右移一位"
-                      onClick={() => {
-                        if (isTop) {
-                          setGuanxingTop((t) => moveItem(t, idx, 1));
-                        } else {
-                          setGuanxingBottom((b) => moveItem(b, idx, 1));
-                        }
-                      }}
+                      onClick={() => onGuanxingMove(cid, "right")}
                       className="rounded border border-stone-700 px-1 text-[10px] text-stone-200 hover:bg-stone-800 disabled:opacity-30"
                     >
                       →
@@ -254,10 +220,7 @@ export function PromptPanel({
                       <button
                         data-testid={`guanxing-to-bottom-${cid}`}
                         type="button"
-                        onClick={() => {
-                          setGuanxingTop((t) => t.filter((x) => x !== cid));
-                          setGuanxingBottom((b) => [...b, cid]);
-                        }}
+                        onClick={() => onGuanxingMove(cid, "toBottom")}
                         className="rounded bg-stone-800 px-1.5 text-[10px] text-sky-300 hover:bg-stone-700"
                       >
                         ↓底
@@ -266,10 +229,7 @@ export function PromptPanel({
                       <button
                         data-testid={`guanxing-to-top-${cid}`}
                         type="button"
-                        onClick={() => {
-                          setGuanxingBottom((b) => b.filter((x) => x !== cid));
-                          setGuanxingTop((t) => [...t, cid]);
-                        }}
+                        onClick={() => onGuanxingMove(cid, "toTop")}
                         className="rounded bg-stone-800 px-1.5 text-[10px] text-amber-300 hover:bg-stone-700"
                       >
                         ↑顶
@@ -288,22 +248,17 @@ export function PromptPanel({
           data-testid="guanxing-panel"
           className="w-full space-y-2 rounded-xl border border-amber-500/40 bg-stone-950/95 p-3 text-xs"
         >
-          {renderRow("牌堆顶", guanxingTop, true)}
-          {renderRow("牌堆底", guanxingBottom, false)}
+          {renderRow("牌堆顶", gx.top, true)}
+          {renderRow("牌堆底", gx.bottom, false)}
           <div className="flex justify-end">
             <button
               data-testid="guanxing-confirm-btn"
               type="button"
-              onClick={() =>
-                onSubmitAction(prompt.id, {
-                  type: "SubmitGuanxing",
-                  top: guanxingTop,
-                  bottom: guanxingBottom,
-                })
-              }
-              className="rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-stone-950 hover:bg-amber-400"
+              disabled={!vm.canConfirm}
+              onClick={() => submit(buildConfirmAction(view, session))}
+              className="rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-stone-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              确认观星排列
+              {vm.confirmLabel}
             </button>
           </div>
         </div>
@@ -311,19 +266,8 @@ export function PromptPanel({
     }
 
     case "DistributeCards": {
-      const kind = prompt.kind;
-      const assignments: CardAssignment[] = kind.cards
-        .filter((c) => distMap[c.id] !== undefined)
-        .map((c) => ({ card_id: c.id, target: distMap[c.id] }));
-
-      const distinctTargetCount = new Set(assignments.map((a) => a.target))
-        .size;
-      const countOk =
-        assignments.length >= kind.min_assign &&
-        assignments.length <= kind.max_assign;
-      const targetsOk =
-        kind.max_targets === 0 || distinctTargetCount <= kind.max_targets;
-      const canSubmit = countOk && targetsOk;
+      const dist = vm.distribute;
+      if (!dist) return null;
 
       return (
         <div
@@ -332,43 +276,32 @@ export function PromptPanel({
         >
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-300">
             <span>
-              已分配 <strong className="text-amber-300">{assignments.length}</strong> 张
-              （需 {kind.min_assign}~{kind.max_assign} 张
-              {kind.max_targets > 0
-                ? `，至多 ${kind.max_targets} 名目标`
-                : ""}
-              ）
+              已分配{" "}
+              <strong className="text-amber-300">{dist.assignedCount}</strong>{" "}
+              张（需 {dist.minAssign}~{dist.maxAssign} 张
+              {dist.maxTargets > 0 ? `，至多 ${dist.maxTargets} 名目标` : ""}）
             </span>
-            {!targetsOk && (
+            {dist.targetsExceeded && (
               <span className="text-rose-300">
-                超出最大目标人数上限（{kind.max_targets} 名）
+                超出最大目标人数上限（{dist.maxTargets} 名）
               </span>
             )}
           </div>
 
           <div className="space-y-1.5">
-            {kind.cards.map((c) => (
+            {dist.cards.map((c) => (
               <div key={c.id} className="flex flex-wrap items-center gap-1.5">
                 <span className="min-w-24 font-semibold text-amber-200">
                   {formatCardBrief(c.kind, c.suit, c.rank)}：
                 </span>
-                {kind.eligible_targets.map((tgt) => {
-                  const selected = distMap[c.id] === tgt;
+                {dist.eligibleTargets.map((tgt) => {
+                  const selected = dist.assignmentsByCardId[c.id] === tgt;
                   return (
                     <button
                       key={tgt}
                       data-testid={`dist-card-${c.id}-target-${tgt}`}
                       type="button"
-                      onClick={() =>
-                        setDistMap((prev) => {
-                          if (prev[c.id] === tgt) {
-                            const next = { ...prev };
-                            delete next[c.id];
-                            return next;
-                          }
-                          return { ...prev, [c.id]: tgt };
-                        })
-                      }
+                      onClick={() => onToggleDistribute(c.id, tgt)}
                       className={`rounded px-2 py-0.5 transition ${
                         selected
                           ? "bg-amber-500 font-semibold text-stone-950"
@@ -387,16 +320,11 @@ export function PromptPanel({
             <button
               data-testid="distribute-confirm-btn"
               type="button"
-              disabled={!canSubmit}
-              onClick={() =>
-                onSubmitAction(prompt.id, {
-                  type: "SubmitDistribution",
-                  assignments,
-                })
-              }
+              disabled={!vm.canConfirm}
+              onClick={() => submit(buildConfirmAction(view, session))}
               className="rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-stone-950 hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              确认分配
+              {vm.confirmLabel}
             </button>
           </div>
         </div>
@@ -404,16 +332,7 @@ export function PromptPanel({
     }
 
     case "SelectCards": {
-      const kind = prompt.kind;
-      // Find selectable cards that live in Processing Zone (e.g. AmazingGrace, JizhiDiscard).
-      const handIds = new Set(view.my_hand.map((c) => c.id));
-      const externalCards = view.processing_zone
-        .map((pc) => pc.card)
-        .filter(
-          (c) => kind.selectable_cards.includes(c.id) && !handIds.has(c.id),
-        );
-
-      if (externalCards.length === 0) {
+      if (vm.externalSelectableCards.length === 0) {
         return null;
       }
 
@@ -423,18 +342,18 @@ export function PromptPanel({
           className="w-full space-y-2 rounded-xl border border-amber-500/40 bg-stone-950/95 p-3 text-xs"
         >
           <div className="font-semibold text-amber-300">
-            {SELECT_CARDS_REASON_NAMES[kind.reason]}
+            {SELECT_CARDS_REASON_NAMES[prompt.kind.reason]}
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2">
-            {externalCards.map((card) => {
-              const selected = selectedCardIds.includes(card.id);
+            {vm.externalSelectableCards.map((card) => {
+              const selected = vm.selectedCardIds.includes(card.id);
               const sm = SUIT_META[card.suit];
               return (
                 <button
                   key={card.id}
                   data-testid={`select-pool-card-${card.id}`}
                   type="button"
-                  onClick={() => onToggleCard(card.id, cardSelectionMax)}
+                  onClick={() => onToggleCard(card.id)}
                   className={`rounded-lg border px-3 py-2 text-xs transition ${
                     selected
                       ? "border-amber-300 bg-amber-400 font-semibold text-stone-950 ring-2 ring-amber-300"
@@ -482,10 +401,7 @@ export function PromptPanel({
                   type="button"
                   title={info.desc}
                   onClick={() =>
-                    onSubmitAction(prompt.id, {
-                      type: "TriggerSkill",
-                      skill_id: opt.skill_id,
-                    })
+                    submit(buildTriggerSkillAction(view, opt.skill_id))
                   }
                   className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-stone-950 hover:bg-amber-400"
                 >
@@ -497,7 +413,7 @@ export function PromptPanel({
             <button
               data-testid="pass-btn"
               type="button"
-              onClick={() => onSubmitAction(prompt.id, { type: "Pass" })}
+              onClick={() => submit(buildPassAction(view, session))}
               className="rounded-lg border border-stone-600 px-3 py-1.5 text-xs text-stone-200 hover:bg-stone-800"
             >
               不发动
@@ -523,12 +439,7 @@ export function PromptPanel({
                 key={opt.index}
                 data-testid={`prompt-option-${opt.index}`}
                 type="button"
-                onClick={() =>
-                  onSubmitAction(prompt.id, {
-                    type: "SelectOption",
-                    option_index: opt.index,
-                  })
-                }
+                onClick={() => submit(buildSelectOptionAction(view, opt.index))}
                 className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-stone-950 hover:bg-amber-400"
               >
                 {formatOptionKey(opt.key)}

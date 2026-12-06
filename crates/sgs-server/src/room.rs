@@ -1,23 +1,18 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use sgs_core::{
-    Action, GameEvent, MatchResult, MatchStatus, PromptId, Seat, ViewerScope, current_prompt,
-    legal_actions, project_view, validate_action,
-};
-use tokio::sync::{Mutex, mpsc};
-use tracing::error;
+use sgs_ai::AiSeat;
+use sgs_core::SEAT_COUNT;
+use tokio::sync::mpsc;
+use tracing::{debug, error};
 
-use crate::match_session::{MatchSession, ReplayReadyInfo};
-use crate::protocol::{
-    ErrorCode, MAX_HUMAN_MEMBERS, MemberId, RoomControl, RoomId, RoomMemberView, RoomPhase,
-    RoomPublicState, RoomSettings, ServerMessage,
-};
+use crate::match_session::{AiEventSync, AiTaskSpec, TaskKey, persist_replay_to_disk};
+use crate::protocol::{Action, PromptId, RoomControl, ServerMessage};
+use crate::room_core::{RoomCore, RoomCoreConfig, RoomEffect};
 
-const MAX_NICKNAME_CHARS: usize = 24;
-const PASSCODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+pub use crate::room_core::generate_admin_passcode;
 
 #[derive(Debug)]
 pub(crate) enum WsCommand {
@@ -27,182 +22,24 @@ pub(crate) enum WsCommand {
 
 pub(crate) type WsSender = mpsc::UnboundedSender<WsCommand>;
 
-#[derive(Clone, Debug)]
-pub(crate) struct ConnContext {
-    pub conn_id: u64,
-    pub is_loopback: bool,
-    pub tx: WsSender,
+#[derive(Default)]
+struct SeatAiRuntime {
+    generation: u64,
+    last_task_token: u64,
+    ai: Option<AiSeat>,
 }
 
-struct MemberRecord {
-    member_id: MemberId,
-    nickname: String,
-    session_token: String,
-    active_conn: Option<(u64, WsSender)>,
-    ai_takeover: bool,
-}
-
-struct Room {
-    id: RoomId,
-    phase: RoomPhase,
-    settings: RoomSettings,
-    members: Vec<MemberRecord>,
-    host_member_id: Option<MemberId>,
-    match_counter: u64,
-    next_generation: u64,
-    active_match: Option<MatchSession>,
-}
-
-impl Room {
-    fn new(id: RoomId) -> Self {
-        Self {
-            id,
-            phase: RoomPhase::Lobby,
-            settings: RoomSettings::default(),
-            members: Vec::new(),
-            host_member_id: None,
-            match_counter: 0,
-            next_generation: 1,
-            active_match: None,
-        }
-    }
-
-    fn public_state(&self) -> RoomPublicState {
-        let members = self
-            .members
-            .iter()
-            .map(|m| RoomMemberView {
-                member_id: m.member_id.clone(),
-                nickname: m.nickname.clone(),
-                online: m.active_conn.is_some(),
-                is_host: self.host_member_id.as_ref() == Some(&m.member_id),
-                seat: self
-                    .active_match
-                    .as_ref()
-                    .and_then(|session| session.seat_of(&m.member_id)),
-                ai_takeover: m.ai_takeover,
-            })
-            .collect();
-
-        RoomPublicState {
-            room_id: self.id.clone(),
-            phase: self.phase,
-            host_member_id: self.host_member_id.clone(),
-            max_humans: MAX_HUMAN_MEMBERS,
-            settings: self.settings.clone(),
-            members,
-        }
-    }
-
-    fn broadcast_snapshot(&self) {
-        let msg = ServerMessage::RoomSnapshot {
-            room: self.public_state(),
-        };
-        for member in &self.members {
-            if let Some((_, tx)) = &member.active_conn {
-                let _ = tx.send(WsCommand::Send(msg.clone()));
-            }
-        }
-    }
-
-    fn broadcast_game_frames(&self, raw_events: &[GameEvent]) {
-        let Some(session) = &self.active_match else {
-            return;
-        };
-        for member in &self.members {
-            let Some((_, tx)) = &member.active_conn else {
-                continue;
-            };
-            let Some(seat) = session.seat_of(&member.member_id) else {
-                continue;
-            };
-            let frame = session.project_frame_for_seat(seat, member.ai_takeover, raw_events);
-            let _ = tx.send(WsCommand::Send(frame));
-        }
-    }
-
-    fn send_game_frame_to_member(&self, member_idx: usize, raw_events: &[GameEvent]) {
-        let Some(session) = &self.active_match else {
-            return;
-        };
-        let member = &self.members[member_idx];
-        let Some((_, tx)) = &member.active_conn else {
-            return;
-        };
-        let Some(seat) = session.seat_of(&member.member_id) else {
-            return;
-        };
-        let frame = session.project_frame_for_seat(seat, member.ai_takeover, raw_events);
-        let _ = tx.send(WsCommand::Send(frame));
-    }
-
-    fn broadcast_replay_ready(&self, info: &ReplayReadyInfo) {
-        let msg = ServerMessage::ReplayReady {
-            match_id: info.match_id.clone(),
-            result: info.result,
-            final_state_hash_hex: info.final_state_hash_hex.clone(),
-            total_actions: info.total_actions,
-        };
-        for member in &self.members {
-            if let Some((_, tx)) = &member.active_conn {
-                let _ = tx.send(WsCommand::Send(msg.clone()));
-            }
-        }
-    }
-
-    fn find_member_by_conn(&self, conn_id: u64) -> Option<usize> {
-        self.members
-            .iter()
-            .position(|m| m.active_conn.as_ref().is_some_and(|(id, _)| *id == conn_id))
-    }
-
-    fn find_member_by_id(&self, member_id: &MemberId) -> Option<usize> {
-        self.members.iter().position(|m| &m.member_id == member_id)
-    }
-
-    fn find_member_by_token(&self, token: &str) -> Option<usize> {
-        self.members
-            .iter()
-            .position(|m| constant_time_eq(m.session_token.as_bytes(), token.as_bytes()))
-    }
-
-    fn promote_next_host(&mut self) {
-        self.host_member_id = self
-            .members
-            .iter()
-            .find(|m| m.active_conn.is_some())
-            .or_else(|| self.members.first())
-            .map(|m| m.member_id.clone());
-    }
-
-    fn ai_managed_set(&self) -> HashMap<MemberId, bool> {
-        self.members
-            .iter()
-            .map(|m| (m.member_id.clone(), m.ai_takeover))
-            .collect()
-    }
-}
-
-#[derive(Clone, Debug)]
-struct RoomRuntimeConfig {
-    replays_dir: PathBuf,
-    ai_delay_override: Option<u32>,
-    human_timeout_override: Option<Duration>,
-}
-
-struct RoomRegistry {
-    rooms: HashMap<RoomId, Room>,
-    default_room_id: RoomId,
-    next_conn_id: u64,
-    one_time_passcode: Option<String>,
-    fixed_seed: Option<u64>,
-    runtime: RoomRuntimeConfig,
-}
-
-/// Thread-safe multi-room capable hub (single default room in v1).
+/// Thin async I/O adapter around the pure synchronous `RoomCore`.
+///
+/// Invariant: `self.core` mutex is NEVER held across `.await`, WebSocket sends,
+/// AI computation, or filesystem persistence. Per-`Seat` stateful `AiSeat` instances
+/// live inside `self.ai_seats` and are driven strictly inside `tokio::task::spawn_blocking`.
 #[derive(Clone)]
 pub(crate) struct RoomHub {
-    inner: Arc<Mutex<RoomRegistry>>,
+    core: Arc<Mutex<RoomCore>>,
+    conns: Arc<Mutex<HashMap<u64, WsSender>>>,
+    ai_seats: Arc<[Mutex<SeatAiRuntime>; SEAT_COUNT as usize]>,
+    replays_dir: Arc<PathBuf>,
 }
 
 impl RoomHub {
@@ -213,932 +50,499 @@ impl RoomHub {
         ai_min_step_delay_override_ms: Option<u32>,
         human_turn_timeout_override: Option<Duration>,
     ) -> Self {
-        let default_room_id = RoomId::default_room();
-        let mut rooms = HashMap::new();
-        rooms.insert(default_room_id.clone(), Room::new(default_room_id.clone()));
-        Self {
-            inner: Arc::new(Mutex::new(RoomRegistry {
-                rooms,
-                default_room_id,
-                next_conn_id: 1,
-                one_time_passcode: Some(admin_passcode),
-                fixed_seed,
-                runtime: RoomRuntimeConfig {
-                    replays_dir,
-                    ai_delay_override: ai_min_step_delay_override_ms,
-                    human_timeout_override: human_turn_timeout_override,
-                },
-            })),
-        }
-    }
-
-    pub async fn allocate_conn_id(&self) -> u64 {
-        let mut reg = self.inner.lock().await;
-        let id = reg.next_conn_id;
-        reg.next_conn_id += 1;
-        id
-    }
-
-    pub async fn join_room(
-        &self,
-        conn: &ConnContext,
-        nickname: String,
-        session_token: Option<String>,
-    ) {
-        let mut reg = self.inner.lock().await;
-        let room_id = reg.default_room_id.clone();
-        let room = reg
-            .rooms
-            .get_mut(&room_id)
-            .expect("default room must exist");
-
-        // Reconnect / takeover flow when a SessionToken is supplied.
-        if let Some(raw_token) = session_token {
-            let token = raw_token.trim();
-            if token.is_empty() {
-                send_error(&conn.tx, ErrorCode::InvalidSessionToken, "无效的会话凭证");
-                return;
-            }
-
-            let Some(idx) = room.find_member_by_token(token) else {
-                send_error(
-                    &conn.tx,
-                    ErrorCode::InvalidSessionToken,
-                    "会话已失效或已被移出房间，请重新输入昵称加入",
-                );
-                return;
-            };
-
-            // Reject if this exact connection is already bound to a different member.
-            if let Some(bound_idx) = room.find_member_by_conn(conn.conn_id)
-                && bound_idx != idx
-            {
-                send_error(
-                    &conn.tx,
-                    ErrorCode::InvalidMessage,
-                    "当前连接已加入房间，请先离开后再切换身份",
-                );
-                return;
-            }
-
-            let old_conn = room.members[idx].active_conn.take();
-            let member_id = room.members[idx].member_id.clone();
-            let member_nickname = room.members[idx].nickname.clone();
-            let member_token = room.members[idx].session_token.clone();
-
-            if let Some((old_conn_id, old_tx)) = old_conn
-                && old_conn_id != conn.conn_id
-            {
-                let _ = old_tx.send(WsCommand::SendAndClose(ServerMessage::Error {
-                    code: ErrorCode::SessionSuperseded,
-                    reason: "该会话已在新标签页或新设备登录，当前连接已断开".to_owned(),
-                }));
-            }
-
-            room.members[idx].active_conn = Some((conn.conn_id, conn.tx.clone()));
-
-            let _ = conn
-                .tx
-                .send(WsCommand::Send(ServerMessage::SessionAssigned {
-                    room_id,
-                    member_id,
-                    nickname: member_nickname,
-                    session_token: member_token,
-                    reconnected: true,
-                }));
-            room.broadcast_snapshot();
-            room.send_game_frame_to_member(idx, &[]);
-            if let Some(info) = room
-                .active_match
-                .as_ref()
-                .and_then(|m| m.replay_ready.as_ref())
-            {
-                let _ = conn.tx.send(WsCommand::Send(ServerMessage::ReplayReady {
-                    match_id: info.match_id.clone(),
-                    result: info.result,
-                    final_state_hash_hex: info.final_state_hash_hex.clone(),
-                    total_actions: info.total_actions,
-                }));
-            }
-            return;
-        }
-
-        // Fresh join without SessionToken.
-        if room.find_member_by_conn(conn.conn_id).is_some() {
-            send_error(&conn.tx, ErrorCode::InvalidMessage, "当前连接已在房间中");
-            return;
-        }
-
-        if room.phase != RoomPhase::Lobby {
-            send_error(
-                &conn.tx,
-                ErrorCode::MatchInProgress,
-                "对局已开始，暂不接受无会话凭证的新连接",
-            );
-            return;
-        }
-
-        let trimmed = nickname.trim();
-        let char_count = trimmed.chars().count();
-        if char_count == 0 || char_count > MAX_NICKNAME_CHARS {
-            send_error(
-                &conn.tx,
-                ErrorCode::InvalidNickname,
-                "昵称不能为空且不能超过 24 个字符",
-            );
-            return;
-        }
-
-        if room.members.len() >= usize::from(MAX_HUMAN_MEMBERS) {
-            send_error(
-                &conn.tx,
-                ErrorCode::RoomFull,
-                "房间人数已满（最多 8 名真人）",
-            );
-            return;
-        }
-
-        if room.members.iter().any(|m| m.nickname == trimmed) {
-            send_error(
-                &conn.tx,
-                ErrorCode::NicknameTaken,
-                format!("昵称「{trimmed}」已被占用，请更换其他昵称"),
-            );
-            return;
-        }
-
-        let member_id = MemberId(format!("m-{}", random_hex(8)));
-        let session_token = random_hex(32);
-
-        room.members.push(MemberRecord {
-            member_id: member_id.clone(),
-            nickname: trimmed.to_owned(),
-            session_token: session_token.clone(),
-            active_conn: Some((conn.conn_id, conn.tx.clone())),
-            ai_takeover: false,
+        let core = RoomCore::new(RoomCoreConfig {
+            admin_passcode,
+            fixed_seed,
+            ai_min_step_delay_override_ms,
+            human_turn_timeout_override,
         });
-
-        if room.host_member_id.is_none() {
-            room.host_member_id = Some(member_id.clone());
-        }
-
-        let _ = conn
-            .tx
-            .send(WsCommand::Send(ServerMessage::SessionAssigned {
-                room_id,
-                member_id,
-                nickname: trimmed.to_owned(),
-                session_token,
-                reconnected: false,
-            }));
-        room.broadcast_snapshot();
-    }
-
-    pub async fn handle_room_control(&self, conn: &ConnContext, control: RoomControl) {
-        let mut reg = self.inner.lock().await;
-        let room_id = reg.default_room_id.clone();
-        let fixed_seed = reg.fixed_seed;
-        let runtime = reg.runtime.clone();
-
-        // Check caller membership first.
-        let (caller_idx, caller_member_id) = {
-            let room = reg.rooms.get(&room_id).expect("default room must exist");
-            let Some(caller_idx) = room.find_member_by_conn(conn.conn_id) else {
-                send_error(&conn.tx, ErrorCode::NotInRoom, "请先加入房间后再执行此操作");
-                return;
-            };
-            (caller_idx, room.members[caller_idx].member_id.clone())
-        };
-
-        match control {
-            RoomControl::UpdateSettings { settings } => {
-                let room = reg
-                    .rooms
-                    .get_mut(&room_id)
-                    .expect("default room must exist");
-                if room.host_member_id.as_ref() != Some(&caller_member_id) {
-                    send_error(&conn.tx, ErrorCode::NotHost, "仅房主可以修改房间配置");
-                    return;
-                }
-                if room.phase != RoomPhase::Lobby {
-                    send_error(
-                        &conn.tx,
-                        ErrorCode::InvalidPhase,
-                        "仅等待开局阶段（Lobby）可修改房间配置",
-                    );
-                    return;
-                }
-                if let Err(msg) = validate_settings(&settings) {
-                    send_error(&conn.tx, ErrorCode::InvalidSettings, msg);
-                    return;
-                }
-                room.settings = settings;
-                room.broadcast_snapshot();
-            }
-
-            RoomControl::KickOfflineMember { member_id } => {
-                let room = reg
-                    .rooms
-                    .get_mut(&room_id)
-                    .expect("default room must exist");
-                if room.host_member_id.as_ref() != Some(&caller_member_id) {
-                    send_error(&conn.tx, ErrorCode::NotHost, "仅房主可以移除离线成员");
-                    return;
-                }
-                if room.phase != RoomPhase::Lobby {
-                    send_error(
-                        &conn.tx,
-                        ErrorCode::InvalidPhase,
-                        "仅等待开局阶段（Lobby）可移除成员",
-                    );
-                    return;
-                }
-                let Some(target_idx) = room.find_member_by_id(&member_id) else {
-                    send_error(&conn.tx, ErrorCode::MemberNotFound, "目标成员不存在");
-                    return;
-                };
-                if room.members[target_idx].active_conn.is_some() {
-                    send_error(
-                        &conn.tx,
-                        ErrorCode::MemberNotOffline,
-                        "只能移除处于离线状态的成员",
-                    );
-                    return;
-                }
-                room.members.remove(target_idx);
-                room.broadcast_snapshot();
-            }
-
-            RoomControl::TransferHost { target_member_id } => {
-                let room = reg
-                    .rooms
-                    .get_mut(&room_id)
-                    .expect("default room must exist");
-                if room.host_member_id.as_ref() != Some(&caller_member_id) {
-                    send_error(&conn.tx, ErrorCode::NotHost, "仅房主可以转让房主权限");
-                    return;
-                }
-                if target_member_id == caller_member_id {
-                    send_error(&conn.tx, ErrorCode::InvalidMessage, "不能将房主转让给自己");
-                    return;
-                }
-                let Some(target_idx) = room.find_member_by_id(&target_member_id) else {
-                    send_error(&conn.tx, ErrorCode::MemberNotFound, "目标成员不存在");
-                    return;
-                };
-                if room.members[target_idx].active_conn.is_none() {
-                    send_error(
-                        &conn.tx,
-                        ErrorCode::TargetNotOnline,
-                        "只能将房主转让给在线真人成员",
-                    );
-                    return;
-                }
-                room.host_member_id = Some(target_member_id);
-                room.broadcast_snapshot();
-            }
-
-            RoomControl::TakeoverHost { passcode } => {
-                match passcode {
-                    None => {
-                        if !conn.is_loopback {
-                            send_error(
-                                &conn.tx,
-                                ErrorCode::NotLocalhost,
-                                "仅 Mac 本机环回地址可免口令接管房主，局域网设备请输入启动口令",
-                            );
-                            return;
-                        }
-                    }
-                    Some(raw_code) => {
-                        let candidate = raw_code.trim();
-                        let matched = reg.one_time_passcode.as_deref().is_some_and(|expected| {
-                            constant_time_eq(expected.as_bytes(), candidate.as_bytes())
-                        });
-                        if !matched {
-                            send_error(
-                                &conn.tx,
-                                ErrorCode::InvalidPasscode,
-                                "一次性房主接管口令错误或已使用",
-                            );
-                            return;
-                        }
-                        reg.one_time_passcode = None;
-                    }
-                }
-
-                let room = reg
-                    .rooms
-                    .get_mut(&room_id)
-                    .expect("default room must exist");
-                room.host_member_id = Some(caller_member_id);
-                room.broadcast_snapshot();
-            }
-
-            RoomControl::LeaveRoom => {
-                let room = reg
-                    .rooms
-                    .get_mut(&room_id)
-                    .expect("default room must exist");
-                if room.phase != RoomPhase::Lobby {
-                    send_error(
-                        &conn.tx,
-                        ErrorCode::InvalidPhase,
-                        "对局进行中无法直接离开房间",
-                    );
-                    return;
-                }
-                if let Some(idx) = room.find_member_by_id(&caller_member_id) {
-                    let was_host = room.host_member_id.as_ref() == Some(&caller_member_id);
-                    room.members.remove(idx);
-                    if was_host {
-                        room.promote_next_host();
-                    }
-                    let snapshot = ServerMessage::RoomSnapshot {
-                        room: room.public_state(),
-                    };
-                    let _ = conn.tx.send(WsCommand::Send(snapshot));
-                    room.broadcast_snapshot();
-                }
-            }
-
-            RoomControl::StartMatch => {
-                let room = reg
-                    .rooms
-                    .get_mut(&room_id)
-                    .expect("default room must exist");
-                if room.host_member_id.as_ref() != Some(&caller_member_id) {
-                    send_error(&conn.tx, ErrorCode::NotHost, "仅房主可以开始对局");
-                    return;
-                }
-                if room.phase != RoomPhase::Lobby {
-                    send_error(
-                        &conn.tx,
-                        ErrorCode::InvalidPhase,
-                        "当前房间已在对局中或尚未返回准备阶段",
-                    );
-                    return;
-                }
-
-                // Spec (#51 §3): seat only currently online humans and fill remaining seats with AI.
-                room.members.retain(|m| m.active_conn.is_some());
-                for member in &mut room.members {
-                    member.ai_takeover = false;
-                }
-
-                let seed = match fixed_seed {
-                    Some(base) => base.wrapping_add(room.match_counter),
-                    None => random_u64(),
-                };
-                room.match_counter += 1;
-                let generation = room.next_generation;
-                room.next_generation += 1;
-                let match_id = format!("match-{}-{seed:016x}", room.match_counter);
-
-                let member_ids: Vec<MemberId> =
-                    room.members.iter().map(|m| m.member_id.clone()).collect();
-                let mut session = MatchSession::start(generation, match_id, seed, &member_ids);
-                let preset = room.settings.ai_preset;
-
-                let ai_managed = room.ai_managed_set();
-                let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
-
-                let mut transition_events = Vec::new();
-                let mut finished_result = None;
-
-                // If Lord is an AI seat, immediately pick Lord general and enter parallel OthersPick.
-                match session.maybe_auto_pick_lord(preset, &is_ai_managed) {
-                    Ok(true) => match session.enter_parallel_others_pick(preset, &is_ai_managed) {
-                        Ok(Some((events, finished))) => {
-                            transition_events = events;
-                            finished_result = finished;
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            error!(error = %err, "failed entering parallel OthersPick");
-                            send_error(&conn.tx, ErrorCode::InvalidPhase, err);
-                            return;
-                        }
-                    },
-                    Ok(false) => {}
-                    Err(err) => {
-                        error!(error = %err, "failed auto-picking Lord general");
-                        send_error(&conn.tx, ErrorCode::InvalidPhase, err);
-                        return;
-                    }
-                }
-
-                room.active_match = Some(session);
-                self.sync_room_phase_and_broadcast(
-                    room,
-                    &transition_events,
-                    finished_result,
-                    true,
-                    &runtime,
-                );
-            }
-
-            RoomControl::SetAiManaged { member_id, enabled } => {
-                let room = reg
-                    .rooms
-                    .get_mut(&room_id)
-                    .expect("default room must exist");
-                if room.host_member_id.as_ref() != Some(&caller_member_id) {
-                    send_error(&conn.tx, ErrorCode::NotHost, "仅房主可以切换 AI 托管");
-                    return;
-                }
-                if !matches!(room.phase, RoomPhase::Drafting | RoomPhase::Playing) {
-                    send_error(
-                        &conn.tx,
-                        ErrorCode::InvalidPhase,
-                        "仅在选将或对局进行中可切换 AI 托管",
-                    );
-                    return;
-                }
-                let Some(target_idx) = room.find_member_by_id(&member_id) else {
-                    send_error(&conn.tx, ErrorCode::MemberNotFound, "目标成员不存在");
-                    return;
-                };
-                room.members[target_idx].ai_takeover = enabled;
-
-                let preset = room.settings.ai_preset;
-                let ai_managed = room.ai_managed_set();
-                let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
-
-                let mut transition_events = Vec::new();
-                let mut finished_result = None;
-
-                if enabled && let Some(session) = room.active_match.as_mut() {
-                    if session.state.status == MatchStatus::Drafting {
-                        if session.parallel_draft.is_none() {
-                            if let Ok(true) = session.maybe_auto_pick_lord(preset, &is_ai_managed)
-                                && let Ok(Some((events, finished))) =
-                                    session.enter_parallel_others_pick(preset, &is_ai_managed)
-                            {
-                                transition_events = events;
-                                finished_result = finished;
-                            }
-                        } else if let Ok(Some((events, finished))) =
-                            session.auto_lock_ai_others_pick(preset, &is_ai_managed)
-                        {
-                            transition_events = events;
-                            finished_result = finished;
-                        }
-                    }
-                } else if !enabled && let Some(session) = room.active_match.as_mut() {
-                    // Allow fresh timeout scheduling if control returns to human on active prompt.
-                    session.scheduled_ai_prompt = None;
-                    session.scheduled_timeout_prompt = None;
-                }
-
-                self.sync_room_phase_and_broadcast(
-                    room,
-                    &transition_events,
-                    finished_result,
-                    true,
-                    &runtime,
-                );
-            }
-
-            RoomControl::ReclaimSeat => {
-                let room = reg
-                    .rooms
-                    .get_mut(&room_id)
-                    .expect("default room must exist");
-                if !matches!(room.phase, RoomPhase::Drafting | RoomPhase::Playing) {
-                    send_error(
-                        &conn.tx,
-                        ErrorCode::InvalidPhase,
-                        "仅在对局进行中可接回席位控制权",
-                    );
-                    return;
-                }
-                room.members[caller_idx].ai_takeover = false;
-                if let Some(session) = room.active_match.as_mut() {
-                    session.scheduled_ai_prompt = None;
-                    session.scheduled_timeout_prompt = None;
-                }
-                room.broadcast_snapshot();
-                room.send_game_frame_to_member(caller_idx, &[]);
-                self.schedule_playing_tasks(room, &runtime);
-            }
-
-            RoomControl::AbortMatch { confirmed } => {
-                let room = reg
-                    .rooms
-                    .get_mut(&room_id)
-                    .expect("default room must exist");
-                if room.host_member_id.as_ref() != Some(&caller_member_id) {
-                    send_error(&conn.tx, ErrorCode::NotHost, "仅房主可以中止对局");
-                    return;
-                }
-                if !matches!(room.phase, RoomPhase::Drafting | RoomPhase::Playing) {
-                    send_error(
-                        &conn.tx,
-                        ErrorCode::InvalidPhase,
-                        "当前没有进行中的对局可中止",
-                    );
-                    return;
-                }
-                if !confirmed {
-                    send_error(
-                        &conn.tx,
-                        ErrorCode::ConfirmationRequired,
-                        "请再次确认后再中止当前对局",
-                    );
-                    return;
-                }
-
-                room.next_generation += 1;
-                room.active_match = None;
-                room.phase = RoomPhase::Lobby;
-                for member in &mut room.members {
-                    member.ai_takeover = false;
-                }
-                room.broadcast_snapshot();
-            }
-
-            RoomControl::Rematch => {
-                let room = reg
-                    .rooms
-                    .get_mut(&room_id)
-                    .expect("default room must exist");
-                if room.host_member_id.as_ref() != Some(&caller_member_id) {
-                    send_error(&conn.tx, ErrorCode::NotHost, "仅房主可以发起再来一局");
-                    return;
-                }
-                if room.phase != RoomPhase::Finished {
-                    send_error(
-                        &conn.tx,
-                        ErrorCode::InvalidPhase,
-                        "仅对局结束后可发起再来一局",
-                    );
-                    return;
-                }
-
-                room.next_generation += 1;
-                room.active_match = None;
-                room.phase = RoomPhase::Lobby;
-                // Keep all currently online humans and room settings; clean up disconnected ghosts.
-                room.members.retain(|m| m.active_conn.is_some());
-                for member in &mut room.members {
-                    member.ai_takeover = false;
-                }
-                if room
-                    .host_member_id
-                    .as_ref()
-                    .is_none_or(|hid| room.find_member_by_id(hid).is_none())
-                {
-                    room.promote_next_host();
-                }
-                room.broadcast_snapshot();
-            }
+        Self {
+            core: Arc::new(Mutex::new(core)),
+            conns: Arc::new(Mutex::new(HashMap::new())),
+            ai_seats: Arc::new(std::array::from_fn(
+                |_| Mutex::new(SeatAiRuntime::default()),
+            )),
+            replays_dir: Arc::new(replays_dir),
         }
     }
 
-    pub async fn submit_action(&self, conn: &ConnContext, prompt_id: PromptId, action: Action) {
-        let mut reg = self.inner.lock().await;
-        let room_id = reg.default_room_id.clone();
-        let runtime = reg.runtime.clone();
-
-        let room = reg
-            .rooms
-            .get_mut(&room_id)
-            .expect("default room must exist");
-
-        let Some(caller_idx) = room.find_member_by_conn(conn.conn_id) else {
-            send_action_rejected(&conn.tx, prompt_id, "当前房间尚未进入对局决策阶段");
-            return;
+    pub fn register_connection(&self, tx: WsSender) -> u64 {
+        let conn_id = {
+            let mut core = self.core.lock().expect("room core mutex poisoned");
+            core.allocate_conn_id()
         };
-        if !matches!(room.phase, RoomPhase::Drafting | RoomPhase::Playing) {
-            send_action_rejected(&conn.tx, prompt_id, "当前房间尚未进入对局决策阶段");
-            return;
-        }
-        if room.members[caller_idx].ai_takeover {
-            send_action_rejected(
-                &conn.tx,
-                prompt_id,
-                "当前席位正处于 AI 托管状态，请先接回控制权",
-            );
-            return;
-        }
-
-        let caller_member_id = room.members[caller_idx].member_id.clone();
-        let preset = room.settings.ai_preset;
-        let ai_managed = room.ai_managed_set();
-        let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
-
-        let Some(session) = room.active_match.as_mut() else {
-            send_action_rejected(&conn.tx, prompt_id, "当前没有活跃对局");
-            return;
-        };
-        let Some(caller_seat) = session.seat_of(&caller_member_id) else {
-            send_action_rejected(&conn.tx, prompt_id, "当前会话未分配对局席位");
-            return;
-        };
-
-        let result: Result<(Vec<GameEvent>, Option<MatchResult>), String> =
-            if session.state.status == MatchStatus::Drafting {
-                if session.parallel_draft.is_some() {
-                    match session.submit_parallel_draft_pick(caller_seat, prompt_id, action) {
-                        Ok(Some(res)) => Ok(res),
-                        Ok(None) => Ok((Vec::new(), None)),
-                        Err(reason) => Err(reason),
-                    }
-                } else {
-                    // Stage 1: LordPick.
-                    match session.apply_validated_step(caller_seat, prompt_id, action) {
-                        Ok((_lord_events, None)) => {
-                            match session.enter_parallel_others_pick(preset, &is_ai_managed) {
-                                Ok(Some(res)) => Ok(res),
-                                Ok(None) => Ok((Vec::new(), None)),
-                                Err(reason) => Err(reason),
-                            }
-                        }
-                        Ok(finished) => Ok(finished),
-                        Err(reason) => Err(reason),
-                    }
-                }
-            } else {
-                session.apply_validated_step(caller_seat, prompt_id, action)
-            };
-
-        match result {
-            Ok((events, finished)) => {
-                self.sync_room_phase_and_broadcast(room, &events, finished, false, &runtime);
-            }
-            Err(reason) => {
-                send_action_rejected(&conn.tx, prompt_id, reason);
-            }
-        }
+        let mut conns = self.conns.lock().expect("conns mutex poisoned");
+        conns.insert(conn_id, tx);
+        conn_id
     }
 
-    pub async fn disconnect(&self, conn_id: u64) {
-        let mut reg = self.inner.lock().await;
-        let room_id = reg.default_room_id.clone();
-        let room = reg
-            .rooms
-            .get_mut(&room_id)
-            .expect("default room must exist");
-
-        // Only detach if `conn_id` is still the active connection for that member.
-        if let Some(idx) = room.find_member_by_conn(conn_id) {
-            room.members[idx].active_conn = None;
-            room.broadcast_snapshot();
-        }
+    pub fn join_room(&self, conn_id: u64, nickname: String, session_token: Option<String>) {
+        let effects = {
+            let mut core = self.core.lock().expect("room core mutex poisoned");
+            core.join_room(conn_id, nickname, session_token)
+        };
+        self.execute_effects(effects);
     }
 
-    fn sync_room_phase_and_broadcast(
-        &self,
-        room: &mut Room,
-        raw_events: &[GameEvent],
-        finished_result: Option<MatchResult>,
-        force_snapshot: bool,
-        runtime: &RoomRuntimeConfig,
-    ) {
-        if let Some(result) = finished_result {
-            room.phase = RoomPhase::Finished;
-            let replay_info = room.active_match.as_mut().and_then(|session| {
-                match session.finalize_and_persist_replay(result, &runtime.replays_dir) {
-                    Ok(info) => Some(info),
-                    Err(err) => {
-                        error!(error = %err, "failed to persist replay JSON to disk");
-                        None
-                    }
-                }
-            });
-            room.broadcast_snapshot();
-            room.broadcast_game_frames(raw_events);
-            if let Some(info) = replay_info {
-                room.broadcast_replay_ready(&info);
-            }
-            return;
-        }
+    pub fn handle_room_control(&self, conn_id: u64, is_loopback: bool, control: RoomControl) {
+        let effects = {
+            let mut core = self.core.lock().expect("room core mutex poisoned");
+            core.handle_room_control(conn_id, is_loopback, control)
+        };
+        self.execute_effects(effects);
+    }
 
-        let target_phase =
-            room.active_match
-                .as_ref()
-                .map_or(RoomPhase::Lobby, |s| match s.state.status {
-                    MatchStatus::Drafting => RoomPhase::Drafting,
-                    MatchStatus::Playing => RoomPhase::Playing,
-                    MatchStatus::Finished => RoomPhase::Finished,
-                });
-        let phase_changed = room.phase != target_phase;
-        room.phase = target_phase;
+    pub fn submit_action(&self, conn_id: u64, prompt_id: PromptId, action: Action) {
+        let effects = {
+            let mut core = self.core.lock().expect("room core mutex poisoned");
+            core.submit_action(conn_id, prompt_id, action)
+        };
+        self.execute_effects(effects);
+    }
 
-        if force_snapshot
-            || phase_changed
-            || matches!(room.phase, RoomPhase::Drafting | RoomPhase::Finished)
+    pub fn disconnect(&self, conn_id: u64) {
         {
-            room.broadcast_snapshot();
+            let mut conns = self.conns.lock().expect("conns mutex poisoned");
+            conns.remove(&conn_id);
         }
-        room.broadcast_game_frames(raw_events);
+        let effects = {
+            let mut core = self.core.lock().expect("room core mutex poisoned");
+            core.disconnect(conn_id)
+        };
+        self.execute_effects(effects);
+    }
 
-        if room.phase == RoomPhase::Playing {
-            self.schedule_playing_tasks(room, runtime);
+    fn send_to_conn(&self, conn_id: u64, cmd: WsCommand, remove_sender: bool) {
+        let tx = {
+            let mut conns = self.conns.lock().expect("conns mutex poisoned");
+            if remove_sender {
+                conns.remove(&conn_id)
+            } else {
+                conns.get(&conn_id).cloned()
+            }
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(cmd);
         }
     }
 
-    fn schedule_playing_tasks(&self, room: &mut Room, runtime: &RoomRuntimeConfig) {
-        if room.phase != RoomPhase::Playing {
-            return;
-        }
-        let ai_managed = room.ai_managed_set();
-        let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
-
-        let Some(session) = room.active_match.as_mut() else {
-            return;
-        };
-        let Some(prompt) = current_prompt(&session.state) else {
-            return;
-        };
-
-        let generation = session.generation;
-        if session.is_seat_ai_controlled(prompt.seat, &is_ai_managed) {
-            if session.scheduled_ai_prompt == Some(prompt.id) {
-                return;
-            }
-            session.scheduled_ai_prompt = Some(prompt.id);
-            let delay_ms = runtime
-                .ai_delay_override
-                .unwrap_or(room.settings.ai_min_step_delay_ms);
-            let preset = room.settings.ai_preset;
-            let step_seed = session.step_seed(prompt.id);
-            // Zero-cheating boundary: AI task receives ONLY the acting seat's projected `PlayerView`.
-            let view = project_view(&session.state, ViewerScope::Seat(prompt.seat));
-            let hub = self.clone();
-            let seat = prompt.seat;
-            let prompt_id = prompt.id;
-
-            tokio::spawn(async move {
-                let chosen = sgs_ai::choose_action(&view, preset, step_seed);
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(u64::from(delay_ms))).await;
-                } else {
-                    tokio::task::yield_now().await;
+    fn execute_effects(&self, effects: Vec<RoomEffect>) {
+        for effect in effects {
+            match effect {
+                RoomEffect::Send { conn_id, msg } => {
+                    self.send_to_conn(conn_id, WsCommand::Send(msg), false);
                 }
-                hub.complete_scheduled_step(generation, seat, prompt_id, true, Some(chosen))
-                    .await;
-            });
-        } else if let Some(secs) = room.settings.human_turn_timeout_secs {
-            if session.scheduled_timeout_prompt == Some(prompt.id) {
-                return;
-            }
-            session.scheduled_timeout_prompt = Some(prompt.id);
-            let dur = runtime
-                .human_timeout_override
-                .unwrap_or_else(|| Duration::from_secs(u64::from(secs)));
-            let hub = self.clone();
-            let seat = prompt.seat;
-            let prompt_id = prompt.id;
+                RoomEffect::SendAndClose { conn_id, msg } => {
+                    self.send_to_conn(conn_id, WsCommand::SendAndClose(msg), true);
+                }
+                RoomEffect::ScheduleAi(spec) => {
+                    let hub = self.clone();
+                    let ai_seats = Arc::clone(&self.ai_seats);
+                    tokio::spawn(async move {
+                        let AiTaskSpec {
+                            key,
+                            purpose,
+                            view,
+                            determinizer,
+                            event_sync,
+                            preset,
+                            budget,
+                            min_delay_ms,
+                            step_seed,
+                        } = *spec;
+                        let TaskKey {
+                            generation,
+                            task_token,
+                            seat,
+                            prompt_id,
+                        } = key;
+                        debug!(
+                            generation,
+                            task_token,
+                            seat = ?seat,
+                            prompt_id = ?prompt_id,
+                            purpose = ?purpose,
+                            preset = ?preset,
+                            budget = ?budget,
+                            "running off-mutex stateful AiSeat decision task"
+                        );
+                        let started = Instant::now();
+                        let chosen = match tokio::task::spawn_blocking(move || {
+                            let mut runtime = ai_seats[seat.index()]
+                                .lock()
+                                .expect("ai seat mutex poisoned");
 
-            tokio::spawn(async move {
-                tokio::time::sleep(dur).await;
-                hub.complete_scheduled_step(generation, seat, prompt_id, false, None)
-                    .await;
-            });
+                            if generation < runtime.generation
+                                || (generation == runtime.generation
+                                    && task_token <= runtime.last_task_token)
+                            {
+                                return None;
+                            }
+
+                            if generation != runtime.generation {
+                                runtime.generation = generation;
+                                runtime.last_task_token = 0;
+                                runtime.ai = None;
+                            }
+                            runtime.last_task_token = task_token;
+
+                            let ai = runtime.ai.get_or_insert_with(|| AiSeat::new(seat, preset));
+                            ai.set_preset(preset);
+                            match &event_sync {
+                                AiEventSync::Rebuild(history) => ai.rebuild_from_history(history),
+                                AiEventSync::Incremental(delta) => {
+                                    for ev in delta {
+                                        ai.observe(ev);
+                                    }
+                                }
+                            }
+                            Some(ai.decide(&view, Some(determinizer), budget, step_seed))
+                        })
+                        .await
+                        {
+                            Ok(Some(action)) => action,
+                            Ok(None) => return,
+                            Err(err) => {
+                                error!(error = %err, "AI spawn_blocking task failed");
+                                return;
+                            }
+                        };
+
+                        if min_delay_ms > 0 {
+                            let target = Duration::from_millis(u64::from(min_delay_ms));
+                            if let Some(remaining) = target.checked_sub(started.elapsed())
+                                && !remaining.is_zero()
+                            {
+                                tokio::time::sleep(remaining).await;
+                            }
+                        } else {
+                            tokio::task::yield_now().await;
+                        }
+
+                        let next_effects = {
+                            let mut core = hub.core.lock().expect("room core mutex poisoned");
+                            core.on_ai_action_completed(key, chosen)
+                        };
+                        hub.execute_effects(next_effects);
+                    });
+                }
+                RoomEffect::ScheduleTimeout(spec) => {
+                    let hub = self.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(spec.duration).await;
+                        let next_effects = {
+                            let mut core = hub.core.lock().expect("room core mutex poisoned");
+                            core.on_timeout(spec.key)
+                        };
+                        hub.execute_effects(next_effects);
+                    });
+                }
+                RoomEffect::PersistReplay(task) => {
+                    let hub = self.clone();
+                    let replays_dir = Arc::clone(&self.replays_dir);
+                    tokio::spawn(async move {
+                        let generation = task.generation;
+                        let ready_info = task.ready_info.clone();
+                        let persist_result = tokio::task::spawn_blocking(move || {
+                            persist_replay_to_disk(&replays_dir, &task)
+                        })
+                        .await;
+                        match persist_result {
+                            Ok(Ok(())) => {
+                                let next_effects = {
+                                    let mut core =
+                                        hub.core.lock().expect("room core mutex poisoned");
+                                    core.on_replay_persisted(generation, ready_info)
+                                };
+                                hub.execute_effects(next_effects);
+                            }
+                            Ok(Err(err)) => {
+                                error!(error = %err, "failed to persist replay JSON to disk");
+                            }
+                            Err(err) => {
+                                error!(error = %err, "replay persistence spawn_blocking task failed");
+                            }
+                        }
+                    });
+                }
+            }
         }
     }
+}
 
-    async fn complete_scheduled_step(
-        &self,
-        generation: u64,
-        seat: Seat,
-        prompt_id: PromptId,
-        expect_ai_controlled: bool,
-        ai_candidate: Option<Action>,
-    ) {
-        let mut reg = self.inner.lock().await;
-        let room_id = reg.default_room_id.clone();
-        let runtime = reg.runtime.clone();
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::Duration;
 
-        let room = reg
-            .rooms
-            .get_mut(&room_id)
-            .expect("default room must exist");
-        if room.phase != RoomPhase::Playing {
-            return;
-        }
-        let ai_managed = room.ai_managed_set();
-        let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
+    use sgs_core::{MatchStatus, PromptKind, Replay};
+    use tempfile::TempDir;
+    use tokio::time::timeout;
 
-        let Some(session) = room.active_match.as_mut() else {
-            return;
+    use super::*;
+    use crate::protocol::{AiPreset, MemberId, RoomPhase, RoomSettings};
+
+    async fn recv_cmd(rx: &mut mpsc::UnboundedReceiver<WsCommand>) -> WsCommand {
+        timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("timed out waiting for WsCommand")
+            .expect("channel closed unexpectedly")
+    }
+
+    #[tokio::test]
+    async fn room_hub_offloads_ai_and_persists_replay_to_disk_before_emitting_replay_ready() {
+        let tmp = TempDir::new().unwrap();
+        let hub = RoomHub::new(
+            "TEST-1234".to_owned(),
+            tmp.path().to_path_buf(),
+            Some(2026_0501),
+            Some(0),
+            None,
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let conn_id = hub.register_connection(tx);
+        hub.join_room(conn_id, "曹操".to_owned(), None);
+
+        let member_id: MemberId = match recv_cmd(&mut rx).await {
+            WsCommand::Send(ServerMessage::SessionAssigned { member_id, .. }) => member_id,
+            other => panic!("expected SessionAssigned, got {other:?}"),
         };
-        if session.generation != generation {
-            return;
-        }
-        let Some(prompt) = current_prompt(&session.state) else {
-            return;
-        };
-        if prompt.id != prompt_id || prompt.seat != seat {
-            return;
-        }
-        if session.is_seat_ai_controlled(seat, &is_ai_managed) != expect_ai_controlled {
-            return;
-        }
+        let _ = recv_cmd(&mut rx).await; // Lobby RoomSnapshot
 
-        let (step_seat, step_pid, action) = match ai_candidate {
-            Some(candidate) => {
-                let valid = if validate_action(&session.state, &prompt, &candidate).is_ok() {
-                    candidate
-                } else {
-                    let mut legal = Vec::new();
-                    legal_actions(&session.state, &prompt, &mut legal);
-                    legal.into_iter().next().unwrap_or(Action::Pass)
-                };
-                (seat, prompt_id, valid)
-            }
-            None => match session.choose_timeout_fallback_action() {
-                Some(fallback) => fallback,
-                None => return,
+        hub.handle_room_control(conn_id, true, RoomControl::StartMatch);
+        hub.handle_room_control(
+            conn_id,
+            true,
+            RoomControl::SetAiManaged {
+                member_id,
+                enabled: true,
             },
+        );
+
+        let mut saw_finished_frame = false;
+        let mut saw_finished_snapshot = false;
+        let replay_ready = loop {
+            match recv_cmd(&mut rx).await {
+                WsCommand::Send(ServerMessage::RoomSnapshot { room }) => {
+                    if room.phase == RoomPhase::Finished {
+                        saw_finished_snapshot = true;
+                    }
+                }
+                WsCommand::Send(ServerMessage::GameFrame { view, .. }) => {
+                    if view.status == MatchStatus::Finished {
+                        saw_finished_frame = true;
+                    }
+                }
+                WsCommand::Send(ServerMessage::ReplayReady {
+                    match_id,
+                    result,
+                    final_state_hash_hex,
+                    total_actions,
+                }) => {
+                    // Invariant: Finished snapshot + GameFrame already emitted, AND file already on disk!
+                    assert!(saw_finished_snapshot);
+                    assert!(saw_finished_frame);
+                    let replay_path = tmp.path().join(format!("{match_id}.json"));
+                    assert!(
+                        replay_path.exists(),
+                        "Replay JSON must already exist on disk when ReplayReady arrives"
+                    );
+                    break (match_id, result, final_state_hash_hex, total_actions);
+                }
+                WsCommand::Send(_) => {}
+                WsCommand::SendAndClose(msg) => panic!("unexpected close: {msg:?}"),
+            }
         };
 
-        match session.apply_validated_step(step_seat, step_pid, action) {
-            Ok((events, finished)) => {
-                self.sync_room_phase_and_broadcast(room, &events, finished, false, &runtime);
+        let (match_id, result, hash_hex, total_actions) = replay_ready;
+        let json = fs::read_to_string(tmp.path().join(format!("{match_id}.json"))).unwrap();
+        let replay = Replay::from_json(&json).expect("valid Replay JSON");
+        let trace = replay.verify_and_replay().expect("bit-exact replay");
+        assert_eq!(trace.result, result);
+        assert_eq!(trace.total_steps, total_actions as usize);
+        assert_eq!(format!("0x{:016x}", trace.final_state_hash), hash_hex);
+    }
+
+    #[tokio::test]
+    async fn room_hub_drives_stateful_ai_seat_across_mid_match_takeover_and_rematch() {
+        let tmp = TempDir::new().unwrap();
+        let hub = RoomHub::new(
+            "TEST-5678".to_owned(),
+            tmp.path().to_path_buf(),
+            Some(2026_0520),
+            Some(0),
+            None,
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let conn_id = hub.register_connection(tx);
+        hub.join_room(conn_id, "刘备".to_owned(), None);
+
+        let member_id: MemberId = match recv_cmd(&mut rx).await {
+            WsCommand::Send(ServerMessage::SessionAssigned { member_id, .. }) => member_id,
+            other => panic!("expected SessionAssigned, got {other:?}"),
+        };
+        let _ = recv_cmd(&mut rx).await; // Lobby RoomSnapshot
+
+        hub.handle_room_control(
+            conn_id,
+            true,
+            RoomControl::UpdateSettings {
+                settings: RoomSettings {
+                    ai_preset: AiPreset::Fast,
+                    ai_max_think_ms: 1500,
+                    ai_min_step_delay_ms: 0,
+                    human_turn_timeout_secs: None,
+                },
+            },
+        );
+        let _ = recv_cmd(&mut rx).await; // Updated Lobby RoomSnapshot
+
+        // Match 1: human completes draft manually, waits for a Playing prompt (while 7 AI seats
+        // run via spawn_blocking stateful AiSeats), then hands over via mid-match SetAiManaged(true).
+        hub.handle_room_control(conn_id, true, RoomControl::StartMatch);
+        let mut human_seat = None;
+        let mut took_over = false;
+        let match1_replay = loop {
+            match recv_cmd(&mut rx).await {
+                WsCommand::Send(ServerMessage::GameFrame { view, .. }) => {
+                    if human_seat.is_none() {
+                        human_seat = view.viewer_seat;
+                    }
+                    if let Some(prompt) = &view.my_prompt {
+                        match &prompt.kind {
+                            PromptKind::DraftLord { candidates }
+                            | PromptKind::DraftOther { candidates, .. } => {
+                                hub.submit_action(
+                                    conn_id,
+                                    prompt.id,
+                                    Action::PickGeneral {
+                                        general_id: candidates[0],
+                                    },
+                                );
+                            }
+                            _ if !took_over => {
+                                took_over = true;
+                                hub.handle_room_control(
+                                    conn_id,
+                                    true,
+                                    RoomControl::SetAiManaged {
+                                        member_id: member_id.clone(),
+                                        enabled: true,
+                                    },
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                WsCommand::Send(ServerMessage::ReplayReady {
+                    match_id,
+                    result,
+                    final_state_hash_hex,
+                    total_actions,
+                }) => break (match_id, result, final_state_hash_hex, total_actions),
+                WsCommand::Send(_) => {}
+                WsCommand::SendAndClose(msg) => panic!("unexpected close: {msg:?}"),
             }
-            Err(err) => {
-                let label = if expect_ai_controlled {
-                    "AI step"
-                } else {
-                    "human timeout fallback"
-                };
-                error!(error = %err, "{label} failed unexpectedly");
+        };
+        assert!(
+            took_over,
+            "human must reach a Playing prompt and trigger mid-match SetAiManaged(true)"
+        );
+        let human_seat = human_seat.expect("human was assigned a seat");
+
+        // Verify the taken-over seat's RoomHub AiSeat actually absorbed match history & ran in gen 1.
+        let gen1_state = {
+            let rt = hub.ai_seats[human_seat.index()]
+                .lock()
+                .expect("ai seat mutex");
+            let ai = rt
+                .ai
+                .as_ref()
+                .expect("RoomHub must instantiate stateful AiSeat for taken-over seat");
+            (rt.generation, ai.preset(), ai.observed_events())
+        };
+        assert_eq!(gen1_state.1, AiPreset::Fast);
+        assert!(
+            gen1_state.2 > 0,
+            "stateful AiSeat must have observed emit-time ViewEvents from history"
+        );
+
+        let (m1_id, m1_res, m1_hash, m1_actions) = match1_replay;
+        let m1_json = fs::read_to_string(tmp.path().join(format!("{m1_id}.json"))).unwrap();
+        let m1_trace = Replay::from_json(&m1_json)
+            .expect("valid match 1 Replay JSON")
+            .verify_and_replay()
+            .expect("match 1 bit-exact replay");
+        assert_eq!(m1_trace.result, m1_res);
+        assert_eq!(m1_trace.total_steps, m1_actions as usize);
+        assert_eq!(format!("0x{:016x}", m1_trace.final_state_hash), m1_hash);
+
+        // Rematch + change AiPreset -> Standard -> start Match 2 (new generation resets AiSeats cleanly!).
+        hub.handle_room_control(conn_id, true, RoomControl::Rematch);
+        hub.handle_room_control(
+            conn_id,
+            true,
+            RoomControl::UpdateSettings {
+                settings: RoomSettings {
+                    ai_preset: AiPreset::Standard,
+                    ai_max_think_ms: 2500,
+                    ai_min_step_delay_ms: 0,
+                    human_turn_timeout_secs: None,
+                },
+            },
+        );
+        hub.handle_room_control(conn_id, true, RoomControl::StartMatch);
+        hub.handle_room_control(
+            conn_id,
+            true,
+            RoomControl::SetAiManaged {
+                member_id,
+                enabled: true,
+            },
+        );
+
+        let match2_replay = loop {
+            match recv_cmd(&mut rx).await {
+                WsCommand::Send(ServerMessage::ReplayReady {
+                    match_id,
+                    result,
+                    final_state_hash_hex,
+                    total_actions,
+                }) => break (match_id, result, final_state_hash_hex, total_actions),
+                WsCommand::Send(_) => {}
+                WsCommand::SendAndClose(msg) => panic!("unexpected close: {msg:?}"),
+            }
+        };
+
+        let (m2_id, m2_res, m2_hash, m2_actions) = match2_replay;
+        assert_ne!(m2_id, m1_id);
+        let m2_json = fs::read_to_string(tmp.path().join(format!("{m2_id}.json"))).unwrap();
+        let m2_trace = Replay::from_json(&m2_json)
+            .expect("valid match 2 Replay JSON")
+            .verify_and_replay()
+            .expect("match 2 bit-exact replay");
+        assert_eq!(m2_trace.result, m2_res);
+        assert_eq!(m2_trace.total_steps, m2_actions as usize);
+        assert_eq!(format!("0x{:016x}", m2_trace.final_state_hash), m2_hash);
+
+        // Verify Match 2 advanced generation and updated AiPreset to Standard across active AI seats.
+        let mut saw_gen2_standard = false;
+        for slot in hub.ai_seats.iter() {
+            let rt = slot.lock().expect("ai seat mutex");
+            if rt.generation > gen1_state.0
+                && let Some(ai) = &rt.ai
+                && ai.preset() == AiPreset::Standard
+                && ai.observed_events() > 0
+            {
+                saw_gen2_standard = true;
             }
         }
+        assert!(
+            saw_gen2_standard,
+            "Rematch + StartMatch must reset RoomHub AiSeats for the new generation and updated preset"
+        );
     }
-}
-
-fn validate_settings(settings: &RoomSettings) -> Result<(), &'static str> {
-    if !(100..=30_000).contains(&settings.ai_max_think_ms) {
-        return Err("AI 单步最大思考时长须在 100 至 30000 毫秒之间");
-    }
-    if settings.ai_min_step_delay_ms > 5_000 {
-        return Err("AI 最小展示步进间隔须在 0 至 5000 毫秒之间");
-    }
-    if let Some(secs) = settings.human_turn_timeout_secs
-        && !(10..=300).contains(&secs)
-    {
-        return Err("真人步时上限须在 10 至 300 秒之间");
-    }
-    Ok(())
-}
-
-fn send_error(tx: &WsSender, code: ErrorCode, reason: impl Into<String>) {
-    let _ = tx.send(WsCommand::Send(ServerMessage::Error {
-        code,
-        reason: reason.into(),
-    }));
-}
-
-fn send_action_rejected(tx: &WsSender, prompt_id: PromptId, reason: impl Into<String>) {
-    let _ = tx.send(WsCommand::Send(ServerMessage::ActionRejected {
-        prompt_id,
-        reason: reason.into(),
-    }));
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn random_u64() -> u64 {
-    let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable");
-    u64::from_le_bytes(bytes)
-}
-
-fn random_hex(byte_len: usize) -> String {
-    let mut bytes = vec![0u8; byte_len];
-    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable");
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(byte_len * 2);
-    for b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-/// Generate a human-readable one-time admin host takeover passcode (e.g. `K7M9-P4X2`).
-pub fn generate_admin_passcode() -> String {
-    let mut raw = [0u8; 8];
-    getrandom::fill(&mut raw).expect("OS CSPRNG unavailable");
-    let mut out = String::with_capacity(9);
-    for (i, b) in raw.into_iter().enumerate() {
-        if i == 4 {
-            out.push('-');
-        }
-        out.push(PASSCODE_ALPHABET[(b as usize) % PASSCODE_ALPHABET.len()] as char);
-    }
-    out
 }
