@@ -9,16 +9,16 @@ use crate::deck::card_def;
 use crate::engine::decision::{CardPool, Decision};
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::skills::{
-    is_hand_or_equip, is_phase_once_used, mark_limited_skill_used, mark_phase_once_used,
-    push_skill_action, replace_top_skill_action, seat_has_active_skill, subject_lose_hp_frame,
-    subject_multi_trick_frame, subject_multi_trick_frame_mut, subject_phase_frame,
-    subject_phase_frame_mut, subject_slash_frame, subject_slash_frame_mut,
+    hand_and_equip_cards, is_hand_or_equip, is_phase_once_used, mark_limited_skill_used,
+    mark_phase_once_used, push_skill_action, replace_top_skill_action, seat_has_active_skill,
+    subject_lose_hp_frame, subject_multi_trick_frame, subject_multi_trick_frame_mut,
+    subject_phase_frame, subject_phase_frame_mut, subject_slash_frame, subject_slash_frame_mut,
 };
 use crate::engine::{combat, judge};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
     Action, ActionError, ChooseOptionReason, PromptOptionKey, SelectCardsReason,
-    SelectTargetsReason, SkillSource, UsableSkillHint,
+    SelectTargetsReason, SkillOptionHint, UsableSkillHint,
 };
 use crate::queries::{
     ZoneFilter, alive_seats_in_order, has_delayed_trick, in_attack_range, is_valid_card_target,
@@ -131,46 +131,57 @@ pub(crate) fn collect_active_skill_hints(
 ) {
     if seat_has_active_skill(state, seat, SkillId::Zhiheng)
         && !is_phase_once_used(state, seat, SkillId::Zhiheng)
-        && seat_has_pickable_card(
-            state,
-            seat,
-            seat,
-            ZoneFilter::HAND_AND_EQUIP,
-            MoveReason::Discard,
-        )
     {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Zhiheng,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+        let eligible_cards = hand_and_equip_cards(state, seat);
+        if !eligible_cards.is_empty() {
+            let max_cards = eligible_cards.len().min(u8::MAX as usize) as u8;
+            hints.push(UsableSkillHint::active_general(
+                SkillId::Zhiheng,
+                eligible_cards,
+                1,
+                max_cards,
+                Vec::new(),
+                0,
+                0,
+            ));
+        }
     }
     if seat_has_active_skill(state, seat, SkillId::Kurou)
         && !is_phase_once_used(state, seat, SkillId::Kurou)
-        && seat_has_pickable_card(
-            state,
-            seat,
-            seat,
-            ZoneFilter::HAND_AND_EQUIP,
-            MoveReason::Discard,
-        )
     {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Kurou,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+        let eligible_cards = hand_and_equip_cards(state, seat);
+        if !eligible_cards.is_empty() {
+            hints.push(UsableSkillHint::active_general(
+                SkillId::Kurou,
+                eligible_cards,
+                1,
+                1,
+                Vec::new(),
+                0,
+                0,
+            ));
+        }
     }
     if seat_has_active_skill(state, seat, SkillId::Fanjian)
         && !is_phase_once_used(state, seat, SkillId::Fanjian)
         && !state.zones.hand(seat).is_empty()
-        && alive_seats_in_order(state, seat).iter().any(|&t| t != seat)
     {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Fanjian,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+        let valid_targets: Vec<Seat> = alive_seats_in_order(state, seat)
+            .iter()
+            .copied()
+            .filter(|&t| t != seat)
+            .collect();
+        if !valid_targets.is_empty() {
+            hints.push(UsableSkillHint::active_general(
+                SkillId::Fanjian,
+                state.zones.hand(seat).to_vec(),
+                1,
+                1,
+                valid_targets,
+                1,
+                1,
+            ));
+        }
     }
     guose_collect_hint(state, seat, hints);
 }
@@ -754,44 +765,74 @@ fn guose_collect_hint(state: &GameState, seat: Seat, hints: &mut Vec<UsableSkill
     {
         return;
     }
-    let mut any_use_diamond = None;
-    let mut any_discard_diamond = false;
+    let mut mode0_cards = Vec::new();
+    let mut mode1_cards = Vec::new();
     for &c in state.zones.hand(seat) {
         if is_guose_card(state, seat, c, false) {
-            any_discard_diamond = true;
+            mode1_cards.push(c);
         }
-        if any_use_diamond.is_none() && is_guose_card(state, seat, c, true) {
-            any_use_diamond = Some(c);
+        if is_guose_card(state, seat, c, true) {
+            mode0_cards.push(c);
         }
     }
     for slot in EquipSlot::ALL {
         if let Some(c) = state.zones.equip(seat, slot)
             && is_guose_card(state, seat, c, false)
         {
-            any_discard_diamond = true;
-            if any_use_diamond.is_none() {
-                any_use_diamond = Some(c);
-            }
+            mode1_cards.push(c);
+            mode0_cards.push(c);
         }
     }
-    let can_mode0 = any_use_diamond.is_some_and(|c| {
-        let play = CardPlay::from_virtual(CardKind::Indulgence, &[c], Some(SkillId::Guose));
-        alive_seats_in_order(state, seat)
+
+    let mut options = Vec::new();
+    if let Some(&rep_card) = mode0_cards.first() {
+        let play = CardPlay::from_virtual(CardKind::Indulgence, &[rep_card], Some(SkillId::Guose));
+        let targets: Vec<Seat> = alive_seats_in_order(state, seat)
             .iter()
             .copied()
-            .any(|t| is_valid_card_target(state, seat, &play, t))
-    });
-    let can_mode1 = any_discard_diamond
-        && alive_seats_in_order(state, seat)
+            .filter(|&t| is_valid_card_target(state, seat, &play, t))
+            .collect();
+        if !targets.is_empty() {
+            options.push(SkillOptionHint {
+                option: 0,
+                eligible_cards: mode0_cards,
+                valid_targets: targets,
+            });
+        }
+    }
+    if !mode1_cards.is_empty() {
+        let targets: Vec<Seat> = alive_seats_in_order(state, seat)
             .iter()
             .copied()
-            .any(|t| has_delayed_trick(state, t, CardKind::Indulgence));
-    if can_mode0 || can_mode1 {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Guose,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+            .filter(|&t| has_delayed_trick(state, t, CardKind::Indulgence))
+            .collect();
+        if !targets.is_empty() {
+            options.push(SkillOptionHint {
+                option: 1,
+                eligible_cards: mode1_cards,
+                valid_targets: targets,
+            });
+        }
+    }
+    if !options.is_empty() {
+        let mut union_cards = Vec::new();
+        let mut union_targets = Vec::new();
+        for opt in &options {
+            for &c in &opt.eligible_cards {
+                if !union_cards.contains(&c) {
+                    union_cards.push(c);
+                }
+            }
+            for &t in &opt.valid_targets {
+                if !union_targets.contains(&t) {
+                    union_targets.push(t);
+                }
+            }
+        }
+        let mut hint =
+            UsableSkillHint::active_general(SkillId::Guose, union_cards, 1, 1, union_targets, 1, 1);
+        hint.options = options;
+        hints.push(hint);
     }
 }
 

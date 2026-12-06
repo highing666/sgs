@@ -41,23 +41,6 @@ pub(crate) fn seat_view(view: &PlayerView, seat: Seat) -> &SeatPublicView {
 }
 
 #[inline]
-pub(crate) fn is_kongcheng(sv: &SeatPublicView) -> bool {
-    general_has_skill(sv.general, SkillId::Kongcheng) && sv.hand_count == 0
-}
-
-#[inline]
-pub(crate) fn is_weimu_immune(sv: &SeatPublicView, color: CardColor) -> bool {
-    // Weimu is a Locked Skill: immune to Black Tricks & Delayed Tricks even when skills_sealed.
-    general_has_skill(sv.general, SkillId::Weimu) && color == CardColor::Black
-}
-
-#[inline]
-pub(crate) fn is_qicai_active(sv: &SeatPublicView) -> bool {
-    // Qicai is a Locked Skill: Armor & Horses cannot be discarded by others.
-    general_has_skill(sv.general, SkillId::Qicai)
-}
-
-#[inline]
 pub(crate) fn is_masochism_general(general: Option<GeneralId>) -> bool {
     general.is_some_and(|gid| {
         general_def(gid).skills.iter().any(|skill| {
@@ -89,22 +72,6 @@ pub(crate) fn equip_cards(sv: &SeatPublicView) -> Vec<(EquipSlot, CardView)> {
         out.push((EquipSlot::DefensiveHorse, c));
     }
     out
-}
-
-/// Whether `target` has at least one card that `actor` can discard (honoring `Qicai`).
-pub(crate) fn seat_has_discardable_card(actor: Seat, target: &SeatPublicView) -> bool {
-    if target.hand_count > 0 || !target.judge_zone.is_empty() {
-        return true;
-    }
-    if target.equips.weapon.is_some() {
-        return true;
-    }
-    if actor == target.seat || !is_qicai_active(target) {
-        return target.equips.armor.is_some()
-            || target.equips.offensive_horse.is_some()
-            || target.equips.defensive_horse.is_some();
-    }
-    false
 }
 
 /// Pure `PlayerView`-only hostility score for `target` from `view.my_role`'s perspective.

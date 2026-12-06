@@ -1,13 +1,18 @@
 import type {
+  CardId,
   ChooseOptionReason,
   ChooseZoneReason,
+  PlayerView,
   PromptOptionKey,
   RespondKind,
   RespondReason,
   RespondSkillHint,
+  Seat,
   SelectCardsReason,
   SelectTargetsReason,
+  SkillId,
   Timing,
+  UsableSkillHint,
 } from "../generated/protocol";
 import { CARD_KIND_NAMES } from "./cards";
 import { SKILL_DICT } from "./skills";
@@ -51,6 +56,69 @@ export function formatRespondSkillInstruction(hint: RespondSkillHint): string {
   const skillName = SKILL_DICT[hint.skill_id].name;
   const outputName = CARD_KIND_NAMES[hint.output_kind];
   return `${skillName}：请选择 ${hint.card_count} 张高亮牌视为【${outputName}】`;
+}
+
+const PLAY_SKILL_INSTRUCTIONS: Partial<Record<SkillId, string>> = {
+  Spear: "丈八蛇矛：请选择 2 张手牌并指定【杀】目标",
+  Wusheng: "武圣：请选择 1 张红色手牌或装备牌并指定【杀】目标",
+  Longdan: "龙胆：请选择 1 张【闪】并指定【杀】目标",
+  Huoji: "火计：请选择 1 张红色手牌并指定 1 名有手牌的目标",
+  Lianhuan: "连环：请选择 1 张梅花手牌，指定 1~2 名目标或直接重铸",
+  Qixi: "奇袭：请选择 1 张黑色手牌或装备牌并指定 1 名目标",
+  Luanji: "乱击：请选择 2 张同花色手牌视为使用【万箭齐发】",
+  Quhu: "驱虎：请指定 1 名体力大于你且有手牌的角色拼点",
+  Rende: "仁德：请选择至少 1 张手牌并指定 1 名其他角色交给对方",
+  Jijiang: "激将：请指定攻击范围内的【杀】目标（由其他蜀势力角色响应）",
+  Yijue: "义绝：请弃置 1 张牌并指定 1 名有手牌的其他角色",
+  Zhiheng: "制衡：请选择任意张手牌或装备牌弃置并摸等量牌",
+  Kurou: "苦肉：请选择 1 张手牌或装备牌弃置并失去 1 点体力",
+  Fanjian: "反间：请选择 1 张手牌并指定 1 名其他角色",
+  Guose: "国色：请选择模式，再选 1 张方块牌并指定目标",
+  Jieyin: "结姻：请选择 2 张手牌并指定 1 名已受伤男性角色",
+  Dimeng: "缔盟：请先选 2 名其他角色，再弃置两者手牌差张数的牌",
+  Tianyi: "天义：请指定 1 名有手牌的其他角色拼点",
+  Qingnang: "青囊：请选择 1 张手牌并指定 1 名已受伤角色回复 1 点体力",
+  Lijian: "离间：请选择 1 张牌，并依次指定 2 名男性角色（目标1 先打出【杀】）",
+  Huangtian: "黄天：请选择 1 张手牌【闪】或【闪电】交给主公张角",
+  Luanwu: "乱武（限定技）：点击确认立即发动，令所有其他角色使用【杀】或失去体力",
+};
+
+const PLAY_SKILL_OPTION_LABELS: Partial<
+  Record<SkillId, Record<number, string>>
+> = {
+  Guose: {
+    0: "贴【乐不思蜀】",
+    1: "弃场上【乐不思蜀】",
+  },
+};
+
+export function formatPlaySkillOptionLabel(
+  skillId: SkillId,
+  option: number,
+): string {
+  return PLAY_SKILL_OPTION_LABELS[skillId]?.[option] ?? `模式 ${option + 1}`;
+}
+
+export function formatPlaySkillInstruction(
+  hint: UsableSkillHint,
+  view: PlayerView,
+  selectedTargets: readonly Seat[],
+  selectedCardIds: readonly CardId[],
+): string {
+  if (
+    hint.card_count_rule === "TargetHandDiff" &&
+    selectedTargets.length === 2
+  ) {
+    const a = view.seats[selectedTargets[0]];
+    const b = view.seats[selectedTargets[1]];
+    const diff = a && b ? Math.abs(a.hand_count - b.hand_count) : 0;
+    const skillName = SKILL_DICT[hint.skill_id].name;
+    return `${skillName}：已选 ${selectedTargets[0] + 1}号位 与 ${selectedTargets[1] + 1}号位，需弃置 ${diff} 张牌（已选 ${selectedCardIds.length} 张）`;
+  }
+  return (
+    PLAY_SKILL_INSTRUCTIONS[hint.skill_id] ??
+    `【${SKILL_DICT[hint.skill_id].name}】请按高亮提示选择牌或目标`
+  );
 }
 
 export const CHOOSE_ZONE_REASON_NAMES: Record<ChooseZoneReason, string> = {

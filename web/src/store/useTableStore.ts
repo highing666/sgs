@@ -196,7 +196,7 @@ export const useTableStore = create<TableStoreState>((set, get) => ({
   },
 
   setActiveSkillOption: (option) =>
-    set({ activeSkillOption: option, selectedTargets: [] }),
+    set({ activeSkillOption: option, selectedCardIds: [], selectedTargets: [] }),
 
   clearSelection: () =>
     set({

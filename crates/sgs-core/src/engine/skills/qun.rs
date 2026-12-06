@@ -15,16 +15,15 @@ use crate::engine::judge::{
 use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::request_card::{CardRequest, push_request_card};
 use crate::engine::skills::{
-    SlashLimitMod, find_lord_with_skill, is_phase_once_used, mark_limited_skill_used,
-    mark_phase_once_used, push_skill_action, replace_top_skill_action, seat_has_active_skill,
-    slash_limit_modifier, subject_basic_effect_frame, subject_damage_frame, subject_judge_frame,
-    subject_phase_frame,
+    SlashLimitMod, find_lord_with_skill, hand_and_equip_cards, is_phase_once_used,
+    mark_limited_skill_used, mark_phase_once_used, push_skill_action, replace_top_skill_action,
+    seat_has_active_skill, slash_limit_modifier, subject_basic_effect_frame, subject_damage_frame,
+    subject_judge_frame, subject_phase_frame,
 };
 use crate::engine::{ChooseZoneRequest, FrameReturn, push_choose_zone_card};
 use crate::events::{EventSink, GameEvent};
 use crate::protocol::{
-    Action, ActionError, ChooseZoneReason, RespondKind, SelectTargetsReason, SkillSource,
-    UsableSkillHint,
+    Action, ActionError, ChooseZoneReason, RespondKind, SelectTargetsReason, UsableSkillHint,
 };
 use crate::queries::{
     ZoneFilter, alive_seats_in_order, distance, is_valid_card_target, seat_has_pickable_card,
@@ -162,33 +161,100 @@ pub(crate) fn collect_active_skill_hints(
     seat: Seat,
     hints: &mut Vec<UsableSkillHint>,
 ) {
-    if can_use_qingnang(state, seat) {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Qingnang,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+    if seat_has_active_skill(state, seat, SkillId::Qingnang)
+        && !is_phase_once_used(state, seat, SkillId::Qingnang)
+        && !state.zones.hand(seat).is_empty()
+    {
+        let valid_targets: Vec<Seat> = alive_seats_in_order(state, seat)
+            .iter()
+            .copied()
+            .filter(|&t| {
+                let p = &state.players[t.index()];
+                p.hp < p.max_hp
+            })
+            .collect();
+        if !valid_targets.is_empty() {
+            hints.push(UsableSkillHint::active_general(
+                SkillId::Qingnang,
+                state.zones.hand(seat).to_vec(),
+                1,
+                1,
+                valid_targets,
+                1,
+                1,
+            ));
+        }
     }
-    if can_use_lijian(state, seat) {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Lijian,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+    if seat_has_active_skill(state, seat, SkillId::Lijian)
+        && !is_phase_once_used(state, seat, SkillId::Lijian)
+    {
+        let eligible_cards = hand_and_equip_cards(state, seat);
+        if !eligible_cards.is_empty() {
+            let alive = alive_seats_in_order(state, seat.next());
+            let valid_targets: Vec<Seat> = alive
+                .iter()
+                .copied()
+                .filter(|&t1| {
+                    alive
+                        .iter()
+                        .any(|&t2| is_lijian_target_pair_valid(state, seat, t1, t2))
+                })
+                .collect();
+            let secondary_valid_targets: Vec<Seat> = alive
+                .iter()
+                .copied()
+                .filter(|&t2| {
+                    alive
+                        .iter()
+                        .any(|&t1| is_lijian_target_pair_valid(state, seat, t1, t2))
+                })
+                .collect();
+            if !valid_targets.is_empty() && !secondary_valid_targets.is_empty() {
+                let mut hint = UsableSkillHint::active_general(
+                    SkillId::Lijian,
+                    eligible_cards,
+                    1,
+                    1,
+                    valid_targets,
+                    2,
+                    2,
+                );
+                hint.ordered_targets = true;
+                hint.secondary_valid_targets = secondary_valid_targets;
+                hints.push(hint);
+            }
+        }
     }
-    if can_use_huangtian(state, seat) {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Huangtian,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+    if let Some(lord) = huangtian_lord_target(state, seat) {
+        let eligible_cards: Vec<CardId> = state
+            .zones
+            .hand(seat)
+            .iter()
+            .copied()
+            .filter(|&c| is_huangtian_card_eligible(state, seat, c))
+            .collect();
+        if !eligible_cards.is_empty() {
+            hints.push(UsableSkillHint::active_general(
+                SkillId::Huangtian,
+                eligible_cards,
+                1,
+                1,
+                vec![lord],
+                0,
+                1,
+            ));
+        }
     }
     if can_use_luanwu(state, seat) {
-        hints.push(UsableSkillHint {
-            skill_id: SkillId::Luanwu,
-            source: SkillSource::General,
-            equip_slot: None,
-        });
+        hints.push(UsableSkillHint::active_general(
+            SkillId::Luanwu,
+            Vec::new(),
+            0,
+            0,
+            Vec::new(),
+            0,
+            0,
+        ));
     }
 }
 
@@ -896,15 +962,6 @@ fn huangtian_lord_target(state: &GameState, actor: Seat) -> Option<Seat> {
 fn is_huangtian_card_eligible(state: &GameState, actor: Seat, card_id: CardId) -> bool {
     state.zones.zone_of(card_id) == Zone::Hand(actor)
         && matches!(card_def(card_id).kind, CardKind::Jink | CardKind::Lightning)
-}
-
-fn can_use_huangtian(state: &GameState, seat: Seat) -> bool {
-    huangtian_lord_target(state, seat).is_some()
-        && state
-            .zones
-            .hand(seat)
-            .iter()
-            .any(|&c| is_huangtian_card_eligible(state, seat, c))
 }
 
 fn huangtian_validate_active(

@@ -2,13 +2,13 @@
 //! `Collateral` two-step targeting, `IronChain` cast vs `Recast`, and active/conversion skills.
 
 use sgs_core::{
-    Action, CardColor, CardId, CardKind, CardView, EquipSlot, Gender, PlayableCardHint, PlayerView,
-    SEAT_COUNT, Seat, SkillId, Suit, UsableSkillHint, card_def,
+    Action, CardColor, CardId, CardKind, CardView, EquipSlot, PlayableCardHint, PlayerView,
+    RangeBypassRule, SEAT_COUNT, Seat, SkillId, Suit, UsableSkillHint, card_def,
 };
 
 use crate::eval::{
-    card_keep_value, equip_cards, equip_quality, is_kongcheng, is_weimu_immune, mix_seed, my_seat,
-    role_hostility, seat_has_active_skill, seat_has_discardable_card, seat_view,
+    card_keep_value, equip_cards, equip_quality, general_has_skill, mix_seed, my_seat,
+    role_hostility, seat_has_active_skill, seat_view,
 };
 
 struct Candidate {
@@ -70,7 +70,7 @@ pub(crate) fn choose_play_phase(
 
     // 2. Evaluate active & conversion skills from `usable_skills`.
     for skill in usable_skills {
-        evaluate_usable_skill(view, me, skill, &mut consider);
+        evaluate_usable_skill(view, me, skill, has_elemental_damage, &mut consider);
     }
 
     best.map_or(Action::EndPlayPhase, |c| c.action)
@@ -191,7 +191,7 @@ fn evaluate_playable_card(
                 {
                     continue;
                 }
-                if is_weimu_immune(sv, color) {
+                if color == CardColor::Black && general_has_skill(sv.general, SkillId::Weimu) {
                     continue;
                 }
                 let h = role_hostility(view, target);
@@ -662,18 +662,88 @@ fn control_trick_target_score(view: &PlayerView, target: Seat) -> i32 {
     sc
 }
 
+/// Resolve the authoritative target set for `skill` given `selected_cards`,
+/// honoring server-computed `RangeBypassRule` + `range_bypass_targets`.
+fn effective_skill_targets(skill: &UsableSkillHint, selected_cards: &[CardId]) -> Vec<Seat> {
+    let bypass = match skill.range_bypass {
+        RangeBypassRule::Never => false,
+        RangeBypassRule::Always => true,
+        RangeBypassRule::AllCardsRed => {
+            !selected_cards.is_empty()
+                && selected_cards
+                    .iter()
+                    .all(|&id| card_def(id).suit.color() == CardColor::Red)
+        }
+        RangeBypassRule::AnyCardDiamond => selected_cards
+            .iter()
+            .any(|&id| card_def(id).suit == Suit::Diamond),
+    };
+    let mut out = skill.valid_targets.clone();
+    if bypass {
+        for &t in &skill.range_bypass_targets {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+/// Rank server-provided `eligible` cards (across both `Hand` and `Equipment Zone`)
+/// by ascending keep value.
+fn rank_eligible_cards(
+    view: &PlayerView,
+    me: Seat,
+    eligible: &[CardId],
+    equip_penalty: i32,
+) -> Vec<(i32, CardView)> {
+    let my_sv = seat_view(view, me);
+    let equips = equip_cards(my_sv);
+    let mut ranked = Vec::with_capacity(eligible.len());
+    for &id in eligible {
+        if let Some(&hand_card) = view.my_hand.iter().find(|c| c.id == id) {
+            ranked.push((card_keep_value(view, hand_card), hand_card));
+        } else if let Some(&(_, eq_card)) = equips.iter().find(|(_, c)| c.id == id) {
+            ranked.push((equip_quality(eq_card.kind) + equip_penalty, eq_card));
+        }
+    }
+    ranked.sort_by_key(|&(v, c)| (v, c.id.0));
+    ranked
+}
+
+/// Pick the highest-hostility seat from an authoritative server target list.
+fn best_hostile_in(
+    view: &PlayerView,
+    targets: &[Seat],
+    mut predicate: impl FnMut(Seat) -> bool,
+) -> Option<Seat> {
+    targets
+        .iter()
+        .copied()
+        .filter(|&s| predicate(s))
+        .map(|s| (role_hostility(view, s), s))
+        .filter(|&(h, _)| h > 0)
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.0.cmp(&a.1.0)))
+        .map(|(_, s)| s)
+}
+
 fn evaluate_usable_skill(
     view: &PlayerView,
     me: Seat,
     skill: &UsableSkillHint,
+    has_elemental_damage: bool,
     consider: &mut impl FnMut(i32, Action),
 ) {
     let my_sv = seat_view(view, me);
     match skill.skill_id {
         SkillId::Zhiheng => {
-            // Discard low-value cards (or full hand if small/weak to trigger +1 bonus draw!).
-            let mut ranked: Vec<(i32, CardId)> = view
-                .my_hand
+            // Discard low-value eligible hand cards (or full hand if small/weak to trigger +1 bonus draw!).
+            let hand_eligible: Vec<CardView> = skill
+                .eligible_cards
+                .iter()
+                .filter_map(|&id| view.my_hand.iter().copied().find(|c| c.id == id))
+                .collect();
+            let mut ranked: Vec<(i32, CardId)> = hand_eligible
                 .iter()
                 .map(|c| (card_keep_value(view, *c), c.id))
                 .collect();
@@ -684,15 +754,11 @@ fn evaluate_usable_skill(
                 .filter(|&&(v, _)| v < 68)
                 .map(|&(_, id)| id)
                 .collect();
-            let chosen = if !view.my_hand.is_empty() && low.len() == view.my_hand.len() {
-                // Full-hand Zhiheng gives +1 bonus card!
+            let chosen = if !low.is_empty() {
                 low
-            } else if !low.is_empty() {
-                low
-            } else if view.my_hand.len() <= 2 && !view.my_hand.is_empty() {
-                // Even with 1-2 decent cards, full-hand Zhiheng if no Peach/ExNihilo gives +1 card.
-                if view.my_hand.iter().all(|c| c.kind != CardKind::Peach) {
-                    view.my_hand.iter().map(|c| c.id).collect()
+            } else if hand_eligible.len() <= 2 && !hand_eligible.is_empty() {
+                if hand_eligible.iter().all(|c| c.kind != CardKind::Peach) {
+                    hand_eligible.iter().map(|c| c.id).collect()
                 } else {
                     Vec::new()
                 }
@@ -717,12 +783,13 @@ fn evaluate_usable_skill(
                 || (my_sv.hp == 2
                     && seat_has_active_skill(my_sv, SkillId::Zhaxiang)
                     && view.my_hand.iter().any(|c| c.kind == CardKind::Peach));
-            if safe_hp && let Some(cost) = lowest_hand_or_equip_card(view, me) {
+            let ranked = rank_eligible_cards(view, me, &skill.eligible_cards, 25);
+            if safe_hp && let Some(&(_, cost)) = ranked.first() {
                 consider(
                     88,
                     Action::UseActiveSkill {
                         skill_id: SkillId::Kurou,
-                        cards: vec![cost],
+                        cards: vec![cost.id],
                         targets: Vec::new(),
                         option: None,
                     },
@@ -730,20 +797,20 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Qingnang => {
-            // Hua Tuo: discard 1 hand card to heal self or wounded ally.
-            let best_target = (0..SEAT_COUNT)
-                .map(Seat)
-                .filter(|&s| {
-                    let sv = seat_view(view, s);
-                    sv.alive && sv.hp < sv.max_hp && role_hostility(view, s) <= -30
-                })
+            // Hua Tuo: discard 1 eligible card to heal self or wounded ally from `valid_targets`.
+            let best_target = skill
+                .valid_targets
+                .iter()
+                .copied()
+                .filter(|&s| role_hostility(view, s) <= -30)
                 .min_by_key(|&s| (seat_view(view, s).hp, role_hostility(view, s)));
-            if let (Some(target), Some(cost)) = (best_target, lowest_hand_card(view)) {
+            let ranked = rank_eligible_cards(view, me, &skill.eligible_cards, 25);
+            if let (Some(target), Some(&(_, cost))) = (best_target, ranked.first()) {
                 consider(
                     95,
                     Action::UseActiveSkill {
                         skill_id: SkillId::Qingnang,
-                        cards: vec![cost],
+                        cards: vec![cost.id],
                         targets: vec![target],
                         option: None,
                     },
@@ -751,24 +818,14 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Jieyin => {
-            // Sun Shangxiang: discard 2 hand cards to heal self and a wounded male ally (or self when low HP).
-            if view.my_hand.len() >= 2 {
-                let mut hand_ranked: Vec<(i32, CardId)> = view
-                    .my_hand
+            // Sun Shangxiang: discard 2 eligible hand cards to heal self and a wounded male ally.
+            let ranked = rank_eligible_cards(view, me, &skill.eligible_cards, 25);
+            if ranked.len() >= 2 {
+                let target = skill
+                    .valid_targets
                     .iter()
-                    .map(|c| (card_keep_value(view, *c), c.id))
-                    .collect();
-                hand_ranked.sort_by_key(|&(v, id)| (v, id.0));
-                let target = (0..SEAT_COUNT)
-                    .map(Seat)
-                    .filter(|&s| {
-                        let sv = seat_view(view, s);
-                        s != me
-                            && sv.alive
-                            && sv.gender == Some(Gender::Male)
-                            && sv.hp < sv.max_hp
-                            && (role_hostility(view, s) <= 0 || my_sv.hp < my_sv.max_hp)
-                    })
+                    .copied()
+                    .filter(|&s| role_hostility(view, s) <= 0 || my_sv.hp < my_sv.max_hp)
                     .min_by_key(|&s| (role_hostility(view, s), seat_view(view, s).hp));
                 if let Some(t) = target
                     && (role_hostility(view, t) <= -20 || my_sv.hp <= 2)
@@ -777,7 +834,7 @@ fn evaluate_usable_skill(
                         84,
                         Action::UseActiveSkill {
                             skill_id: SkillId::Jieyin,
-                            cards: vec![hand_ranked[0].1, hand_ranked[1].1],
+                            cards: vec![ranked[0].1.id, ranked[1].1.id],
                             targets: vec![t],
                             option: None,
                         },
@@ -786,22 +843,18 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Lijian => {
-            // Jie Diaochan: discard 1 card -> t2 Duels t1 (t1 defends first, must not be Kongcheng!).
-            if let Some(cost) = lowest_hand_or_equip_card(view, me) {
-                let males: Vec<Seat> = (0..SEAT_COUNT)
-                    .map(Seat)
-                    .filter(|&s| {
-                        let sv = seat_view(view, s);
-                        s != me && sv.alive && sv.gender == Some(Gender::Male)
-                    })
-                    .collect();
+            // Jie Diaochan: discard 1 eligible card -> t2 Duels t1 (`valid_targets` = slot 1, `secondary_valid_targets` = slot 2).
+            let ranked = rank_eligible_cards(view, me, &skill.eligible_cards, 25);
+            if let Some(&(_, cost)) = ranked.first() {
+                let slot2 = if skill.secondary_valid_targets.is_empty() {
+                    &skill.valid_targets
+                } else {
+                    &skill.secondary_valid_targets
+                };
                 let mut best_pair: Option<(i32, Seat, Seat)> = None;
-                for &t1 in &males {
-                    if is_kongcheng(seat_view(view, t1)) {
-                        continue;
-                    }
+                for &t1 in &skill.valid_targets {
                     let h1 = role_hostility(view, t1);
-                    for &t2 in &males {
+                    for &t2 in slot2 {
                         if t1 == t2 {
                             continue;
                         }
@@ -821,7 +874,7 @@ fn evaluate_usable_skill(
                         80,
                         Action::UseActiveSkill {
                             skill_id: SkillId::Lijian,
-                            cards: vec![cost],
+                            cards: vec![cost.id],
                             targets: vec![t1, t2],
                             option: None,
                         },
@@ -830,15 +883,16 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Fanjian => {
-            // Jie Zhou Yu: show 1 low-value hand card to a hostile target.
-            if let Some(card) = lowest_hand_card(view)
-                && let Some(target) = best_hostile_seat(view, me, |s| s != me)
+            // Jie Zhou Yu: show 1 low-value eligible hand card to a hostile target.
+            let ranked = rank_eligible_cards(view, me, &skill.eligible_cards, 25);
+            if let Some(&(_, card)) = ranked.first()
+                && let Some(target) = best_hostile_in(view, &skill.valid_targets, |_| true)
             {
                 consider(
                     72,
                     Action::UseActiveSkill {
                         skill_id: SkillId::Fanjian,
-                        cards: vec![card],
+                        cards: vec![card.id],
                         targets: vec![target],
                         option: None,
                     },
@@ -846,16 +900,16 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Yijue => {
-            // Jie Guan Yu: discard 1 low-value card to lock a hostile target with hand cards.
-            if let Some(cost) = lowest_hand_or_equip_card(view, me)
-                && let Some(target) =
-                    best_hostile_seat(view, me, |s| s != me && seat_view(view, s).hand_count > 0)
+            // Jie Guan Yu: discard 1 low-value eligible card to lock a hostile target.
+            let ranked = rank_eligible_cards(view, me, &skill.eligible_cards, 25);
+            if let Some(&(_, cost)) = ranked.first()
+                && let Some(target) = best_hostile_in(view, &skill.valid_targets, |_| true)
             {
                 consider(
                     76,
                     Action::UseActiveSkill {
                         skill_id: SkillId::Yijue,
-                        cards: vec![cost],
+                        cards: vec![cost.id],
                         targets: vec![target],
                         option: None,
                     },
@@ -863,7 +917,7 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Quhu => {
-            // Xun Yu: Pindian against a higher-HP hostile target if we have a high-rank card (>= 9).
+            // Xun Yu: Pindian against an eligible higher-HP hostile target if we hold a high-rank card (>= 9).
             let max_rank = view
                 .my_hand
                 .iter()
@@ -871,10 +925,7 @@ fn evaluate_usable_skill(
                 .max()
                 .unwrap_or(0);
             if max_rank >= 9
-                && let Some(target) = best_hostile_seat(view, me, |s| {
-                    let sv = seat_view(view, s);
-                    s != me && sv.hp > my_sv.hp && sv.hand_count > 0
-                })
+                && let Some(target) = best_hostile_in(view, &skill.valid_targets, |_| true)
             {
                 consider(
                     74,
@@ -888,7 +939,7 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Tianyi => {
-            // Taishi Ci: Pindian with an enemy if we hold a high-rank card (>= 9) and a Slash.
+            // Taishi Ci: Pindian with an eligible enemy if we hold a high-rank card (>= 9) and a Slash.
             let max_rank = view
                 .my_hand
                 .iter()
@@ -898,8 +949,7 @@ fn evaluate_usable_skill(
             let has_slash = view.my_hand.iter().any(|c| c.kind.is_slash());
             if max_rank >= 9
                 && has_slash
-                && let Some(target) =
-                    best_hostile_seat(view, me, |s| s != me && seat_view(view, s).hand_count > 0)
+                && let Some(target) = best_hostile_in(view, &skill.valid_targets, |_| true)
             {
                 consider(
                     75,
@@ -913,26 +963,14 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Dimeng => {
-            // Lu Su: swap a high-hand enemy's hand with a low-hand ally's hand when diff is affordable!
-            let mut pool: Vec<(i32, CardId)> = view
-                .my_hand
-                .iter()
-                .map(|c| (card_keep_value(view, *c), c.id))
-                .collect();
-            for (_, eq) in equip_cards(my_sv) {
-                pool.push((equip_quality(eq.kind) + 15, eq.id));
-            }
-            pool.sort_by_key(|&(v, id)| (v, id.0));
-
+            // Lu Su: swap a high-hand enemy's hand with a low-hand ally's hand using `TargetHandDiff`.
+            let pool = rank_eligible_cards(view, me, &skill.eligible_cards, 15);
             let mut best_swap: Option<(i32, Seat, Seat, usize)> = None;
-            let others: Vec<Seat> = (0..SEAT_COUNT)
-                .map(Seat)
-                .filter(|&s| s != me && seat_view(view, s).alive)
-                .collect();
-            for i in 0..others.len() {
-                for j in (i + 1)..others.len() {
-                    let a = others[i];
-                    let b = others[j];
+            let targets = &skill.valid_targets;
+            for i in 0..targets.len() {
+                for j in (i + 1)..targets.len() {
+                    let a = targets[i];
+                    let b = targets[j];
                     let ha = usize::from(seat_view(view, a).hand_count);
                     let hb = usize::from(seat_view(view, b).hand_count);
                     if ha + hb == 0 {
@@ -944,7 +982,6 @@ fn evaluate_usable_skill(
                     }
                     let host_a = role_hostility(view, a);
                     let host_b = role_hostility(view, b);
-                    // Positive gain when the more-hostile seat loses cards and ally gains cards.
                     let net_gain = if ha > hb && host_a > 20 && host_b <= -20 {
                         (ha - hb) as i32 * 25 - (diff as i32) * 14
                     } else if hb > ha && host_b > 20 && host_a <= -20 {
@@ -959,7 +996,7 @@ fn evaluate_usable_skill(
             }
             if let Some((_, a, b, diff)) = best_swap {
                 let discard_cards: Vec<CardId> =
-                    pool.iter().take(diff).map(|&(_, id)| id).collect();
+                    pool.iter().take(diff).map(|&(_, c)| c.id).collect();
                 consider(
                     85,
                     Action::UseActiveSkill {
@@ -972,29 +1009,19 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Rende => {
-            // Safe stateless Rende: only trigger when wounded (hp < max_hp) and we hold >= 2 cards,
-            // donating to a friendly seat (or anyone if desperate at 1 HP) so `RendeChooseBasic`
-            // heals +1 HP with virtual Peach and never triggers Rende twice in one PlayPhase.
-            if my_sv.hp < my_sv.max_hp && view.my_hand.len() >= 2 {
-                let target = (0..SEAT_COUNT)
-                    .map(Seat)
-                    .filter(|&s| {
-                        s != me
-                            && seat_view(view, s).alive
-                            && (role_hostility(view, s) <= 0 || my_sv.hp <= 1)
-                    })
+            // Safe stateless Rende: donate to an eligible friendly target when wounded with >= 2 cards.
+            let ranked = rank_eligible_cards(view, me, &skill.eligible_cards, 25);
+            if my_sv.hp < my_sv.max_hp && ranked.len() >= 2 {
+                let target = skill
+                    .valid_targets
+                    .iter()
+                    .copied()
+                    .filter(|&s| role_hostility(view, s) <= 0 || my_sv.hp <= 1)
                     .min_by_key(|&s| (role_hostility(view, s), seat_view(view, s).hand_count));
                 if let Some(t) = target {
-                    let mut ranked: Vec<(i32, CardId)> = view
-                        .my_hand
-                        .iter()
-                        .map(|c| (card_keep_value(view, *c), c.id))
-                        .collect();
-                    ranked.sort_by_key(|&(v, id)| (v, id.0));
-                    // Leave at most 1 card (the highest-value card) so remaining hand < 2.
                     let give_count = (ranked.len() - 1).max(2).min(ranked.len());
                     let cards: Vec<CardId> =
-                        ranked.iter().take(give_count).map(|&(_, id)| id).collect();
+                        ranked.iter().take(give_count).map(|&(_, c)| c.id).collect();
                     consider(
                         24,
                         Action::UseActiveSkill {
@@ -1008,10 +1035,8 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Jijiang => {
-            if let Some(target) = best_hostile_seat(view, me, |s| {
-                let sv = seat_view(view, s);
-                s != me && sv.in_my_attack_range && !is_kongcheng(sv)
-            }) {
+            let targets = effective_skill_targets(skill, &[]);
+            if let Some(target) = best_hostile_in(view, &targets, |_| true) {
                 consider(
                     52,
                     Action::UseActiveSkill {
@@ -1024,55 +1049,38 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Guose => {
-            // Jie Daqiao: Diamond Hand/Equip -> Indulgence on enemy (option 0) OR remove ally's Indulgence (option 1).
-            let mut diamonds: Vec<(i32, CardId)> = view
-                .my_hand
-                .iter()
-                .filter(|c| c.suit == Suit::Diamond)
-                .map(|c| (card_keep_value(view, *c), c.id))
-                .collect();
-            for (_, eq) in equip_cards(my_sv) {
-                if eq.suit == Suit::Diamond {
-                    diamonds.push((equip_quality(eq.kind) + 25, eq.id));
-                }
-            }
-            diamonds.sort_by_key(|&(v, id)| (v, id.0));
-
-            if let Some(&(cost_val, card_id)) = diamonds.first()
-                && cost_val < 95
-            {
-                // First check if a strong ally has Indulgence -> remove it!
-                if let Some(ally) = (0..SEAT_COUNT).map(Seat).find(|&s| {
-                    let sv = seat_view(view, s);
-                    sv.alive
-                        && role_hostility(view, s) <= -30
-                        && sv
-                            .judge_zone
-                            .iter()
-                            .any(|j| j.virtual_as == CardKind::Indulgence)
-                }) {
+            // Jie Daqiao: consume per-mode `SkillOptionHint` directly (honors Hand Ban & existing Indulgence).
+            if let Some(opt1) = skill.options.iter().find(|o| o.option == 1) {
+                let ranked = rank_eligible_cards(view, me, &opt1.eligible_cards, 25);
+                if let Some(&(cost_val, card)) = ranked.first()
+                    && cost_val < 95
+                    && let Some(&ally) = opt1
+                        .valid_targets
+                        .iter()
+                        .find(|&&s| role_hostility(view, s) <= -30)
+                {
                     consider(
                         84,
                         Action::UseActiveSkill {
                             skill_id: SkillId::Guose,
-                            cards: vec![card_id],
+                            cards: vec![card.id],
                             targets: vec![ally],
                             option: Some(1),
                         },
                     );
-                } else if let Some(enemy) = best_hostile_seat(view, me, |s| {
-                    let sv = seat_view(view, s);
-                    s != me
-                        && !sv
-                            .judge_zone
-                            .iter()
-                            .any(|j| j.virtual_as == CardKind::Indulgence)
-                }) {
+                }
+            }
+            if let Some(opt0) = skill.options.iter().find(|o| o.option == 0) {
+                let ranked = rank_eligible_cards(view, me, &opt0.eligible_cards, 25);
+                if let Some(&(cost_val, card)) = ranked.first()
+                    && cost_val < 95
+                    && let Some(enemy) = best_hostile_in(view, &opt0.valid_targets, |_| true)
+                {
                     consider(
                         76,
                         Action::UseActiveSkill {
                             skill_id: SkillId::Guose,
-                            cards: vec![card_id],
+                            cards: vec![card.id],
                             targets: vec![enemy],
                             option: Some(0),
                         },
@@ -1107,19 +1115,17 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Huangtian => {
-            // Qun ally donating Jink/Lightning to Zhang Jiao Lord: only if we are friendly to Lord!
-            if role_hostility(view, Seat::LORD) <= -30
-                && let Some(c) = view
-                    .my_hand
-                    .iter()
-                    .find(|c| matches!(c.kind, CardKind::Jink | CardKind::Lightning))
+            // Qun ally donating Jink/Lightning to Zhang Jiao Lord: only if friendly to the target Lord!
+            if let Some(&lord) = skill.valid_targets.first()
+                && role_hostility(view, lord) <= -30
+                && let Some(&card_id) = skill.eligible_cards.first()
             {
                 consider(
                     45,
                     Action::UseActiveSkill {
                         skill_id: SkillId::Huangtian,
-                        cards: vec![c.id],
-                        targets: vec![Seat::LORD],
+                        cards: vec![card_id],
+                        targets: vec![lord],
                         option: None,
                     },
                 );
@@ -1127,138 +1133,118 @@ fn evaluate_usable_skill(
         }
         // Conversion skills usable in PlayPhase via `Action::UseCard`
         SkillId::Wusheng => {
-            let mut reds: Vec<(i32, CardView)> = view
-                .my_hand
-                .iter()
-                .copied()
-                .filter(|c| c.color == CardColor::Red && c.kind != CardKind::Peach)
-                .map(|c| (card_keep_value(view, c), c))
-                .collect();
-            for (_, eq) in equip_cards(my_sv) {
-                if eq.color == CardColor::Red {
-                    reds.push((equip_quality(eq.kind) + 30, eq));
+            let reds: Vec<(i32, CardView)> =
+                rank_eligible_cards(view, me, &skill.eligible_cards, 30)
+                    .into_iter()
+                    .filter(|&(_, c)| c.kind != CardKind::Peach)
+                    .collect();
+            for &(val, card) in &reds {
+                if val >= 78 {
+                    break;
                 }
-            }
-            reds.sort_by_key(|&(v, c)| (v, c.id.0));
-            if let Some(&(val, card)) = reds.first()
-                && val < 78
-            {
-                let ignore_dist = card.suit == Suit::Diamond;
-                if let Some(target) = best_hostile_seat(view, me, |s| {
-                    let sv = seat_view(view, s);
-                    s != me
-                        && (ignore_dist || sv.in_my_attack_range)
-                        && !is_kongcheng(sv)
-                        && slash_target_score(view, me, CardKind::Slash, CardColor::Red, s) > 0
+                let targets = effective_skill_targets(skill, &[card.id]);
+                if let Some(target) = best_hostile_in(view, &targets, |s| {
+                    slash_target_score(view, me, CardKind::Slash, CardColor::Red, s) > 0
                 }) {
                     consider(
                         50,
                         Action::UseCard {
                             cards: vec![card.id],
                             targets: vec![target],
-                            as_card: Some(CardKind::Slash),
+                            as_card: skill.output_kind,
                             recast: false,
                             skill_id: Some(SkillId::Wusheng),
                         },
                     );
+                    break;
                 }
             }
         }
         SkillId::Longdan => {
-            let jinks: Vec<CardView> = view
-                .my_hand
-                .iter()
-                .copied()
-                .filter(|c| c.kind == CardKind::Jink)
-                .collect();
-            // Convert spare Jink to Slash when we hold >= 2 Jinks or can finish a 1-HP enemy.
-            if let Some(&jink) = jinks.first()
-                && let Some(target) = best_hostile_seat(view, me, |s| {
+            let ranked = rank_eligible_cards(view, me, &skill.eligible_cards, 30);
+            if let Some(&(_, jink)) = ranked.first() {
+                let targets = effective_skill_targets(skill, &[jink.id]);
+                if let Some(target) = best_hostile_in(view, &targets, |s| {
                     let sv = seat_view(view, s);
-                    s != me
-                        && sv.in_my_attack_range
-                        && !is_kongcheng(sv)
-                        && (jinks.len() >= 2 || sv.hp <= 1)
+                    (ranked.len() >= 2 || sv.hp <= 1)
                         && slash_target_score(view, me, CardKind::Slash, jink.color, s) > 0
-                })
-            {
-                consider(
-                    48,
-                    Action::UseCard {
-                        cards: vec![jink.id],
-                        targets: vec![target],
-                        as_card: Some(CardKind::Slash),
-                        recast: false,
-                        skill_id: Some(SkillId::Longdan),
-                    },
-                );
-            }
-        }
-        SkillId::Spear => {
-            // Convert 2 low-value hand cards to Slash when over hand limit or finishing a 1-HP enemy.
-            let mut low: Vec<(i32, CardView)> = view
-                .my_hand
-                .iter()
-                .copied()
-                .filter(|c| !matches!(c.kind, CardKind::Peach | CardKind::Nullification))
-                .map(|c| (card_keep_value(view, c), c))
-                .collect();
-            low.sort_by_key(|&(v, c)| (v, c.id.0));
-            if low.len() >= 2
-                && (low[0].0 + low[1].0 < 95
-                    || view.my_hand.len() > usize::from(my_sv.max_hand_size).max(1))
-            {
-                let c0 = low[0].1;
-                let c1 = low[1].1;
-                let vcolor = match (c0.color, c1.color) {
-                    (CardColor::Red, CardColor::Red) => CardColor::Red,
-                    (CardColor::Black, CardColor::Black) => CardColor::Black,
-                    _ => CardColor::Colorless,
-                };
-                if let Some(target) = best_hostile_seat(view, me, |s| {
-                    let sv = seat_view(view, s);
-                    s != me
-                        && sv.in_my_attack_range
-                        && !is_kongcheng(sv)
-                        && slash_target_score(view, me, CardKind::Slash, vcolor, s) > 0
                 }) {
                     consider(
-                        44,
+                        48,
                         Action::UseCard {
-                            cards: vec![c0.id, c1.id],
+                            cards: vec![jink.id],
                             targets: vec![target],
-                            as_card: Some(CardKind::Slash),
+                            as_card: skill.output_kind,
                             recast: false,
-                            skill_id: Some(SkillId::Spear),
+                            skill_id: Some(SkillId::Longdan),
                         },
                     );
                 }
             }
         }
+        SkillId::Spear => {
+            // Convert 2 low-value eligible cards to Slash when over hand limit, low value, or bypass hits a strong enemy.
+            let low: Vec<(i32, CardView)> =
+                rank_eligible_cards(view, me, &skill.eligible_cards, 30)
+                    .into_iter()
+                    .filter(|&(_, c)| !matches!(c.kind, CardKind::Peach | CardKind::Nullification))
+                    .collect();
+            if low.len() >= 2 {
+                // Check best low pair (plus red-only pair when `AllCardsRed` bypass unlocks targets).
+                let mut pair_candidates: Vec<(CardView, CardView, i32)> =
+                    vec![(low[0].1, low[1].1, low[0].0 + low[1].0)];
+                if skill.range_bypass == RangeBypassRule::AllCardsRed {
+                    let reds: Vec<(i32, CardView)> = low
+                        .iter()
+                        .copied()
+                        .filter(|&(_, c)| c.color == CardColor::Red)
+                        .collect();
+                    if reds.len() >= 2 {
+                        pair_candidates.push((reds[0].1, reds[1].1, reds[0].0 + reds[1].0));
+                    }
+                }
+                for (c0, c1, cost_sum) in pair_candidates {
+                    let targets = effective_skill_targets(skill, &[c0.id, c1.id]);
+                    let vcolor = match (c0.color, c1.color) {
+                        (CardColor::Red, CardColor::Red) => CardColor::Red,
+                        (CardColor::Black, CardColor::Black) => CardColor::Black,
+                        _ => CardColor::Colorless,
+                    };
+                    let worth_spending = cost_sum < 95
+                        || view.my_hand.len() > usize::from(my_sv.max_hand_size).max(1);
+                    if worth_spending
+                        && let Some(target) = best_hostile_in(view, &targets, |s| {
+                            slash_target_score(view, me, CardKind::Slash, vcolor, s) > 0
+                        })
+                    {
+                        consider(
+                            44,
+                            Action::UseCard {
+                                cards: vec![c0.id, c1.id],
+                                targets: vec![target],
+                                as_card: skill.output_kind,
+                                recast: false,
+                                skill_id: Some(SkillId::Spear),
+                            },
+                        );
+                        break;
+                    }
+                }
+            }
+        }
         SkillId::Qixi => {
-            let mut blacks: Vec<(i32, CardView)> = view
-                .my_hand
-                .iter()
-                .copied()
-                .filter(|c| c.color == CardColor::Black)
-                .map(|c| (card_keep_value(view, c), c))
-                .collect();
-            blacks.sort_by_key(|&(v, c)| (v, c.id.0));
-            if let Some(&(val, card)) = blacks.first()
+            // Consumes ALL server-eligible Black Hand AND Black Equipment Zone cards!
+            let ranked = rank_eligible_cards(view, me, &skill.eligible_cards, 20);
+            if let Some(&(val, card)) = ranked.first()
                 && val < 65
-                && let Some(target) = best_hostile_seat(view, me, |s| {
-                    let sv = seat_view(view, s);
-                    s != me
-                        && !is_weimu_immune(sv, CardColor::Black)
-                        && seat_has_discardable_card(me, sv)
-                })
+                && let Some(target) = best_hostile_in(view, &skill.valid_targets, |_| true)
             {
                 consider(
                     66,
                     Action::UseCard {
                         cards: vec![card.id],
                         targets: vec![target],
-                        as_card: Some(CardKind::Dismantlement),
+                        as_card: skill.output_kind,
                         recast: false,
                         skill_id: Some(SkillId::Qixi),
                     },
@@ -1266,26 +1252,22 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Huoji => {
-            let mut reds: Vec<(i32, CardView)> = view
-                .my_hand
-                .iter()
-                .copied()
-                .filter(|c| c.color == CardColor::Red && c.kind != CardKind::Peach)
-                .map(|c| (card_keep_value(view, c), c))
-                .collect();
-            reds.sort_by_key(|&(v, c)| (v, c.id.0));
+            let reds: Vec<(i32, CardView)> =
+                rank_eligible_cards(view, me, &skill.eligible_cards, 25)
+                    .into_iter()
+                    .filter(|&(_, c)| c.kind != CardKind::Peach)
+                    .collect();
             if let Some(&(val, card)) = reds.first()
                 && val < 62
                 && view.my_hand.len() >= 3
-                && let Some(target) =
-                    best_hostile_seat(view, me, |s| s != me && seat_view(view, s).hand_count > 0)
+                && let Some(target) = best_hostile_in(view, &skill.valid_targets, |_| true)
             {
                 consider(
                     58,
                     Action::UseCard {
                         cards: vec![card.id],
                         targets: vec![target],
-                        as_card: Some(CardKind::FireAttack),
+                        as_card: skill.output_kind,
                         recast: false,
                         skill_id: Some(SkillId::Huoji),
                     },
@@ -1293,38 +1275,78 @@ fn evaluate_usable_skill(
             }
         }
         SkillId::Lianhuan => {
-            // Pang Tong: Recast a low-value Club hand card for free draw!
-            let mut clubs: Vec<(i32, CardView)> = view
-                .my_hand
-                .iter()
-                .copied()
-                .filter(|c| c.suit == Suit::Club)
-                .map(|c| (card_keep_value(view, c), c))
-                .collect();
-            clubs.sort_by_key(|&(v, c)| (v, c.id.0));
-            if let Some(&(val, card)) = clubs.first()
-                && val < 60
-            {
-                consider(
-                    64,
-                    Action::UseCard {
-                        cards: vec![card.id],
-                        targets: Vec::new(),
-                        as_card: Some(CardKind::IronChain),
-                        recast: true,
-                        skill_id: Some(SkillId::Lianhuan),
-                    },
-                );
+            // Pang Tong: evaluate BOTH Cast (chaining enemies / unchaining allies from `valid_targets`)
+            // AND Recast (`can_recast`)!
+            let clubs = rank_eligible_cards(view, me, &skill.eligible_cards, 25);
+            if let Some(&(val, card)) = clubs.first() {
+                let mut chain_candidates: Vec<(i32, Seat)> = skill
+                    .valid_targets
+                    .iter()
+                    .copied()
+                    .filter_map(|t| {
+                        let tv = seat_view(view, t);
+                        let h = role_hostility(view, t);
+                        if !tv.chained && h >= 40 && has_elemental_damage {
+                            Some((h, t))
+                        } else if tv.chained && h <= -40 {
+                            Some((-h + 20, t))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                chain_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+
+                let max_t = usize::from(skill.max_targets);
+                if val < 72 && has_elemental_damage && chain_candidates.len() >= 2 && max_t >= 2 {
+                    consider(
+                        70,
+                        Action::UseCard {
+                            cards: vec![card.id],
+                            targets: vec![chain_candidates[0].1, chain_candidates[1].1],
+                            as_card: skill.output_kind,
+                            recast: false,
+                            skill_id: Some(SkillId::Lianhuan),
+                        },
+                    );
+                } else if val < 72
+                    && max_t >= 1
+                    && let Some(&(_, ally)) = chain_candidates.iter().find(|&&(_, s)| {
+                        seat_view(view, s).chained && role_hostility(view, s) <= -40
+                    })
+                {
+                    consider(
+                        69,
+                        Action::UseCard {
+                            cards: vec![card.id],
+                            targets: vec![ally],
+                            as_card: skill.output_kind,
+                            recast: false,
+                            skill_id: Some(SkillId::Lianhuan),
+                        },
+                    );
+                } else if skill.can_recast && val < 60 {
+                    consider(
+                        64,
+                        Action::UseCard {
+                            cards: vec![card.id],
+                            targets: Vec::new(),
+                            as_card: skill.output_kind,
+                            recast: true,
+                            skill_id: Some(SkillId::Lianhuan),
+                        },
+                    );
+                }
             }
         }
         SkillId::Luanji => {
-            // Yuan Shao: 2 same-suit low-value hand cards -> ArcheryAttack when hostile value > 0.
+            // Yuan Shao: 2 same-suit cards from server-filtered `eligible_cards` (already excludes Weimu-blocked suits).
             let mut by_suit: [Vec<(i32, CardView)>; 4] = Default::default();
-            for &c in &view.my_hand {
+            for (v, c) in rank_eligible_cards(view, me, &skill.eligible_cards, 25) {
                 if c.kind == CardKind::Peach {
                     continue;
                 }
-                by_suit[c.suit as usize].push((card_keep_value(view, c), c));
+                by_suit[c.suit as usize].push((v, c));
             }
             for bucket in &mut by_suit {
                 if bucket.len() < 2 {
@@ -1335,32 +1357,31 @@ fn evaluate_usable_skill(
                     continue;
                 }
                 let color = bucket[0].1.color;
-                let mut valid_target_exists = false;
                 let mut net = 0i32;
                 for s in 0..SEAT_COUNT {
                     let t = Seat(s);
                     let sv = seat_view(view, t);
-                    if t == me || !sv.alive || is_weimu_immune(sv, color) {
-                        continue;
-                    }
-                    valid_target_exists = true;
-                    if sv
-                        .equips
-                        .armor
-                        .is_some_and(|a| a.kind == CardKind::VineArmor)
+                    if t == me
+                        || !sv.alive
+                        || (color == CardColor::Black
+                            && general_has_skill(sv.general, SkillId::Weimu))
+                        || sv
+                            .equips
+                            .armor
+                            .is_some_and(|a| a.kind == CardKind::VineArmor)
                     {
                         continue;
                     }
                     let h = role_hostility(view, t);
                     net += if h > 0 { h / 4 } else { h / 3 };
                 }
-                if valid_target_exists && net > 25 {
+                if net > 25 {
                     consider(
                         62,
                         Action::UseCard {
                             cards: vec![bucket[0].1.id, bucket[1].1.id],
                             targets: Vec::new(),
-                            as_card: Some(CardKind::ArcheryAttack),
+                            as_card: skill.output_kind,
                             recast: false,
                             skill_id: Some(SkillId::Luanji),
                         },
@@ -1371,41 +1392,4 @@ fn evaluate_usable_skill(
         }
         _ => {}
     }
-}
-
-fn lowest_hand_card(view: &PlayerView) -> Option<CardId> {
-    view.my_hand
-        .iter()
-        .min_by_key(|c| (card_keep_value(view, **c), c.id.0))
-        .map(|c| c.id)
-}
-
-fn lowest_hand_or_equip_card(view: &PlayerView, me: Seat) -> Option<CardId> {
-    let mut best: Option<(i32, CardId)> = view
-        .my_hand
-        .iter()
-        .map(|c| (card_keep_value(view, *c), c.id))
-        .min_by_key(|&(v, id)| (v, id.0));
-    let my_sv = seat_view(view, me);
-    for (_, eq) in equip_cards(my_sv) {
-        let v = equip_quality(eq.kind) + 25;
-        if best.is_none_or(|b| v < b.0) {
-            best = Some((v, eq.id));
-        }
-    }
-    best.map(|(_, id)| id)
-}
-
-fn best_hostile_seat(
-    view: &PlayerView,
-    me: Seat,
-    mut predicate: impl FnMut(Seat) -> bool,
-) -> Option<Seat> {
-    (0..SEAT_COUNT)
-        .map(Seat)
-        .filter(|&s| s != me && seat_view(view, s).alive && predicate(s))
-        .map(|s| (role_hostility(view, s), s))
-        .filter(|&(h, _)| h > 0)
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.0.cmp(&a.1.0)))
-        .map(|(_, s)| s)
 }
