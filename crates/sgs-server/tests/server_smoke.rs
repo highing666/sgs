@@ -56,7 +56,10 @@ async fn health_endpoint_returns_ok_json() {
 
 #[tokio::test]
 async fn embedded_spa_handler_respects_api_404_and_serves_when_built() {
-    let app = build_router(ServerConfig { web_dir: None });
+    let app = build_router(ServerConfig {
+        web_dir: None,
+        ..Default::default()
+    });
 
     let unknown_api = app
         .clone()
@@ -109,6 +112,7 @@ async fn web_dir_serves_static_assets_spa_fallback_and_blocks_traversal() {
 
     let app = build_router(ServerConfig {
         web_dir: Some(web_dir),
+        ..Default::default()
     });
 
     // Root serves index.html

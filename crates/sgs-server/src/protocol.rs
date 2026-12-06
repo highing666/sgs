@@ -1,8 +1,138 @@
 use serde::{Deserialize, Serialize};
-use sgs_core::Action;
 pub use sgs_core::PromptId;
+use sgs_core::{Action, Seat};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_ROOM_ID: &str = "default";
+pub const MAX_HUMAN_MEMBERS: u8 = 8;
+
+/// Logical room identifier (single active room in v1, extensible to multi-room in v2).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct RoomId(pub String);
+
+impl RoomId {
+    pub fn default_room() -> Self {
+        Self(DEFAULT_ROOM_ID.to_owned())
+    }
+}
+
+/// Public member identifier within a `Room` (never exposes secret `SessionToken`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct MemberId(pub String);
+
+/// High-level AI strength preset configured by the host in the `Lobby`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum AiPreset {
+    Fast,
+    #[default]
+    Standard,
+    Master,
+}
+
+/// Lifecycle phase of a `Room`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum RoomPhase {
+    #[default]
+    Lobby,
+    Drafting,
+    Playing,
+    Finished,
+}
+
+/// Host-configurable high-level `Room` parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct RoomSettings {
+    pub ai_preset: AiPreset,
+    /// Maximum AI thinking budget per decision step (ms).
+    pub ai_max_think_ms: u32,
+    /// Minimum display pacing interval between consecutive AI steps (ms, default 500).
+    pub ai_min_step_delay_ms: u32,
+    /// Optional per-prompt decision time limit for human players (seconds; `None` = unlimited).
+    pub human_turn_timeout_secs: Option<u32>,
+}
+
+impl Default for RoomSettings {
+    fn default() -> Self {
+        Self {
+            ai_preset: AiPreset::Standard,
+            ai_max_think_ms: 2000,
+            ai_min_step_delay_ms: 500,
+            human_turn_timeout_secs: None,
+        }
+    }
+}
+
+/// Public view of one human member in the `Room`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct RoomMemberView {
+    pub member_id: MemberId,
+    pub nickname: String,
+    pub online: bool,
+    pub is_host: bool,
+    pub seat: Option<Seat>,
+    pub ai_takeover: bool,
+}
+
+/// Public snapshot of a `Room` broadcast via `ServerMessage::RoomSnapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub struct RoomPublicState {
+    pub room_id: RoomId,
+    pub phase: RoomPhase,
+    pub host_member_id: Option<MemberId>,
+    pub max_humans: u8,
+    pub settings: RoomSettings,
+    pub members: Vec<RoomMemberView>,
+}
+
+/// Structured server error codes for deterministic client handling.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum ErrorCode {
+    InvalidMessage,
+    InvalidNickname,
+    NicknameTaken,
+    RoomFull,
+    MatchInProgress,
+    InvalidSessionToken,
+    SessionSuperseded,
+    NotInRoom,
+    NotHost,
+    InvalidSettings,
+    MemberNotFound,
+    MemberNotOffline,
+    TargetNotOnline,
+    InvalidPasscode,
+    NotLocalhost,
+    InvalidPhase,
+}
+
+/// Host & member room governance actions sent via `ClientMessage::RoomControl`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+pub enum RoomControl {
+    UpdateSettings {
+        settings: RoomSettings,
+    },
+    KickOfflineMember {
+        member_id: MemberId,
+    },
+    TransferHost {
+        target_member_id: MemberId,
+    },
+    TakeoverHost {
+        /// `None` uses localhost loopback privilege; `Some(code)` validates the startup one-time passcode.
+        passcode: Option<String>,
+    },
+    LeaveRoom,
+}
 
 /// Response body for `GET /api/health`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,7 +143,7 @@ pub struct HealthResponse {
     pub protocol_version: u32,
 }
 
-/// Client -> Server WebSocket message envelope (M0 smoke subset).
+/// Client -> Server WebSocket message envelope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
@@ -25,13 +155,16 @@ pub enum ClientMessage {
         nickname: String,
         session_token: Option<String>,
     },
+    RoomControl {
+        control: RoomControl,
+    },
     SubmitAction {
         prompt_id: PromptId,
         action: Action,
     },
 }
 
-/// Server -> Client WebSocket message envelope (M0 smoke subset).
+/// Server -> Client WebSocket message envelope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
@@ -39,6 +172,17 @@ pub enum ServerMessage {
     Welcome {
         protocol_version: u32,
         server_version: String,
+        is_loopback: bool,
+    },
+    SessionAssigned {
+        room_id: RoomId,
+        member_id: MemberId,
+        nickname: String,
+        session_token: String,
+        reconnected: bool,
+    },
+    RoomSnapshot {
+        room: RoomPublicState,
     },
     Pong {
         seq: u32,
@@ -48,6 +192,7 @@ pub enum ServerMessage {
         reason: String,
     },
     Error {
+        code: ErrorCode,
         reason: String,
     },
 }
@@ -59,6 +204,15 @@ pub fn render_protocol_ts() -> String {
     let mut declarations = sgs_core::protocol::ts_declarations();
     declarations.extend([
         HealthResponse::decl(),
+        RoomId::decl(),
+        MemberId::decl(),
+        AiPreset::decl(),
+        RoomPhase::decl(),
+        RoomSettings::decl(),
+        RoomMemberView::decl(),
+        RoomPublicState::decl(),
+        ErrorCode::decl(),
+        RoomControl::decl(),
         ClientMessage::decl(),
         ServerMessage::decl(),
     ]);
@@ -100,6 +254,15 @@ mod ts_export_tests {
             "export type Action =",
             "export type GameEvent =",
             "export type HealthResponse =",
+            "export type RoomId =",
+            "export type MemberId =",
+            "export type AiPreset =",
+            "export type RoomPhase =",
+            "export type RoomSettings =",
+            "export type RoomMemberView =",
+            "export type RoomPublicState =",
+            "export type ErrorCode =",
+            "export type RoomControl =",
             "export type ClientMessage =",
             "export type ServerMessage =",
         ] {
