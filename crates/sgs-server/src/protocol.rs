@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 pub use sgs_ai::AiPreset;
+pub(crate) use sgs_core::Action;
 pub use sgs_core::PromptId;
 use sgs_core::{
-    Action, ActiveDecisionView, CardView, GeneralId, GodView, MatchResult, MatchStatus, Phase,
-    PlayerView, ProcessingCardView, Role, SEAT_COUNT, Seat, SeatGodView, ViewEvent,
+    ActiveDecisionView, CardView, GeneralId, GodView, MatchResult, MatchStatus, Phase, PlayerView,
+    ProcessingCardView, Role, SEAT_COUNT, Seat, SeatGodView, ViewEvent,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
