@@ -7,8 +7,9 @@ use rand_core::RngCore;
 
 use crate::protocol::ViewerScope;
 use crate::rng::shuffle_slice;
-use crate::skills::SkillId;
-use crate::state::{CardZones, Frame, GameState};
+use crate::state::{
+    CardZones, Frame, GameState, ShuStrategySkillState, SkillActionFrame, SkillActionState,
+};
 use crate::types::{CARD_COUNT, CardId, FixedVec, MatchStatus, Seat, SpecialPileKind, Zone};
 
 #[inline]
@@ -72,25 +73,28 @@ pub(crate) fn pinned_draw_pile_cards(
     viewer: ViewerScope,
 ) -> FixedVec<CardId, 8> {
     let mut out = FixedVec::new();
-    let Some(frame) = state
+    let Some((owner, pool)) = state
         .stack
         .iter()
         .rev()
         .find_map(|entry| match entry.frame {
-            Frame::SkillAction(f) if f.skill_id == SkillId::Guanxing => Some(f),
+            Frame::SkillAction(SkillActionFrame {
+                owner,
+                state: SkillActionState::ShuStrategy(ShuStrategySkillState::Guanxing { pool }),
+            }) => Some((owner, pool)),
             _ => None,
         })
     else {
         return out;
     };
     let visible = state.status == MatchStatus::Finished
-        || (viewer == ViewerScope::Seat(frame.owner) && state.players[frame.owner.index()].alive);
+        || (viewer == ViewerScope::Seat(owner) && state.players[owner.index()].alive);
     if !visible {
         return out;
     }
-    let top_len = frame.pool.len().min(state.zones.draw_pile.len());
+    let top_len = pool.len().min(state.zones.draw_pile.len());
     let draw_top = &state.zones.draw_pile.as_slice()[..top_len];
-    for &c in frame.pool.iter() {
+    for &c in pool.iter() {
         if draw_top.contains(&c) {
             let _ = out.try_push(c);
         }

@@ -20,7 +20,8 @@ use crate::skills::{
     SkillBucket, SkillId, Timing, limited_skill_bit, phase_once_skill_bit, skill_meta,
 };
 use crate::state::{
-    Frame, GameState, RequestCardFrame, RequestCardKind, SkillActionFrame, StackEntry,
+    Frame, GameState, RequestCardFrame, RequestCardKind, SkillActionFrame, SkillActionState,
+    StackEntry,
 };
 use crate::types::{CardId, FixedVec, Kingdom, Role, SEAT_COUNT, Seat, Zone};
 
@@ -107,6 +108,12 @@ pub(crate) fn mark_phase_once_used(state: &mut GameState, seat: Seat, skill_id: 
 
 pub(crate) fn push_skill_action(state: &mut GameState, frame: SkillActionFrame) {
     state.stack.push(StackEntry::new(Frame::SkillAction(frame)));
+}
+
+pub(crate) fn replace_top_skill_action(state: &mut GameState, frame: SkillActionFrame) {
+    if let Some(slot) = state.stack.last_mut() {
+        slot.frame = Frame::SkillAction(frame);
+    }
 }
 
 #[inline]
@@ -410,48 +417,43 @@ pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, sink: &mut 
     let Frame::SkillAction(frame) = top.frame else {
         return false;
     };
-    dispatch_faction_skill!(
-        frame.skill_id,
-        wei => wei::step_skill_action(state, sink),
-        shu_combat => shu_combat::step_skill_action(state, sink),
-        shu_strategy => shu_strategy::step_skill_action(state, sink),
-        wu_offense => wu_offense::step_skill_action(state, sink),
-        wu_economy => wu_economy::step_skill_action(state, sink),
-        qun => qun::step_skill_action(state, sink),
-        non_general => {
-            state.stack.pop();
-            false
-        },
-    )
+    match frame.state {
+        SkillActionState::Wei(st) => wei::step_skill_action(state, frame.owner, st),
+        SkillActionState::ShuCombat(st) => shu_combat::step_skill_action(state, frame.owner, st),
+        SkillActionState::ShuStrategy(st) => {
+            shu_strategy::step_skill_action(state, frame.owner, st, sink)
+        }
+        SkillActionState::WuOffense(st) => wu_offense::step_skill_action(state, frame.owner, st),
+        SkillActionState::WuEconomy(st) => {
+            wu_economy::step_skill_action(state, frame.owner, st, sink)
+        }
+        SkillActionState::Qun(st) => qun::step_skill_action(state, frame.owner, st, sink),
+    }
 }
 
 pub(crate) fn skill_action_prompt(
     state: &GameState,
     frame: &SkillActionFrame,
 ) -> Option<PromptKind> {
-    dispatch_faction_skill!(
-        frame.skill_id,
-        wei => wei::skill_action_prompt(state, frame),
-        shu_combat => shu_combat::skill_action_prompt(state, frame),
-        shu_strategy => shu_strategy::skill_action_prompt(state, frame),
-        wu_offense => wu_offense::skill_action_prompt(state, frame),
-        wu_economy => wu_economy::skill_action_prompt(state, frame),
-        qun => qun::skill_action_prompt(state, frame),
-        non_general => None,
-    )
+    match &frame.state {
+        SkillActionState::Wei(st) => wei::skill_action_prompt(state, frame.owner, st),
+        SkillActionState::ShuCombat(st) => shu_combat::skill_action_prompt(state, frame.owner, st),
+        SkillActionState::ShuStrategy(st) => shu_strategy::skill_action_prompt(st),
+        SkillActionState::WuOffense(st) => wu_offense::skill_action_prompt(state, frame.owner, st),
+        SkillActionState::WuEconomy(st) => wu_economy::skill_action_prompt(state, frame.owner, st),
+        SkillActionState::Qun(st) => qun::skill_action_prompt(state, frame.owner, st),
+    }
 }
 
 pub(crate) fn skill_action_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    dispatch_faction_skill!(
-        frame.skill_id,
-        wei => wei::skill_action_prompt_label(frame),
-        shu_combat => shu_combat::skill_action_prompt_label(frame),
-        shu_strategy => shu_strategy::skill_action_prompt_label(frame),
-        wu_offense => wu_offense::skill_action_prompt_label(frame),
-        wu_economy => wu_economy::skill_action_prompt_label(frame),
-        qun => qun::skill_action_prompt_label(frame),
-        non_general => None,
-    )
+    match &frame.state {
+        SkillActionState::Wei(st) => wei::skill_action_prompt_label(st),
+        SkillActionState::ShuCombat(st) => shu_combat::skill_action_prompt_label(st),
+        SkillActionState::ShuStrategy(st) => shu_strategy::skill_action_prompt_label(st),
+        SkillActionState::WuOffense(st) => wu_offense::skill_action_prompt_label(st),
+        SkillActionState::WuEconomy(st) => wu_economy::skill_action_prompt_label(st),
+        SkillActionState::Qun(st) => qun::skill_action_prompt_label(st),
+    }
 }
 
 pub(crate) fn validate_skill_action(
@@ -459,16 +461,22 @@ pub(crate) fn validate_skill_action(
     frame: &SkillActionFrame,
     action: &Action,
 ) -> Result<(), ActionError> {
-    dispatch_faction_skill!(
-        frame.skill_id,
-        wei => wei::validate_skill_action(state, frame, action),
-        shu_combat => shu_combat::validate_skill_action(state, frame, action),
-        shu_strategy => shu_strategy::validate_skill_action(state, frame, action),
-        wu_offense => wu_offense::validate_skill_action(state, frame, action),
-        wu_economy => wu_economy::validate_skill_action(state, frame, action),
-        qun => qun::validate_skill_action(state, frame, action),
-        non_general => Err(ActionError::NoActivePrompt),
-    )
+    match &frame.state {
+        SkillActionState::Wei(st) => wei::validate_skill_action(state, frame.owner, st, action),
+        SkillActionState::ShuCombat(st) => {
+            shu_combat::validate_skill_action(state, frame.owner, st, action)
+        }
+        SkillActionState::ShuStrategy(st) => {
+            shu_strategy::validate_skill_action(state, frame.owner, st, action)
+        }
+        SkillActionState::WuOffense(st) => {
+            wu_offense::validate_skill_action(state, frame.owner, st, action)
+        }
+        SkillActionState::WuEconomy(st) => {
+            wu_economy::validate_skill_action(state, frame.owner, st, action)
+        }
+        SkillActionState::Qun(st) => qun::validate_skill_action(state, frame.owner, st, action),
+    }
 }
 
 pub(crate) fn apply_skill_action<S: EventSink>(
@@ -483,18 +491,24 @@ pub(crate) fn apply_skill_action<S: EventSink>(
     let Frame::SkillAction(frame) = top.frame else {
         return;
     };
-    dispatch_faction_skill!(
-        frame.skill_id,
-        wei => wei::apply_skill_action(state, actor, action, sink),
-        shu_combat => shu_combat::apply_skill_action(state, actor, action, sink),
-        shu_strategy => shu_strategy::apply_skill_action(state, actor, action, sink),
-        wu_offense => wu_offense::apply_skill_action(state, actor, action, sink),
-        wu_economy => wu_economy::apply_skill_action(state, actor, action, sink),
-        qun => qun::apply_skill_action(state, actor, action, sink),
-        non_general => {
-            state.stack.pop();
-        },
-    )
+    match frame.state {
+        SkillActionState::Wei(st) => {
+            wei::apply_skill_action(state, actor, frame.owner, st, action, sink)
+        }
+        SkillActionState::ShuCombat(st) => {
+            shu_combat::apply_skill_action(state, frame.owner, st, action, sink)
+        }
+        SkillActionState::ShuStrategy(st) => {
+            shu_strategy::apply_skill_action(state, frame.owner, st, action, sink)
+        }
+        SkillActionState::WuOffense(st) => {
+            wu_offense::apply_skill_action(state, frame.owner, st, action, sink)
+        }
+        SkillActionState::WuEconomy(st) => {
+            wu_economy::apply_skill_action(state, frame.owner, st, action)
+        }
+        SkillActionState::Qun(st) => qun::apply_skill_action(state, frame.owner, st, action, sink),
+    }
 }
 
 pub(crate) fn on_skill_action_return<S: EventSink>(
@@ -507,16 +521,21 @@ pub(crate) fn on_skill_action_return<S: EventSink>(
     else {
         return;
     };
-    dispatch_faction_skill!(
-        frame.skill_id,
-        wei => wei::on_skill_action_return(state, parent_idx, ret, sink),
-        shu_combat => shu_combat::on_skill_action_return(state, parent_idx, ret, sink),
-        shu_strategy => {},
-        wu_offense => {},
-        wu_economy => wu_economy::on_skill_action_return(state, parent_idx, ret, sink),
-        qun => qun::on_skill_action_return(state, parent_idx, ret, sink),
-        non_general => {},
-    )
+    match frame.state {
+        SkillActionState::Wei(st) => {
+            wei::on_skill_action_return(state, parent_idx, frame.owner, st, ret)
+        }
+        SkillActionState::ShuCombat(st) => {
+            shu_combat::on_skill_action_return(state, parent_idx, frame.owner, st, ret)
+        }
+        SkillActionState::ShuStrategy(_) | SkillActionState::WuOffense(_) => {}
+        SkillActionState::WuEconomy(st) => {
+            wu_economy::on_skill_action_return(state, frame.owner, st, ret)
+        }
+        SkillActionState::Qun(st) => {
+            qun::on_skill_action_return(state, parent_idx, frame.owner, st, ret, sink)
+        }
+    }
 }
 
 pub(crate) fn cleanup_skill_action<S: EventSink>(
@@ -524,14 +543,7 @@ pub(crate) fn cleanup_skill_action<S: EventSink>(
     frame: SkillActionFrame,
     sink: &mut S,
 ) {
-    dispatch_faction_skill!(
-        frame.skill_id,
-        wei => {},
-        shu_combat => shu_combat::cleanup_skill_action(state, frame, sink),
-        shu_strategy => {},
-        wu_offense => {},
-        wu_economy => {},
-        qun => {},
-        non_general => {},
-    )
+    if let SkillActionState::ShuCombat(st) = frame.state {
+        shu_combat::cleanup_skill_action(state, st, sink);
+    }
 }

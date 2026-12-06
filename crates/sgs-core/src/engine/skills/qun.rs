@@ -15,8 +15,9 @@ use crate::engine::movement::{push_draw_cards, push_move_cards};
 use crate::engine::request_card::{CardRequest, push_request_card};
 use crate::engine::skills::{
     SlashLimitMod, find_lord_with_skill, is_phase_once_used, mark_limited_skill_used,
-    mark_phase_once_used, push_skill_action, seat_has_active_skill, slash_limit_modifier,
-    subject_basic_effect_frame, subject_damage_frame, subject_judge_frame, subject_phase_frame,
+    mark_phase_once_used, push_skill_action, replace_top_skill_action, seat_has_active_skill,
+    slash_limit_modifier, subject_basic_effect_frame, subject_damage_frame, subject_judge_frame,
+    subject_phase_frame,
 };
 use crate::engine::{ChooseZoneRequest, FrameReturn, push_choose_zone_card};
 use crate::events::{EventSink, GameEvent};
@@ -29,8 +30,9 @@ use crate::queries::{
 };
 use crate::skills::{SkillId, Timing};
 use crate::state::{
-    BasicEffectFrame, BasicEffectKind, Frame, GameState, RequestCardKind, RetrialMode,
-    SingleTrickFrame, SingleTrickStage, SkillActionFrame, StackEntry,
+    BasicEffectFrame, BasicEffectKind, Frame, GameState, QunSkillState, RequestCardKind,
+    RetrialMode, SingleTrickFrame, SingleTrickStage, SkillActionFrame, SkillActionState,
+    StackEntry,
 };
 use crate::types::{
     CardCategory, CardId, CardKind, CardPlay, DamageElement, EquipSlot, FixedVec, Gender, Kingdom,
@@ -143,12 +145,10 @@ pub(crate) fn execute_trigger_skill<S: EventSink>(
         (SkillId::Leiji, Timing::CardUsing | Timing::CardResponded) => {
             push_skill_action(
                 state,
-                SkillActionFrame {
-                    skill_id: SkillId::Leiji,
-                    owner: seat,
-                    stage: LEIJI_STAGE_SELECT_TARGET,
-                    ..SkillActionFrame::default()
-                },
+                SkillActionFrame::new(
+                    seat,
+                    SkillActionState::Qun(QunSkillState::LeijiSelectTarget),
+                ),
             );
         }
         (SkillId::Guidao, Timing::JudgeRetrial) => {
@@ -246,20 +246,44 @@ pub(crate) fn enumerate_active_skill_actions(state: &GameState, seat: Seat, out:
     }
 }
 
-pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, sink: &mut S) -> bool {
-    let Some(&top) = state.stack.last() else {
-        return false;
-    };
-    let Frame::SkillAction(frame) = top.frame else {
-        return false;
-    };
-    match frame.skill_id {
-        SkillId::Liyu => liyu_step(state, frame, sink),
-        SkillId::Lijian => lijian_step(state, frame, sink),
-        SkillId::Leiji => leiji_step(state, frame),
-        SkillId::Luanwu => luanwu_step(state, frame),
-        _ => {
-            state.stack.pop();
+pub(crate) fn step_skill_action<S: EventSink>(
+    state: &mut GameState,
+    owner: Seat,
+    skill_state: QunSkillState,
+    sink: &mut S,
+) -> bool {
+    match skill_state {
+        QunSkillState::LiyuPickCard { injured } => liyu_step_pick_card(state, owner, injured),
+        QunSkillState::LiyuAfterPick { injured, picked } => {
+            liyu_step_after_pick(state, owner, injured, picked, sink)
+        }
+        QunSkillState::LiyuSelectDuelTarget { injured } => {
+            liyu_step_select_duel_target(state, owner, injured)
+        }
+        QunSkillState::LijianStartDuel {
+            defender,
+            duel_user,
+        } => lijian_step(state, defender, duel_user, sink),
+        QunSkillState::LeijiSelectTarget => leiji_step_select_target(state, owner),
+        QunSkillState::LeijiAfterJudge { target, is_spade } => {
+            leiji_step_after_judge(state, owner, target, is_spade)
+        }
+        QunSkillState::LuanwuNextSeat { order, cursor } => {
+            luanwu_step_next_seat(state, owner, order, cursor)
+        }
+        QunSkillState::LuanwuSelectTarget {
+            order,
+            cursor,
+            responder,
+        } => luanwu_step_select_target(state, owner, order, cursor, responder),
+        QunSkillState::LuanwuAwaitSlash { order, cursor, .. } => {
+            replace_top_skill_action(
+                state,
+                SkillActionFrame::new(
+                    owner,
+                    SkillActionState::Qun(QunSkillState::LuanwuNextSeat { order, cursor }),
+                ),
+            );
             false
         }
     }
@@ -267,55 +291,84 @@ pub(crate) fn step_skill_action<S: EventSink>(state: &mut GameState, sink: &mut 
 
 pub(crate) fn skill_action_prompt(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    skill_state: &QunSkillState,
 ) -> Option<PromptKind> {
-    match frame.skill_id {
-        SkillId::Liyu => liyu_prompt(state, frame),
-        SkillId::Leiji => leiji_prompt(state, frame),
-        SkillId::Luanwu => luanwu_prompt(state, frame),
-        _ => None,
+    match skill_state {
+        QunSkillState::LiyuSelectDuelTarget { injured } => {
+            Some(liyu_prompt(state, owner, *injured))
+        }
+        QunSkillState::LeijiSelectTarget => Some(leiji_prompt(state, owner)),
+        QunSkillState::LuanwuSelectTarget { responder, .. } => {
+            Some(luanwu_prompt(state, *responder))
+        }
+        QunSkillState::LiyuPickCard { .. }
+        | QunSkillState::LiyuAfterPick { .. }
+        | QunSkillState::LijianStartDuel { .. }
+        | QunSkillState::LeijiAfterJudge { .. }
+        | QunSkillState::LuanwuNextSeat { .. }
+        | QunSkillState::LuanwuAwaitSlash { .. } => None,
     }
 }
 
-pub(crate) fn skill_action_prompt_label(frame: &SkillActionFrame) -> Option<&'static str> {
-    match (frame.skill_id, frame.stage) {
-        (SkillId::Liyu, LIYU_STAGE_SELECT_DUEL_TARGET)
-        | (SkillId::Leiji, LEIJI_STAGE_SELECT_TARGET)
-        | (SkillId::Luanwu, LUANWU_STAGE_SELECT_TARGET) => Some("SelectTargets"),
-        _ => None,
+pub(crate) fn skill_action_prompt_label(skill_state: &QunSkillState) -> Option<&'static str> {
+    match skill_state {
+        QunSkillState::LiyuSelectDuelTarget { .. }
+        | QunSkillState::LeijiSelectTarget
+        | QunSkillState::LuanwuSelectTarget { .. } => Some("SelectTargets"),
+        QunSkillState::LiyuPickCard { .. }
+        | QunSkillState::LiyuAfterPick { .. }
+        | QunSkillState::LijianStartDuel { .. }
+        | QunSkillState::LeijiAfterJudge { .. }
+        | QunSkillState::LuanwuNextSeat { .. }
+        | QunSkillState::LuanwuAwaitSlash { .. } => None,
     }
 }
 
 pub(crate) fn validate_skill_action(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    skill_state: &QunSkillState,
     action: &Action,
 ) -> Result<(), ActionError> {
-    match frame.skill_id {
-        SkillId::Liyu => liyu_validate(state, frame, action),
-        SkillId::Leiji => leiji_validate(state, frame, action),
-        SkillId::Luanwu => luanwu_validate(state, frame, action),
-        _ => Err(ActionError::NoActivePrompt),
+    match skill_state {
+        QunSkillState::LiyuSelectDuelTarget { injured } => {
+            liyu_validate(state, owner, *injured, action)
+        }
+        QunSkillState::LeijiSelectTarget => leiji_validate(state, action),
+        QunSkillState::LuanwuSelectTarget { responder, .. } => {
+            luanwu_validate(state, *responder, action)
+        }
+        QunSkillState::LiyuPickCard { .. }
+        | QunSkillState::LiyuAfterPick { .. }
+        | QunSkillState::LijianStartDuel { .. }
+        | QunSkillState::LeijiAfterJudge { .. }
+        | QunSkillState::LuanwuNextSeat { .. }
+        | QunSkillState::LuanwuAwaitSlash { .. } => Err(ActionError::NoActivePrompt),
     }
 }
 
 pub(crate) fn apply_skill_action<S: EventSink>(
     state: &mut GameState,
-    _actor: Seat,
+    owner: Seat,
+    skill_state: QunSkillState,
     action: Action,
     sink: &mut S,
 ) {
-    let Some(&top) = state.stack.last() else {
-        return;
-    };
-    let Frame::SkillAction(frame) = top.frame else {
-        return;
-    };
-    match frame.skill_id {
-        SkillId::Liyu => liyu_apply(state, frame, action, sink),
-        SkillId::Leiji => leiji_apply(state, frame, action),
-        SkillId::Luanwu => luanwu_apply(state, frame, action),
-        _ => {
+    match skill_state {
+        QunSkillState::LiyuSelectDuelTarget { .. } => liyu_apply(state, owner, action, sink),
+        QunSkillState::LeijiSelectTarget => leiji_apply(state, owner, action),
+        QunSkillState::LuanwuSelectTarget {
+            order,
+            cursor,
+            responder,
+        } => luanwu_apply(state, owner, order, cursor, responder, action),
+        QunSkillState::LiyuPickCard { .. }
+        | QunSkillState::LiyuAfterPick { .. }
+        | QunSkillState::LijianStartDuel { .. }
+        | QunSkillState::LeijiAfterJudge { .. }
+        | QunSkillState::LuanwuNextSeat { .. }
+        | QunSkillState::LuanwuAwaitSlash { .. } => {
             state.stack.pop();
         }
     }
@@ -324,31 +377,45 @@ pub(crate) fn apply_skill_action<S: EventSink>(
 pub(crate) fn on_skill_action_return<S: EventSink>(
     state: &mut GameState,
     parent_idx: usize,
+    owner: Seat,
+    skill_state: QunSkillState,
     ret: FrameReturn,
     sink: &mut S,
 ) {
-    let Some(Frame::SkillAction(frame)) = state
-        .stack
-        .as_mut_slice()
-        .get_mut(parent_idx)
-        .map(|e| &mut e.frame)
-    else {
-        return;
-    };
-    match (frame.skill_id, ret) {
-        (SkillId::Liyu, FrameReturn::ZonePicked(picked)) => {
-            frame.card = picked;
+    match (skill_state, ret) {
+        (QunSkillState::LiyuAfterPick { injured, .. }, FrameReturn::ZonePicked(picked)) => {
+            state.stack.as_mut_slice()[parent_idx].frame =
+                Frame::SkillAction(SkillActionFrame::new(
+                    owner,
+                    SkillActionState::Qun(QunSkillState::LiyuAfterPick { injured, picked }),
+                ));
         }
-        (SkillId::Leiji, FrameReturn::Judge(result)) => {
-            frame.aux[0] = u8::from(result.is_some_and(|r| r.suit == Suit::Spade));
+        (QunSkillState::LeijiAfterJudge { target, .. }, FrameReturn::Judge(result)) => {
+            state.stack.as_mut_slice()[parent_idx].frame =
+                Frame::SkillAction(SkillActionFrame::new(
+                    owner,
+                    SkillActionState::Qun(QunSkillState::LeijiAfterJudge {
+                        target,
+                        is_spade: result.is_some_and(|r| r.suit == Suit::Spade),
+                    }),
+                ));
         }
-        (SkillId::Luanwu, FrameReturn::CardResponse(response)) => {
-            let responder = frame.target;
-            let victim = frame.target2;
-            if let Some(responder) = responder
-                && state.players[responder.index()].alive
-            {
-                if let (Some(play), Some(victim)) = (response, victim)
+        (
+            QunSkillState::LuanwuAwaitSlash {
+                order,
+                cursor,
+                responder,
+                victim,
+            },
+            FrameReturn::CardResponse(response),
+        ) => {
+            state.stack.as_mut_slice()[parent_idx].frame =
+                Frame::SkillAction(SkillActionFrame::new(
+                    owner,
+                    SkillActionState::Qun(QunSkillState::LuanwuNextSeat { order, cursor }),
+                ));
+            if state.players[responder.index()].alive {
+                if let Some(play) = response
                     && state.players[victim.index()].alive
                 {
                     push_slash(state, responder, play, &[victim], false, false, 1, sink);
@@ -479,10 +546,6 @@ fn qingnang_enumerate_actions(state: &GameState, seat: Seat, out: &mut Vec<Actio
 // 界吕布: 【利驭】(`Liyu`)
 // =============================================================================
 
-const LIYU_STAGE_PICK_CARD: u8 = 0;
-const LIYU_STAGE_AFTER_PICK: u8 = 1;
-const LIYU_STAGE_SELECT_DUEL_TARGET: u8 = 2;
-
 fn liyu_duel_eligible_targets(state: &GameState, owner: Seat, injured: Seat) -> FixedVec<Seat, 8> {
     let mut out = FixedVec::new();
     let virtual_duel = CardPlay::from_virtual(CardKind::Duel, &[], Some(SkillId::Liyu));
@@ -507,136 +570,122 @@ fn liyu_execute_trigger(state: &mut GameState, seat: Seat, subject_frame_idx: Op
     {
         push_skill_action(
             state,
-            SkillActionFrame {
-                skill_id: SkillId::Liyu,
-                owner: seat,
-                stage: LIYU_STAGE_PICK_CARD,
-                target: Some(dmg.target),
-                ..SkillActionFrame::default()
-            },
+            SkillActionFrame::new(
+                seat,
+                SkillActionState::Qun(QunSkillState::LiyuPickCard {
+                    injured: dmg.target,
+                }),
+            ),
         );
     }
 }
 
-fn liyu_step<S: EventSink>(
+fn liyu_step_pick_card(state: &mut GameState, owner: Seat, injured: Seat) -> bool {
+    if !state.players[owner.index()].alive
+        || !state.players[injured.index()].alive
+        || !seat_has_pickable_card(
+            state,
+            owner,
+            injured,
+            ZoneFilter::ALL_AREAS,
+            MoveReason::Obtain,
+        )
+    {
+        state.stack.pop();
+        return false;
+    }
+    replace_top_skill_action(
+        state,
+        SkillActionFrame::new(
+            owner,
+            SkillActionState::Qun(QunSkillState::LiyuAfterPick {
+                injured,
+                picked: None,
+            }),
+        ),
+    );
+    push_choose_zone_card(
+        state,
+        ChooseZoneRequest {
+            allow_hand: true,
+            allow_equip: true,
+            allow_judge: true,
+            reason: ChooseZoneReason::Liyu,
+            ..ChooseZoneRequest::new(owner, injured, Zone::Hand(owner), MoveReason::Obtain)
+        },
+    );
+    false
+}
+
+fn liyu_step_after_pick<S: EventSink>(
     state: &mut GameState,
-    mut frame: SkillActionFrame,
+    owner: Seat,
+    injured: Seat,
+    picked: Option<CardId>,
     sink: &mut S,
 ) -> bool {
-    let Some(injured) = frame.target else {
+    let Some(picked) = picked else {
         state.stack.pop();
         return false;
     };
-    match frame.stage {
-        LIYU_STAGE_PICK_CARD => {
-            if !state.players[frame.owner.index()].alive
-                || !state.players[injured.index()].alive
-                || !seat_has_pickable_card(
-                    state,
-                    frame.owner,
-                    injured,
-                    ZoneFilter::ALL_AREAS,
-                    MoveReason::Obtain,
-                )
-            {
-                state.stack.pop();
-                return false;
-            }
-            frame.stage = LIYU_STAGE_AFTER_PICK;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
-            push_choose_zone_card(
-                state,
-                ChooseZoneRequest {
-                    allow_hand: true,
-                    allow_equip: true,
-                    allow_judge: true,
-                    reason: ChooseZoneReason::Liyu,
-                    ..ChooseZoneRequest::new(
-                        frame.owner,
-                        injured,
-                        Zone::Hand(frame.owner),
-                        MoveReason::Obtain,
-                    )
-                },
-            );
-            false
+    if card_def(picked).kind.category() != CardCategory::Equipment {
+        state.stack.pop();
+        if state.players[injured.index()].alive {
+            push_draw_cards(state, injured, 1, sink);
         }
-        LIYU_STAGE_AFTER_PICK => {
-            let Some(picked) = frame.card else {
-                state.stack.pop();
-                return false;
-            };
-            if card_def(picked).kind.category() != CardCategory::Equipment {
-                state.stack.pop();
-                if state.players[injured.index()].alive {
-                    push_draw_cards(state, injured, 1, sink);
-                }
-                return false;
-            }
-            if !state.players[frame.owner.index()].alive || !state.players[injured.index()].alive {
-                state.stack.pop();
-                return false;
-            }
-            let eligible = liyu_duel_eligible_targets(state, frame.owner, injured);
-            if eligible.is_empty() {
-                state.stack.pop();
-                return false;
-            }
-            frame.stage = LIYU_STAGE_SELECT_DUEL_TARGET;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
-            state.open_decision(injured);
-            true
-        }
-        LIYU_STAGE_SELECT_DUEL_TARGET => {
-            let eligible = liyu_duel_eligible_targets(state, frame.owner, injured);
-            if !state.players[frame.owner.index()].alive
-                || !state.players[injured.index()].alive
-                || eligible.is_empty()
-            {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(injured);
-            true
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
+        return false;
     }
+    if !state.players[owner.index()].alive || !state.players[injured.index()].alive {
+        state.stack.pop();
+        return false;
+    }
+    let eligible = liyu_duel_eligible_targets(state, owner, injured);
+    if eligible.is_empty() {
+        state.stack.pop();
+        return false;
+    }
+    replace_top_skill_action(
+        state,
+        SkillActionFrame::new(
+            owner,
+            SkillActionState::Qun(QunSkillState::LiyuSelectDuelTarget { injured }),
+        ),
+    );
+    state.open_decision(injured);
+    true
 }
 
-fn liyu_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    if frame.stage != LIYU_STAGE_SELECT_DUEL_TARGET {
-        return None;
+fn liyu_step_select_duel_target(state: &mut GameState, owner: Seat, injured: Seat) -> bool {
+    let eligible = liyu_duel_eligible_targets(state, owner, injured);
+    if !state.players[owner.index()].alive
+        || !state.players[injured.index()].alive
+        || eligible.is_empty()
+    {
+        state.stack.pop();
+        return false;
     }
-    let injured = frame.target?;
-    let eligible = liyu_duel_eligible_targets(state, frame.owner, injured);
-    Some(PromptKind::SelectTargets {
+    state.open_decision(injured);
+    true
+}
+
+fn liyu_prompt(state: &GameState, owner: Seat, injured: Seat) -> PromptKind {
+    let eligible = liyu_duel_eligible_targets(state, owner, injured);
+    PromptKind::SelectTargets {
         min_count: 1,
         max_count: 1,
         allow_pass: false,
         eligible_targets: eligible.as_slice().to_vec(),
         reason: SelectTargetsReason::LiyuDuel,
-    })
+    }
 }
 
 fn liyu_validate(
     state: &GameState,
-    frame: &SkillActionFrame,
+    owner: Seat,
+    injured: Seat,
     action: &Action,
 ) -> Result<(), ActionError> {
-    if frame.stage != LIYU_STAGE_SELECT_DUEL_TARGET {
-        return Err(ActionError::NoActivePrompt);
-    }
-    let Some(injured) = frame.target else {
-        return Err(ActionError::NoActivePrompt);
-    };
-    let eligible = liyu_duel_eligible_targets(state, frame.owner, injured);
+    let eligible = liyu_duel_eligible_targets(state, owner, injured);
     match action {
         Action::Pass => Err(ActionError::PassNotAllowed),
         Action::ConfirmTargets { targets } => {
@@ -657,28 +706,20 @@ fn liyu_validate(
     }
 }
 
-fn liyu_apply<S: EventSink>(
-    state: &mut GameState,
-    frame: SkillActionFrame,
-    action: Action,
-    sink: &mut S,
-) {
+fn liyu_apply<S: EventSink>(state: &mut GameState, owner: Seat, action: Action, sink: &mut S) {
     state.stack.pop();
-    if frame.stage == LIYU_STAGE_SELECT_DUEL_TARGET
-        && let Action::ConfirmTargets { targets } = action
+    if let Action::ConfirmTargets { targets } = action
         && let Some(&third) = targets.first()
-        && state.players[frame.owner.index()].alive
+        && state.players[owner.index()].alive
         && state.players[third.index()].alive
     {
-        push_virtual_duel(state, frame.owner, third, SkillId::Liyu, false, sink);
+        push_virtual_duel(state, owner, third, SkillId::Liyu, false, sink);
     }
 }
 
 // =============================================================================
 // 界貂蝉: 【离间】(`Lijian`)
 // =============================================================================
-
-const LIJIAN_STAGE_START_DUEL: u8 = 0;
 
 fn is_lijian_target_pair_valid(state: &GameState, actor: Seat, t1: Seat, t2: Seat) -> bool {
     if t1 == actor || t2 == actor || t1 == t2 {
@@ -781,14 +822,13 @@ fn lijian_apply_active<S: EventSink>(
     // then Discard cost card (runs first, allowing AfterCardsMove such as SilverLion/Xiaoji).
     push_skill_action(
         state,
-        SkillActionFrame {
-            skill_id: SkillId::Lijian,
-            owner: actor,
-            stage: LIJIAN_STAGE_START_DUEL,
-            target: Some(t1),
-            target2: Some(t2),
-            ..SkillActionFrame::default()
-        },
+        SkillActionFrame::new(
+            actor,
+            SkillActionState::Qun(QunSkillState::LijianStartDuel {
+                defender: t1,
+                duel_user: t2,
+            }),
+        ),
     );
     push_move_cards(
         state,
@@ -838,13 +878,15 @@ fn lijian_enumerate_actions(state: &GameState, seat: Seat, out: &mut Vec<Action>
     }
 }
 
-fn lijian_step<S: EventSink>(state: &mut GameState, frame: SkillActionFrame, sink: &mut S) -> bool {
+fn lijian_step<S: EventSink>(
+    state: &mut GameState,
+    defender: Seat,
+    duel_user: Seat,
+    sink: &mut S,
+) -> bool {
     state.stack.pop();
-    if let (Some(t1), Some(t2)) = (frame.target, frame.target2)
-        && state.players[t1.index()].alive
-        && state.players[t2.index()].alive
-    {
-        push_virtual_duel(state, t2, t1, SkillId::Lijian, true, sink);
+    if state.players[defender.index()].alive && state.players[duel_user.index()].alive {
+        push_virtual_duel(state, duel_user, defender, SkillId::Lijian, true, sink);
     }
     false
 }
@@ -853,62 +895,47 @@ fn lijian_step<S: EventSink>(state: &mut GameState, frame: SkillActionFrame, sin
 // 张角: 【雷击】(`Leiji`) & 【黄天】(`Huangtian`)
 // =============================================================================
 
-const LEIJI_STAGE_SELECT_TARGET: u8 = 0;
-const LEIJI_STAGE_AFTER_JUDGE: u8 = 1;
-
-fn leiji_step(state: &mut GameState, frame: SkillActionFrame) -> bool {
-    match frame.stage {
-        LEIJI_STAGE_SELECT_TARGET => {
-            if !state.players[frame.owner.index()].alive {
-                state.stack.pop();
-                return false;
-            }
-            state.open_decision(frame.owner);
-            true
-        }
-        LEIJI_STAGE_AFTER_JUDGE => {
-            state.stack.pop();
-            if frame.aux[0] == 1
-                && let Some(target) = frame.target
-                && state.players[target.index()].alive
-            {
-                push_damage(
-                    state,
-                    Some(frame.owner),
-                    target,
-                    2,
-                    DamageElement::Thunder,
-                    false,
-                    None,
-                );
-            }
-            false
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
+fn leiji_step_select_target(state: &mut GameState, owner: Seat) -> bool {
+    if !state.players[owner.index()].alive {
+        state.stack.pop();
+        return false;
     }
+    state.open_decision(owner);
+    true
 }
 
-fn leiji_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    (frame.stage == LEIJI_STAGE_SELECT_TARGET).then(|| PromptKind::SelectTargets {
+fn leiji_step_after_judge(
+    state: &mut GameState,
+    owner: Seat,
+    target: Seat,
+    is_spade: bool,
+) -> bool {
+    state.stack.pop();
+    if is_spade && state.players[target.index()].alive {
+        push_damage(
+            state,
+            Some(owner),
+            target,
+            2,
+            DamageElement::Thunder,
+            false,
+            None,
+        );
+    }
+    false
+}
+
+fn leiji_prompt(state: &GameState, owner: Seat) -> PromptKind {
+    PromptKind::SelectTargets {
         min_count: 1,
         max_count: 1,
         allow_pass: false,
-        eligible_targets: alive_seats_in_order(state, frame.owner).as_slice().to_vec(),
+        eligible_targets: alive_seats_in_order(state, owner).as_slice().to_vec(),
         reason: SelectTargetsReason::Leiji,
-    })
+    }
 }
 
-fn leiji_validate(
-    state: &GameState,
-    frame: &SkillActionFrame,
-    action: &Action,
-) -> Result<(), ActionError> {
-    if frame.stage != LEIJI_STAGE_SELECT_TARGET {
-        return Err(ActionError::NoActivePrompt);
-    }
+fn leiji_validate(state: &GameState, action: &Action) -> Result<(), ActionError> {
     match action {
         Action::Pass => Err(ActionError::PassNotAllowed),
         Action::ConfirmTargets { targets } => {
@@ -929,22 +956,21 @@ fn leiji_validate(
     }
 }
 
-fn leiji_apply(state: &mut GameState, frame: SkillActionFrame, action: Action) {
-    if frame.stage == LEIJI_STAGE_SELECT_TARGET
-        && let Action::ConfirmTargets { targets } = action
+fn leiji_apply(state: &mut GameState, owner: Seat, action: Action) {
+    if let Action::ConfirmTargets { targets } = action
+        && let Some(&target) = targets.first()
     {
-        if let Some(&target) = targets.first() {
-            let mut updated = frame;
-            updated.target = Some(target);
-            updated.stage = LEIJI_STAGE_AFTER_JUDGE;
-            updated.aux[0] = 0;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(updated);
-            }
-            push_judge(state, target);
-        } else {
-            state.stack.pop();
-        }
+        replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::Qun(QunSkillState::LeijiAfterJudge {
+                    target,
+                    is_spade: false,
+                }),
+            ),
+        );
+        push_judge(state, target);
     } else {
         state.stack.pop();
     }
@@ -1065,9 +1091,6 @@ fn huangtian_enumerate_actions(state: &GameState, seat: Seat, out: &mut Vec<Acti
 // 贾诩: 【乱武】(`Luanwu`)
 // =============================================================================
 
-const LUANWU_STAGE_NEXT_SEAT: u8 = 0;
-const LUANWU_STAGE_SELECT_TARGET: u8 = 1;
-
 fn can_use_luanwu(state: &GameState, seat: Seat) -> bool {
     seat_has_active_skill(state, seat, SkillId::Luanwu)
         && (0..SEAT_COUNT).any(|s| Seat(s) != seat && state.players[usize::from(s)].alive)
@@ -1152,110 +1175,108 @@ fn luanwu_apply_active<S: EventSink>(state: &mut GameState, actor: Seat, sink: &
     }
     push_skill_action(
         state,
-        SkillActionFrame {
-            skill_id: SkillId::Luanwu,
-            owner: actor,
-            stage: LUANWU_STAGE_NEXT_SEAT,
-            targets: order,
-            ..SkillActionFrame::default()
-        },
+        SkillActionFrame::new(
+            actor,
+            SkillActionState::Qun(QunSkillState::LuanwuNextSeat { order, cursor: 0 }),
+        ),
     );
     true
 }
 
-fn luanwu_step(state: &mut GameState, mut frame: SkillActionFrame) -> bool {
-    match frame.stage {
-        LUANWU_STAGE_NEXT_SEAT => {
-            let mut idx = usize::from(frame.aux[0]);
-            while idx < frame.targets.len() {
-                let responder = frame.targets.as_slice()[idx];
-                if state.players[responder.index()].alive {
-                    break;
-                }
-                idx += 1;
-            }
-            if idx >= frame.targets.len() {
-                state.stack.pop();
-                return false;
-            }
-            let responder = frame.targets.as_slice()[idx];
-            frame.aux[0] = (idx + 1) as u8;
-            frame.target = Some(responder);
-            frame.target2 = None;
-            let eligible = luanwu_nearest_legal_targets(state, responder);
-            if eligible.is_empty() {
-                if let Some(slot) = state.stack.last_mut() {
-                    slot.frame = Frame::SkillAction(frame);
-                }
-                push_lose_hp(state, responder, 1);
-                return false;
-            }
-            frame.stage = LUANWU_STAGE_SELECT_TARGET;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(frame);
-            }
-            state.open_decision(responder);
-            true
+fn luanwu_step_next_seat(
+    state: &mut GameState,
+    owner: Seat,
+    order: FixedVec<Seat, 8>,
+    cursor: u8,
+) -> bool {
+    let mut idx = usize::from(cursor);
+    while idx < order.len() {
+        let responder = order.as_slice()[idx];
+        if state.players[responder.index()].alive {
+            break;
         }
-        LUANWU_STAGE_SELECT_TARGET => {
-            let Some(responder) = frame.target else {
-                frame.stage = LUANWU_STAGE_NEXT_SEAT;
-                if let Some(slot) = state.stack.last_mut() {
-                    slot.frame = Frame::SkillAction(frame);
-                }
-                return false;
-            };
-            if !state.players[responder.index()].alive {
-                frame.stage = LUANWU_STAGE_NEXT_SEAT;
-                if let Some(slot) = state.stack.last_mut() {
-                    slot.frame = Frame::SkillAction(frame);
-                }
-                return false;
-            }
-            if luanwu_nearest_legal_targets(state, responder).is_empty() {
-                frame.stage = LUANWU_STAGE_NEXT_SEAT;
-                if let Some(slot) = state.stack.last_mut() {
-                    slot.frame = Frame::SkillAction(frame);
-                }
-                push_lose_hp(state, responder, 1);
-                return false;
-            }
-            state.open_decision(responder);
-            true
-        }
-        _ => {
-            state.stack.pop();
-            false
-        }
+        idx += 1;
     }
+    if idx >= order.len() {
+        state.stack.pop();
+        return false;
+    }
+    let responder = order.as_slice()[idx];
+    let next_cursor = (idx + 1) as u8;
+    let eligible = luanwu_nearest_legal_targets(state, responder);
+    if eligible.is_empty() {
+        replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::Qun(QunSkillState::LuanwuNextSeat {
+                    order,
+                    cursor: next_cursor,
+                }),
+            ),
+        );
+        push_lose_hp(state, responder, 1);
+        return false;
+    }
+    replace_top_skill_action(
+        state,
+        SkillActionFrame::new(
+            owner,
+            SkillActionState::Qun(QunSkillState::LuanwuSelectTarget {
+                order,
+                cursor: next_cursor,
+                responder,
+            }),
+        ),
+    );
+    state.open_decision(responder);
+    true
 }
 
-fn luanwu_prompt(state: &GameState, frame: &SkillActionFrame) -> Option<PromptKind> {
-    if frame.stage != LUANWU_STAGE_SELECT_TARGET {
-        return None;
+fn luanwu_step_select_target(
+    state: &mut GameState,
+    owner: Seat,
+    order: FixedVec<Seat, 8>,
+    cursor: u8,
+    responder: Seat,
+) -> bool {
+    if !state.players[responder.index()].alive {
+        replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::Qun(QunSkillState::LuanwuNextSeat { order, cursor }),
+            ),
+        );
+        return false;
     }
-    let responder = frame.target?;
+    if luanwu_nearest_legal_targets(state, responder).is_empty() {
+        replace_top_skill_action(
+            state,
+            SkillActionFrame::new(
+                owner,
+                SkillActionState::Qun(QunSkillState::LuanwuNextSeat { order, cursor }),
+            ),
+        );
+        push_lose_hp(state, responder, 1);
+        return false;
+    }
+    state.open_decision(responder);
+    true
+}
+
+fn luanwu_prompt(state: &GameState, responder: Seat) -> PromptKind {
     let eligible = luanwu_nearest_legal_targets(state, responder);
-    Some(PromptKind::SelectTargets {
+    PromptKind::SelectTargets {
         min_count: 1,
         max_count: 1,
         allow_pass: true,
         eligible_targets: eligible.as_slice().to_vec(),
         reason: SelectTargetsReason::LuanwuSlash,
-    })
+    }
 }
 
-fn luanwu_validate(
-    state: &GameState,
-    frame: &SkillActionFrame,
-    action: &Action,
-) -> Result<(), ActionError> {
-    if frame.stage != LUANWU_STAGE_SELECT_TARGET {
-        return Err(ActionError::NoActivePrompt);
-    }
-    let Some(responder) = frame.target else {
-        return Err(ActionError::NoActivePrompt);
-    };
+fn luanwu_validate(state: &GameState, responder: Seat, action: &Action) -> Result<(), ActionError> {
     let eligible = luanwu_nearest_legal_targets(state, responder);
     match action {
         Action::Pass => Ok(()),
@@ -1277,43 +1298,64 @@ fn luanwu_validate(
     }
 }
 
-fn luanwu_apply(state: &mut GameState, frame: SkillActionFrame, action: Action) {
-    match (frame.stage, action) {
-        (LUANWU_STAGE_SELECT_TARGET, Action::Pass) => {
-            let mut updated = frame;
-            updated.stage = LUANWU_STAGE_NEXT_SEAT;
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(updated);
-            }
-            if let Some(responder) = frame.target
-                && state.players[responder.index()].alive
-            {
+fn luanwu_apply(
+    state: &mut GameState,
+    owner: Seat,
+    order: FixedVec<Seat, 8>,
+    cursor: u8,
+    responder: Seat,
+    action: Action,
+) {
+    match action {
+        Action::Pass => {
+            replace_top_skill_action(
+                state,
+                SkillActionFrame::new(
+                    owner,
+                    SkillActionState::Qun(QunSkillState::LuanwuNextSeat { order, cursor }),
+                ),
+            );
+            if state.players[responder.index()].alive {
                 push_lose_hp(state, responder, 1);
             }
         }
-        (LUANWU_STAGE_SELECT_TARGET, Action::ConfirmTargets { targets }) => {
-            let mut updated = frame;
-            updated.stage = LUANWU_STAGE_NEXT_SEAT;
-            updated.target2 = targets.first().copied();
-            if let Some(slot) = state.stack.last_mut() {
-                slot.frame = Frame::SkillAction(updated);
-            }
-            if let (Some(responder), Some(victim)) = (updated.target, updated.target2)
+        Action::ConfirmTargets { targets } => {
+            if let Some(&victim) = targets.first()
                 && state.players[responder.index()].alive
                 && state.players[victim.index()].alive
             {
+                replace_top_skill_action(
+                    state,
+                    SkillActionFrame::new(
+                        owner,
+                        SkillActionState::Qun(QunSkillState::LuanwuAwaitSlash {
+                            order,
+                            cursor,
+                            responder,
+                            victim,
+                        }),
+                    ),
+                );
                 push_request_card(
                     state,
                     CardRequest {
                         responder,
                         card_kind: RequestCardKind::Slash,
                         respond_kind: RespondKind::Use,
-                        source_seat: Some(frame.owner),
+                        source_seat: Some(owner),
                         target_seat: Some(victim),
                         ignore_armor: false,
                         auto_consume: false,
                         allow_lord_chain: true,
                     },
+                );
+            } else {
+                replace_top_skill_action(
+                    state,
+                    SkillActionFrame::new(
+                        owner,
+                        SkillActionState::Qun(QunSkillState::LuanwuNextSeat { order, cursor }),
+                    ),
                 );
             }
         }
