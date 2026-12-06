@@ -11,13 +11,7 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
   const room = useRoomStore((s) => s.room);
   const myMemberId = useRoomStore((s) => s.myMemberId);
   const isLoopback = useRoomStore((s) => s.isLoopback);
-  const errorNotice = useRoomStore((s) => s.errorNotice);
-  const clearError = useRoomStore((s) => s.clearError);
-  const setAiManaged = useRoomStore((s) => s.setAiManaged);
-  const reclaimSeat = useRoomStore((s) => s.reclaimSeat);
-  const transferHost = useRoomStore((s) => s.transferHost);
-  const takeoverHost = useRoomStore((s) => s.takeoverHost);
-  const abortMatch = useRoomStore((s) => s.abortMatch);
+  const sendRoomControl = useRoomStore((s) => s.sendRoomControl);
 
   const [abortPendingConfirm, setAbortPendingConfirm] = useState(false);
   const [passcode, setPasscode] = useState("");
@@ -58,23 +52,6 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
         </div>
 
         <div className="mt-4 flex-1 space-y-5 overflow-y-auto pr-1">
-          {errorNotice && (
-            <div
-              data-testid="governance-error-banner"
-              role="alert"
-              className="flex items-start justify-between gap-2 rounded-xl border border-rose-500/45 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-200"
-            >
-              <span>{errorNotice.reason}</span>
-              <button
-                type="button"
-                onClick={clearError}
-                className="shrink-0 text-rose-300 hover:text-white"
-              >
-                关闭
-              </button>
-            </div>
-          )}
-
           {selfMember?.ai_takeover && (
             <div className="rounded-xl border border-amber-500/50 bg-amber-500/15 p-3.5">
               <p className="text-xs text-amber-100">
@@ -83,7 +60,7 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
               <button
                 data-testid="reclaim-seat-btn"
                 type="button"
-                onClick={() => reclaimSeat()}
+                onClick={() => sendRoomControl({ type: "ReclaimSeat" })}
                 className="mt-2.5 w-full rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-stone-950 hover:bg-amber-400"
               >
                 接回本席控制权
@@ -143,10 +120,11 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
                             data-testid={`toggle-ai-managed-${member.nickname}`}
                             type="button"
                             onClick={() =>
-                              setAiManaged(
-                                member.member_id,
-                                !member.ai_takeover,
-                              )
+                              sendRoomControl({
+                                type: "SetAiManaged",
+                                member_id: member.member_id,
+                                enabled: !member.ai_takeover,
+                              })
                             }
                             className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
                               member.ai_takeover
@@ -160,7 +138,12 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
                       {isHost && !isSelf && member.online && (
                         <button
                           type="button"
-                          onClick={() => transferHost(member.member_id)}
+                          onClick={() =>
+                            sendRoomControl({
+                              type: "TransferHost",
+                              target_member_id: member.member_id,
+                            })
+                          }
                           className="rounded-lg border border-stone-700 px-2 py-1 text-xs text-stone-300 hover:bg-stone-800"
                         >
                           转房主
@@ -198,7 +181,10 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
                       type="button"
                       onClick={() => {
                         setAbortPendingConfirm(false);
-                        abortMatch(true);
+                        sendRoomControl({
+                          type: "AbortMatch",
+                          confirmed: true,
+                        });
                         onClose();
                       }}
                       className="flex-1 rounded-lg bg-rose-600 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-500"
@@ -225,7 +211,9 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
               {isLoopback && (
                 <button
                   type="button"
-                  onClick={() => takeoverHost(null)}
+                  onClick={() =>
+                    sendRoomControl({ type: "TakeoverHost", passcode: null })
+                  }
                   className="mt-2 w-full rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs text-amber-200 hover:bg-amber-500/25"
                 >
                   本机免口令接管房主
@@ -243,7 +231,12 @@ export function GovernanceDrawer({ open, onClose }: GovernanceDrawerProps) {
                 <button
                   data-testid="gov-passcode-takeover-btn"
                   type="button"
-                  onClick={() => takeoverHost(passcode.trim())}
+                  onClick={() =>
+                    sendRoomControl({
+                      type: "TakeoverHost",
+                      passcode: passcode.trim(),
+                    })
+                  }
                   className="rounded-lg bg-stone-700 px-3 py-1.5 text-xs font-medium text-stone-100 hover:bg-stone-600"
                 >
                   接管

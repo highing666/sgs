@@ -196,7 +196,7 @@ test.describe("M3-5 Replay Player Full-Stack E2E", () => {
       await expect(page.getByTestId("lobby-view")).toBeVisible();
 
       await page
-        .getByTestId("lobby-upload-replay-input")
+        .getByTestId("upload-replay-input")
         .setInputFiles(downloadedPath);
       await expect(page.getByTestId("replay-player-view")).toBeVisible({
         timeout: 15_000,

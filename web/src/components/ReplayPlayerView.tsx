@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, type ChangeEvent } from "react";
+import { useEffect, useMemo, useRef } from "react";
 
 import type {
   CardView,
@@ -68,7 +68,13 @@ function CardPill({ card }: { card: CardView }) {
   );
 }
 
-export function ReplayPlayerView() {
+interface ReplayPlayerViewProps {
+  onUploadReplayClick: () => void;
+}
+
+export function ReplayPlayerView({
+  onUploadReplayClick,
+}: ReplayPlayerViewProps) {
   const meta = useReplayStore((s) => s.meta);
   const sourceMatchId = useReplayStore((s) => s.sourceMatchId);
   const uploadedRawJson = useReplayStore((s) => s.uploadedRawJson);
@@ -77,7 +83,6 @@ export function ReplayPlayerView() {
   const currentFrame = useReplayStore((s) => s.currentFrame);
   const loading = useReplayStore((s) => s.loading);
   const frameLoading = useReplayStore((s) => s.frameLoading);
-  const error = useReplayStore((s) => s.error);
   const isPlaying = useReplayStore((s) => s.isPlaying);
   const playbackSpeedMs = useReplayStore((s) => s.playbackSpeedMs);
 
@@ -85,11 +90,8 @@ export function ReplayPlayerView() {
   const setViewMode = useReplayStore((s) => s.setViewMode);
   const togglePlay = useReplayStore((s) => s.togglePlay);
   const setPlaybackSpeedMs = useReplayStore((s) => s.setPlaybackSpeedMs);
-  const loadFromFile = useReplayStore((s) => s.loadFromFile);
   const closeReplay = useReplayStore((s) => s.closeReplay);
-  const clearError = useReplayStore((s) => s.clearError);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeLogRef = useRef<HTMLButtonElement | null>(null);
 
   const logLines = useMemo<ClickableLogLine[]>(() => {
@@ -195,14 +197,6 @@ export function ReplayPlayerView() {
     );
   };
 
-  const handleUploadChange = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      void loadFromFile(file);
-    }
-    e.target.value = "";
-  };
-
   const handleDownloadReplay = () => {
     if (sourceMatchId) {
       const a = document.createElement("a");
@@ -269,18 +263,10 @@ export function ReplayPlayerView() {
           </div>
 
           <div className="flex items-center gap-2">
-            <input
-              ref={fileInputRef}
-              data-testid="replay-upload-input"
-              type="file"
-              accept=".json,application/json"
-              onChange={handleUploadChange}
-              className="hidden"
-            />
             <button
               data-testid="replay-upload-btn"
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={onUploadReplayClick}
               className="rounded-lg border border-stone-700 bg-stone-800 px-2.5 py-1 text-xs font-medium text-stone-200 transition hover:border-amber-500/40 hover:text-amber-200"
             >
               上传本地复盘 JSON
@@ -346,23 +332,6 @@ export function ReplayPlayerView() {
             );
           })}
         </div>
-
-        {error && (
-          <div
-            data-testid="replay-error-banner"
-            role="alert"
-            className="flex items-center justify-between border-b border-rose-500/40 bg-rose-500/15 px-4 py-1.5 text-xs text-rose-200"
-          >
-            <span>{error}</span>
-            <button
-              type="button"
-              onClick={clearError}
-              className="text-rose-300 hover:text-white"
-            >
-              关闭
-            </button>
-          </div>
-        )}
 
         {/* Shared 8-seat classic ring tabletop */}
         <TabletopRingArena

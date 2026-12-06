@@ -12,13 +12,11 @@ import { useTableStore } from "../store/useTableStore";
 export function FinishedPanel() {
   const room = useRoomStore((s) => s.room);
   const myMemberId = useRoomStore((s) => s.myMemberId);
-  const rematch = useRoomStore((s) => s.rematch);
+  const sendRoomControl = useRoomStore((s) => s.sendRoomControl);
   const view = useTableStore((s) => s.view);
   const replayReady = useTableStore((s) => s.replayReady);
   const loadByMatchId = useReplayStore((s) => s.loadByMatchId);
   const replayLoading = useReplayStore((s) => s.loading);
-  const replayError = useReplayStore((s) => s.error);
-  const clearReplayError = useReplayStore((s) => s.clearError);
 
   if (!room || !view) {
     return null;
@@ -77,7 +75,7 @@ export function FinishedPanel() {
               <button
                 data-testid="rematch-btn"
                 type="button"
-                onClick={rematch}
+                onClick={() => sendRoomControl({ type: "Rematch" })}
                 className="rounded-xl bg-amber-500 px-5 py-2.5 text-sm font-semibold text-stone-950 transition hover:bg-amber-400"
               >
                 再来一局
@@ -89,23 +87,6 @@ export function FinishedPanel() {
             )}
           </div>
         </header>
-
-        {replayError && (
-          <div
-            data-testid="replay-error-banner"
-            role="alert"
-            className="flex items-center justify-between gap-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
-          >
-            <span>{replayError}</span>
-            <button
-              type="button"
-              onClick={clearReplayError}
-              className="text-xs text-rose-300 hover:text-rose-100"
-            >
-              关闭
-            </button>
-          </div>
-        )}
 
         {replayReady && (
           <section

@@ -549,7 +549,11 @@ export function TabletopView() {
               <button
                 data-testid="topbar-reclaim-btn"
                 type="button"
-                onClick={() => useRoomStore.getState().reclaimSeat()}
+                onClick={() =>
+                  useRoomStore
+                    .getState()
+                    .sendRoomControl({ type: "ReclaimSeat" })
+                }
                 className="rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-semibold text-stone-950 hover:bg-amber-400"
               >
                 接回本席控制权

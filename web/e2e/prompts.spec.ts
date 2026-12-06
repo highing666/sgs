@@ -1351,12 +1351,14 @@ test.describe("M3-4 Tabletop Visual Spec & All 11 PromptKind Click-Only Contract
       reason: "一次性房主接管口令错误或已使用",
     });
 
-    await expect(page.getByTestId("governance-error-banner")).toContainText(
-      "口令错误",
-    );
+    await expect(page.getByTestId("governance-error-banner")).toHaveCount(0);
+    await expect(page.getByTestId("error-banner")).toHaveCount(1);
+    await expect(page.getByTestId("error-banner")).toBeVisible();
+    await expect(page.getByTestId("error-banner")).toContainText("口令错误");
 
-    // Closing drawer still shows the global error banner until dismissed.
+    // Closing drawer still shows the single global error banner until dismissed.
     await page.getByTestId("close-governance-btn").click();
+    await expect(page.getByTestId("error-banner")).toHaveCount(1);
     await expect(page.getByTestId("error-banner")).toContainText("口令错误");
 
     // 2. Mid-match SessionSuperseded shows visible banner with retake action (not silent freeze).

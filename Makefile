@@ -32,7 +32,7 @@ check-sandbox:
 	cargo test --workspace --exclude sgs-server
 	cargo test -p sgs-server --features ts-rs --lib
 	cargo test -p sgs-server --all-features --lib
-	cd web && npm run typecheck && npm run build
+	cd web && npm run typecheck && npm run test && npm run build
 
 check-fast: check-sandbox
 	cargo test -p sgs-server
@@ -52,7 +52,7 @@ check-deep:
 
 build-release:
 	$(MAKE) gen-ts
-	cd web && npm run typecheck && npm run build
+	cd web && npm run typecheck && npm run test && npm run build
 	SGS_REQUIRE_WEB_DIST=1 cargo build --release -p sgs-server
 
 # Create a shared git worktree under /tmp/sgs-worktrees/<NAME> (writable by all

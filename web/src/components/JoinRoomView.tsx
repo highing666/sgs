@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 
 import { useReplayStore } from "../store/useReplayStore";
 import { useRoomStore } from "../store/useRoomStore";
@@ -23,20 +23,16 @@ function statusLabel(wsStatus: string): { text: string; className: string } {
   }
 }
 
-export function JoinRoomView() {
+interface JoinRoomViewProps {
+  onUploadReplayClick: () => void;
+}
+
+export function JoinRoomView({ onUploadReplayClick }: JoinRoomViewProps) {
   const wsStatus = useRoomStore((s) => s.wsStatus);
   const health = useRoomStore((s) => s.health);
   const savedNickname = useRoomStore((s) => s.savedNickname);
-  const errorNotice = useRoomStore((s) => s.errorNotice);
-  const supersededNotice = useRoomStore((s) => s.supersededNotice);
   const joinRoom = useRoomStore((s) => s.joinRoom);
-  const clearError = useRoomStore((s) => s.clearError);
-  const retakeSession = useRoomStore((s) => s.retakeSession);
-  const loadReplayFile = useReplayStore((s) => s.loadFromFile);
   const replayLoading = useReplayStore((s) => s.loading);
-  const replayError = useReplayStore((s) => s.error);
-  const clearReplayError = useReplayStore((s) => s.clearError);
-  const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   const [nickname, setNickname] = useState(savedNickname);
 
@@ -45,14 +41,6 @@ export function JoinRoomView() {
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     joinRoom(nickname);
-  };
-
-  const handleUploadReplayFile = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      void loadReplayFile(file);
-    }
-    e.target.value = "";
   };
 
   return (
@@ -74,57 +62,6 @@ export function JoinRoomView() {
             {badge.text}
           </span>
         </header>
-
-        {supersededNotice && (
-          <div
-            data-testid="superseded-banner"
-            role="alert"
-            className="mt-5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-200"
-          >
-            <p className="font-medium">{supersededNotice}</p>
-            <button
-              type="button"
-              onClick={retakeSession}
-              className="mt-3 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-medium text-stone-950 transition hover:bg-amber-400"
-            >
-              重新接管此会话
-            </button>
-          </div>
-        )}
-
-        {errorNotice && (
-          <div
-            data-testid="error-banner"
-            role="alert"
-            className="mt-5 flex items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200"
-          >
-            <span>{errorNotice.reason}</span>
-            <button
-              type="button"
-              onClick={clearError}
-              className="shrink-0 text-xs text-rose-300 hover:text-rose-100"
-            >
-              关闭
-            </button>
-          </div>
-        )}
-
-        {replayError && (
-          <div
-            data-testid="replay-error-banner"
-            role="alert"
-            className="mt-5 flex items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200"
-          >
-            <span>{replayError}</span>
-            <button
-              type="button"
-              onClick={clearReplayError}
-              className="shrink-0 text-xs text-rose-300 hover:text-rose-100"
-            >
-              关闭
-            </button>
-          </div>
-        )}
 
         <form
           data-testid="join-form"
@@ -162,19 +99,11 @@ export function JoinRoomView() {
         </form>
 
         <div className="mt-4 border-t border-stone-800 pt-4">
-          <input
-            ref={uploadInputRef}
-            data-testid="join-upload-replay-input"
-            type="file"
-            accept=".json,application/json"
-            onChange={handleUploadReplayFile}
-            className="hidden"
-          />
           <button
             data-testid="join-upload-replay-btn"
             type="button"
             disabled={replayLoading}
-            onClick={() => uploadInputRef.current?.click()}
+            onClick={onUploadReplayClick}
             className="w-full rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm font-medium text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-50"
           >
             {replayLoading ? "加载复盘中..." : "上传本地复盘 JSON"}
