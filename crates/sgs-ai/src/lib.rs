@@ -4,6 +4,7 @@
 //! projected `&PlayerView`, emit-time `&ViewEvent`s, an opaque `SeatDeterminizer`,
 //! `AiPreset`, `SearchBudget`, and a deterministic `seed: u64` — NEVER authoritative engine state.
 
+mod belief;
 mod candidates;
 mod draft;
 mod eval;
@@ -18,8 +19,15 @@ mod weights;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sgs_core::{Action, GeneralId, PlayerView, Role, Seat, SeatDeterminizer, ViewEvent};
+use sgs_core::{
+    Action, GameRng, GeneralId, HandNegEvidence, PlayerView, Role, SEAT_COUNT, Seat,
+    SeatDeterminizer, ViewEvent,
+};
 
+pub use belief::{
+    BayesianBeliefUpdater, BeliefState, BeliefUpdater, NoopBeliefUpdater, ROLE_PERM_COUNT,
+    ROLE_PERMS, perm_full_roles, perm_role, role_index, sample_uniform_roles,
+};
 pub use candidates::{CandidateBreadth, generate_candidates, generate_candidates_with_breadth};
 pub use draft::{draft_general_base_score, role_prior_multipliers, seat_distance_to_lord};
 pub use eval::EvalContext;
@@ -28,6 +36,7 @@ pub use evaluator::{
     GeneralArchetypeProfile, MindsetAdvisor, NoopMindsetAdvisor, StaticEvaluator,
     aggregate_faction_values, effective_hp_value, general_archetype_profile, static_equip_value,
 };
+pub use observed::{JudgeShadow, PublicBoardShadow, PublicSeatShadow};
 pub use prior::{HeuristicPrior, PolicyPrior, ScoredCandidate};
 pub use weights::EvalWeights;
 
@@ -113,6 +122,7 @@ pub struct AiSeat {
     seat: Seat,
     preset: AiPreset,
     observed: ObservedState,
+    belief_updater: Box<dyn BeliefUpdater>,
     prior: Box<dyn PolicyPrior>,
     weights: EvalWeights,
 }
@@ -128,12 +138,14 @@ impl core::fmt::Debug for AiSeat {
 }
 
 impl AiSeat {
-    /// Create a new stateful `AiSeat` using the default `HeuristicPrior` and compiled `EvalWeights`.
+    /// Create a new stateful `AiSeat` using the default `HeuristicPrior`,
+    /// `BayesianBeliefUpdater`, and compiled `EvalWeights`.
     pub fn new(seat: Seat, preset: AiPreset) -> Self {
         Self {
             seat,
             preset,
             observed: ObservedState::new(),
+            belief_updater: Box::new(BayesianBeliefUpdater::new()),
             prior: Box::new(HeuristicPrior),
             weights: EvalWeights::default(),
         }
@@ -145,6 +157,7 @@ impl AiSeat {
             seat,
             preset,
             observed: ObservedState::new(),
+            belief_updater: Box::new(BayesianBeliefUpdater::new()),
             prior,
             weights: EvalWeights::default(),
         }
@@ -156,9 +169,31 @@ impl AiSeat {
             seat,
             preset,
             observed: ObservedState::new(),
+            belief_updater: Box::new(BayesianBeliefUpdater::new()),
             prior: Box::new(HeuristicPrior),
             weights,
         }
+    }
+
+    /// Create a new stateful `AiSeat` with a custom `BeliefUpdater` adapter (e.g., ablation or tests).
+    pub fn with_belief_updater(
+        seat: Seat,
+        preset: AiPreset,
+        belief_updater: Box<dyn BeliefUpdater>,
+    ) -> Self {
+        Self {
+            seat,
+            preset,
+            observed: ObservedState::new(),
+            belief_updater,
+            prior: Box::new(HeuristicPrior),
+            weights: EvalWeights::default(),
+        }
+    }
+
+    /// Replace the active `BeliefUpdater` adapter on this `AiSeat`.
+    pub fn set_belief_updater(&mut self, belief_updater: Box<dyn BeliefUpdater>) {
+        self.belief_updater = belief_updater;
     }
 
     #[inline]
@@ -192,15 +227,49 @@ impl AiSeat {
         self.observed.event_count()
     }
 
+    /// Read-only view of the pure public board shadow reconstructed from `&ViewEvent`.
+    #[inline]
+    pub const fn board_shadow(&self) -> &PublicBoardShadow {
+        self.observed.shadow()
+    }
+
+    /// Read-only pure public 105-dim `Role` distribution (unmasked by private `my_role`).
+    #[inline]
+    pub const fn public_belief(&self) -> &[f64; ROLE_PERM_COUNT] {
+        self.observed.public_belief()
+    }
+
+    /// Read-only inferred per-`Seat` `Role` marginals (`[[Lord, Loyalist, Rebel, Renegade]; 8]`)
+    /// with the observer's private `my_role` consistency mask applied strictly on read.
+    #[inline]
+    pub fn role_marginals(&self, my_role: Role) -> [[f64; 4]; SEAT_COUNT as usize] {
+        self.observed.role_marginals(self.seat, my_role)
+    }
+
+    /// Read-only 7-factor `HandNegEvidence` tracked across all 8 `Seat`s.
+    #[inline]
+    pub fn hand_evidence(&self) -> &HandNegEvidence {
+        self.observed.hand_evidence()
+    }
+
+    /// Sample a valid 8-seat `[Role; 8]` assignment from this seat's 105-dim posterior
+    /// masked by `my_role` (for Belief-Biased SO-ISMCTS determinization).
+    #[inline]
+    pub fn sample_roles(&self, my_role: Role, rng: &mut GameRng) -> [Role; SEAT_COUNT as usize] {
+        self.observed.sample_roles(self.seat, my_role, rng)
+    }
+
     /// Incrementally update public observation state from one viewer-scoped `ViewEvent`.
     pub fn observe(&mut self, event: &ViewEvent) {
-        self.observed.observe(event);
+        self.observed
+            .observe(event, self.belief_updater.as_mut(), &self.weights);
     }
 
     /// Reset observation state and deterministically replay a seat's complete `ViewEvent` history
     /// (zero-amnesia mid-match AI takeover per ADR-0006).
     pub fn rebuild_from_history(&mut self, events: &[ViewEvent]) {
-        self.observed.rebuild_from_history(events);
+        self.observed
+            .rebuild_from_history(events, self.belief_updater.as_mut(), &self.weights);
     }
 
     /// Deterministic role-aware general selection for `DraftLord` / `DraftOther`.
