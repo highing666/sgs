@@ -9,6 +9,7 @@ mod candidates;
 mod draft;
 mod eval;
 mod evaluator;
+mod mcts;
 mod observed;
 mod play;
 mod prior;
@@ -20,7 +21,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sgs_core::{
-    Action, GameRng, GeneralId, HandNegEvidence, PlayerView, Role, SEAT_COUNT, Seat,
+    Action, GameRng, GeneralId, HandNegEvidence, PlayerView, PromptKind, Role, SEAT_COUNT, Seat,
     SeatDeterminizer, ViewEvent,
 };
 
@@ -43,6 +44,20 @@ pub use weights::EvalWeights;
 use crate::eval::action_tie_key;
 use crate::observed::ObservedState;
 
+/// High-level search/ablation execution mode for `AiSeat` (ADR-0006, spec 03 §6).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AiEngineMode {
+    /// Zero-search `PolicyPrior` heuristic baseline (0 simulations).
+    HeuristicOnly,
+    /// Full Root-Parallel SO-ISMCTS with uniform valid hidden `Role` sampling and neutral
+    /// `HandNegEvidence` (M5 belief ablation baseline).
+    NoBeliefSearch,
+    /// Default M4 expert engine: Root-Parallel Belief-Biased SO-ISMCTS backed by the 105-dim
+    /// Bayesian `Role` posterior and 7-factor `HandNegEvidence`.
+    #[default]
+    FullSearch,
+}
+
 /// High-level AI strength preset configured in the Lobby.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
@@ -64,14 +79,38 @@ impl AiPreset {
         }
     }
 
-    /// Default simulation count for `SearchBudget::FixedSimulations`.
+    /// Default simulation count for `SearchBudget::FixedSimulations` (spec 03 §6).
     #[inline]
     pub const fn default_simulations(self) -> u32 {
         match self {
-            AiPreset::Fast => 16,
-            AiPreset::Standard => 64,
-            AiPreset::Master => 256,
+            AiPreset::Fast => 128,
+            AiPreset::Standard => 512,
+            AiPreset::Master => 1536,
         }
+    }
+
+    /// Default online per-decision wall-clock ceiling in milliseconds (spec 03 §6).
+    #[inline]
+    pub const fn default_time_cap_ms(self) -> u64 {
+        match self {
+            AiPreset::Fast => 500,
+            AiPreset::Standard => 2500,
+            AiPreset::Master => 5000,
+        }
+    }
+
+    /// Default online Root-Parallel worker thread count capped by host available parallelism.
+    #[inline]
+    pub fn default_worker_threads(self) -> usize {
+        let desired = match self {
+            AiPreset::Fast => 1,
+            AiPreset::Standard => 4,
+            AiPreset::Master => 6,
+        };
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        desired.min(avail).max(1)
     }
 }
 
@@ -117,13 +156,19 @@ impl SearchBudget {
 
 /// Stateful, `Send` per-`Seat` zero-cheating AI agent supporting incremental `ViewEvent`
 /// observation, deterministic mid-match history rebuild, Top-K candidate generation,
-/// and pluggable `PolicyPrior` scoring.
+/// Root-Parallel Belief-Biased SO-ISMCTS, and pluggable `PolicyPrior` / `Evaluator` /
+/// `BeliefUpdater` / `MindsetAdvisor` seams.
 pub struct AiSeat {
     seat: Seat,
     preset: AiPreset,
+    engine_mode: AiEngineMode,
+    worker_threads: Option<usize>,
     observed: ObservedState,
     belief_updater: Box<dyn BeliefUpdater>,
     prior: Box<dyn PolicyPrior>,
+    evaluator: Box<dyn Evaluator>,
+    custom_evaluator: bool,
+    mindset: Box<dyn MindsetAdvisor>,
     weights: EvalWeights,
 }
 
@@ -132,47 +177,47 @@ impl core::fmt::Debug for AiSeat {
         f.debug_struct("AiSeat")
             .field("seat", &self.seat)
             .field("preset", &self.preset)
+            .field("engine_mode", &self.engine_mode)
+            .field("worker_threads", &self.worker_threads)
             .field("observed_events", &self.observed.event_count())
             .finish_non_exhaustive()
     }
 }
 
 impl AiSeat {
-    /// Create a new stateful `AiSeat` using the default `HeuristicPrior`,
-    /// `BayesianBeliefUpdater`, and compiled `EvalWeights`.
+    /// Create a new stateful `AiSeat` using the default `FullSearch` engine mode,
+    /// `HeuristicPrior`, `StaticEvaluator`, `BayesianBeliefUpdater`, `NoopMindsetAdvisor`,
+    /// and compiled `EvalWeights`.
     pub fn new(seat: Seat, preset: AiPreset) -> Self {
+        let weights = EvalWeights::default();
+        let evaluator = Box::new(StaticEvaluator::new(weights.clone()));
         Self {
             seat,
             preset,
+            engine_mode: AiEngineMode::FullSearch,
+            worker_threads: None,
             observed: ObservedState::new(),
             belief_updater: Box::new(BayesianBeliefUpdater::new()),
             prior: Box::new(HeuristicPrior),
-            weights: EvalWeights::default(),
+            evaluator,
+            custom_evaluator: false,
+            mindset: Box::new(NoopMindsetAdvisor),
+            weights,
         }
     }
 
     /// Create a new stateful `AiSeat` with a custom `PolicyPrior` adapter (e.g., tests or Phase 2 neural prior).
     pub fn with_prior(seat: Seat, preset: AiPreset, prior: Box<dyn PolicyPrior>) -> Self {
-        Self {
-            seat,
-            preset,
-            observed: ObservedState::new(),
-            belief_updater: Box::new(BayesianBeliefUpdater::new()),
-            prior,
-            weights: EvalWeights::default(),
-        }
+        let mut seat_ai = Self::new(seat, preset);
+        seat_ai.prior = prior;
+        seat_ai
     }
 
     /// Create a new stateful `AiSeat` with runtime-overridden `EvalWeights`.
     pub fn with_weights(seat: Seat, preset: AiPreset, weights: EvalWeights) -> Self {
-        Self {
-            seat,
-            preset,
-            observed: ObservedState::new(),
-            belief_updater: Box::new(BayesianBeliefUpdater::new()),
-            prior: Box::new(HeuristicPrior),
-            weights,
-        }
+        let mut seat_ai = Self::new(seat, preset);
+        seat_ai.set_weights(weights);
+        seat_ai
     }
 
     /// Create a new stateful `AiSeat` with a custom `BeliefUpdater` adapter (e.g., ablation or tests).
@@ -181,14 +226,84 @@ impl AiSeat {
         preset: AiPreset,
         belief_updater: Box<dyn BeliefUpdater>,
     ) -> Self {
-        Self {
-            seat,
-            preset,
-            observed: ObservedState::new(),
-            belief_updater,
-            prior: Box::new(HeuristicPrior),
-            weights: EvalWeights::default(),
-        }
+        let mut seat_ai = Self::new(seat, preset);
+        seat_ai.belief_updater = belief_updater;
+        seat_ai
+    }
+
+    /// Configure the active [`AiEngineMode`] (`HeuristicOnly`, `NoBeliefSearch`, or `FullSearch`).
+    #[inline]
+    pub fn with_engine_mode(mut self, mode: AiEngineMode) -> Self {
+        self.engine_mode = mode;
+        self
+    }
+
+    /// Set the active [`AiEngineMode`] on this `AiSeat`.
+    #[inline]
+    pub fn set_engine_mode(&mut self, mode: AiEngineMode) {
+        self.engine_mode = mode;
+    }
+
+    /// Return the active [`AiEngineMode`].
+    #[inline]
+    pub const fn engine_mode(&self) -> AiEngineMode {
+        self.engine_mode
+    }
+
+    /// Override per-decision Root-Parallel worker thread count (`None` uses preset online default).
+    #[inline]
+    pub fn with_worker_threads(mut self, threads: Option<usize>) -> Self {
+        self.worker_threads = threads.map(|t| t.max(1));
+        self
+    }
+
+    /// Set per-decision Root-Parallel worker thread override (`None` uses preset online default).
+    #[inline]
+    pub fn set_worker_threads(&mut self, threads: Option<usize>) {
+        self.worker_threads = threads.map(|t| t.max(1));
+    }
+
+    /// Return the configured worker thread override, if any.
+    #[inline]
+    pub const fn worker_threads(&self) -> Option<usize> {
+        self.worker_threads
+    }
+
+    /// Effective physical worker thread count for the next search decision.
+    #[inline]
+    pub fn effective_worker_threads(&self) -> usize {
+        self.worker_threads
+            .map(|t| t.max(1))
+            .unwrap_or_else(|| self.preset.default_worker_threads())
+    }
+
+    /// Replace the active [`PolicyPrior`] adapter on this `AiSeat`.
+    pub fn set_prior(&mut self, prior: Box<dyn PolicyPrior>) {
+        self.prior = prior;
+    }
+
+    /// Inject a custom [`Evaluator`] adapter (e.g., tests or Phase 2 neural value network).
+    pub fn with_evaluator(mut self, evaluator: Box<dyn Evaluator>) -> Self {
+        self.evaluator = evaluator;
+        self.custom_evaluator = true;
+        self
+    }
+
+    /// Replace the active [`Evaluator`] adapter on this `AiSeat`.
+    pub fn set_evaluator(&mut self, evaluator: Box<dyn Evaluator>) {
+        self.evaluator = evaluator;
+        self.custom_evaluator = true;
+    }
+
+    /// Inject a custom [`MindsetAdvisor`] adapter (defaults to [`NoopMindsetAdvisor`]).
+    pub fn with_mindset_advisor(mut self, mindset: Box<dyn MindsetAdvisor>) -> Self {
+        self.mindset = mindset;
+        self
+    }
+
+    /// Replace the active [`MindsetAdvisor`] adapter on this `AiSeat`.
+    pub fn set_mindset_advisor(&mut self, mindset: Box<dyn MindsetAdvisor>) {
+        self.mindset = mindset;
     }
 
     /// Replace the active `BeliefUpdater` adapter on this `AiSeat`.
@@ -203,6 +318,9 @@ impl AiSeat {
 
     #[inline]
     pub fn set_weights(&mut self, weights: EvalWeights) {
+        if !self.custom_evaluator {
+            self.evaluator = Box::new(StaticEvaluator::new(weights.clone()));
+        }
         self.weights = weights;
     }
 
@@ -344,11 +462,9 @@ impl AiSeat {
         scored
     }
 
-    /// Choose a legal `Action` for `view.my_prompt` using precomputed `EvalContext`,
-    /// Top-K candidate generation, `PolicyPrior`, and deterministic tie-breaking.
-    ///
-    /// `determinizer` is accepted here to establish the M4 SO-ISMCTS zero-cheat seam
-    /// without ever exposing raw engine state to `sgs-ai`.
+    /// Choose a legal `Action` for `view.my_prompt` using either `HeuristicOnly` or
+    /// Root-Parallel Belief-Biased SO-ISMCTS (`FullSearch` / `NoBeliefSearch`) over
+    /// the opaque `SeatDeterminizer` seam.
     pub fn decide(
         &mut self,
         view: &PlayerView,
@@ -364,11 +480,78 @@ impl AiSeat {
             );
         }
 
-        if view.my_prompt.is_none() {
+        let Some(prompt) = view.my_prompt.as_ref() else {
             return Action::Pass;
+        };
+
+        // Draft prompts do not run tree search (no cards dealt yet); use seat+role-aware draft scoring.
+        if matches!(
+            prompt.kind,
+            PromptKind::DraftLord { .. } | PromptKind::DraftOther { .. }
+        ) {
+            let ranked = self.top_k_candidates(view, budget, seed);
+            return ranked.into_iter().next().map_or(Action::Pass, |c| c.action);
         }
 
-        let ranked = self.top_k_candidates(view, budget, seed);
-        ranked.into_iter().next().map_or(Action::Pass, |c| c.action)
+        let ranked = if self.engine_mode == AiEngineMode::NoBeliefSearch {
+            let neutral_obs = ObservedState::new();
+            let ctx = EvalContext::build(view, &neutral_obs, self.preset);
+            let limit = budget.effective_top_k(self.preset);
+            let raw =
+                generate_candidates_with_breadth(&ctx, view, CandidateBreadth::Root(limit.max(24)));
+            let mut scored = self.prior.score_candidates(&ctx, view, &raw);
+            scored.sort_by(|a, b| {
+                b.score.cmp(&a.score).then_with(|| {
+                    action_tie_key(seed, &b.action).cmp(&action_tie_key(seed, &a.action))
+                })
+            });
+            scored.truncate(limit);
+            scored
+        } else {
+            self.top_k_candidates(view, budget, seed)
+        };
+
+        // Instant `< 1 ms` return (0 simulations) when <= 1 legal candidate, HeuristicOnly,
+        // no determinizer provided, or zero compute budget.
+        if ranked.len() <= 1
+            || self.engine_mode == AiEngineMode::HeuristicOnly
+            || determinizer.is_none()
+            || matches!(budget, SearchBudget::FixedSimulations(0))
+            || matches!(budget, SearchBudget::TimeLimit(d) if d.is_zero())
+        {
+            return ranked.into_iter().next().map_or(Action::Pass, |c| c.action);
+        }
+
+        let det = determinizer.expect("determinizer checked above");
+        let my_role = view.my_role.unwrap_or_else(|| {
+            if self.seat == Seat::LORD {
+                Role::Lord
+            } else {
+                Role::Rebel
+            }
+        });
+        let mut view_revealed_roles = [None; SEAT_COUNT as usize];
+        for (idx, sv) in view.seats.iter().enumerate() {
+            view_revealed_roles[idx] = sv.role;
+        }
+
+        let search_ctx = mcts::SearchContext {
+            viewer: self.seat,
+            my_role,
+            preset: self.preset,
+            engine_mode: self.engine_mode,
+            worker_threads: self.effective_worker_threads(),
+            prompt,
+            view_revealed_roles,
+            observed: &self.observed,
+            determinizer: det,
+            prior: self.prior.as_ref(),
+            evaluator: self.evaluator.as_ref(),
+            mindset: self.mindset.as_ref(),
+            root_candidates: &ranked,
+            budget,
+            seed,
+        };
+        mcts::search(&search_ctx)
     }
 }

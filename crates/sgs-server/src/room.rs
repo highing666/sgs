@@ -310,6 +310,20 @@ mod tests {
         };
         let _ = recv_cmd(&mut rx).await; // Lobby RoomSnapshot
 
+        hub.handle_room_control(
+            conn_id,
+            true,
+            RoomControl::UpdateSettings {
+                settings: RoomSettings {
+                    ai_preset: AiPreset::Fast,
+                    ai_max_think_ms: 100,
+                    ai_min_step_delay_ms: 0,
+                    human_turn_timeout_secs: None,
+                },
+            },
+        );
+        let _ = recv_cmd(&mut rx).await; // Updated Lobby RoomSnapshot
+
         hub.handle_room_control(conn_id, true, RoomControl::StartMatch);
         hub.handle_room_control(
             conn_id,
@@ -391,7 +405,7 @@ mod tests {
             RoomControl::UpdateSettings {
                 settings: RoomSettings {
                     ai_preset: AiPreset::Fast,
-                    ai_max_think_ms: 1500,
+                    ai_max_think_ms: 100,
                     ai_min_step_delay_ms: 0,
                     human_turn_timeout_secs: None,
                 },
@@ -488,7 +502,7 @@ mod tests {
             RoomControl::UpdateSettings {
                 settings: RoomSettings {
                     ai_preset: AiPreset::Standard,
-                    ai_max_think_ms: 2500,
+                    ai_max_think_ms: 100,
                     ai_min_step_delay_ms: 0,
                     human_turn_timeout_secs: None,
                 },

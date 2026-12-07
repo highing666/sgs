@@ -216,13 +216,25 @@ impl BeliefState {
         my_role: Role,
         rng: &mut GameRng,
     ) -> [Role; SEAT_COUNT as usize] {
+        self.sample_roles_with_revealed(viewer_seat, my_role, [None; SEAT_COUNT as usize], rng)
+    }
+
+    /// Sample a valid 8-seat `[Role; 8]` assignment from `public_belief` masked by
+    /// `(viewer_seat, my_role)` and any publicly revealed `Role`s using deterministic `GameRng`.
+    pub fn sample_roles_with_revealed(
+        &self,
+        viewer_seat: Seat,
+        my_role: Role,
+        extra_revealed: [Option<Role>; SEAT_COUNT as usize],
+        rng: &mut GameRng,
+    ) -> [Role; SEAT_COUNT as usize] {
         let mut masked = [0.0f64; ROLE_PERM_COUNT];
         let mut sum = 0.0f64;
         for (pi, &w) in self.public_belief.iter().enumerate() {
             if w <= 0.0 || !w.is_finite() {
                 continue;
             }
-            if viewer_seat != Seat::LORD && perm_role(pi, viewer_seat) != my_role {
+            if !perm_matches_constraints(pi, viewer_seat, my_role, extra_revealed) {
                 continue;
             }
             masked[pi] = w;
@@ -230,7 +242,7 @@ impl BeliefState {
         }
 
         if sum <= 0.0 {
-            return sample_uniform_roles(viewer_seat, my_role, [None; SEAT_COUNT as usize], rng);
+            return sample_uniform_roles(viewer_seat, my_role, extra_revealed, rng);
         }
 
         let unit = ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));

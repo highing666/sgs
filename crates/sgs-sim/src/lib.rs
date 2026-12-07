@@ -4,7 +4,7 @@ use std::fmt;
 
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
-use sgs_ai::{AiPreset, AiSeat, SearchBudget};
+use sgs_ai::{AiEngineMode, AiPreset, AiSeat, SearchBudget};
 use sgs_core::{
     Action, ActionError, GENERAL_COUNT, GameState, GeneralId, InvariantError, LeakError,
     MatchConfig, MatchResult, NoopSink, Prompt, RecordingSink, Replay, ReplayError, ReplayRecorder,
@@ -402,9 +402,9 @@ pub fn run_single_game(
     let mut rec_sink = RecordingSink::new();
     let mut ai_seats: Option<[AiSeat; SEAT_COUNT as usize]> = match policy {
         SimPolicy::Random => None,
-        SimPolicy::Heuristic(preset) => {
-            Some(core::array::from_fn(|s| AiSeat::new(Seat(s as u8), preset)))
-        }
+        SimPolicy::Heuristic(preset) => Some(core::array::from_fn(|s| {
+            AiSeat::new(Seat(s as u8), preset).with_engine_mode(AiEngineMode::HeuristicOnly)
+        })),
     };
     let mut legal = Vec::with_capacity(64);
     let mut step = 0usize;

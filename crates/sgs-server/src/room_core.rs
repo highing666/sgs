@@ -1441,8 +1441,10 @@ mod tests {
                 .ai_seats
                 .entry(spec.key.generation)
                 .or_insert_with(|| std::array::from_fn(|_| None));
-            let ai = slots[spec.key.seat.index()]
-                .get_or_insert_with(|| AiSeat::new(spec.key.seat, spec.preset));
+            let ai = slots[spec.key.seat.index()].get_or_insert_with(|| {
+                AiSeat::new(spec.key.seat, spec.preset)
+                    .with_engine_mode(sgs_ai::AiEngineMode::HeuristicOnly)
+            });
             ai.set_preset(spec.preset);
             match &spec.event_sync {
                 AiEventSync::Rebuild(history) => ai.rebuild_from_history(history),
@@ -2649,7 +2651,10 @@ mod tests {
             assert_eq!(spec.determinizer.viewer_seat(), spec.key.seat);
 
             let idx = spec.key.seat.index();
-            let ai = seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.key.seat, spec.preset));
+            let ai = seat_ais[idx].get_or_insert_with(|| {
+                AiSeat::new(spec.key.seat, spec.preset)
+                    .with_engine_mode(sgs_ai::AiEngineMode::HeuristicOnly)
+            });
             match &spec.event_sync {
                 AiEventSync::Rebuild(history) => {
                     assert!(
@@ -2742,7 +2747,8 @@ mod tests {
             }
         }
 
-        let mut m1_ai = AiSeat::new(m1_seat, takeover_spec.preset);
+        let mut m1_ai = AiSeat::new(m1_seat, takeover_spec.preset)
+            .with_engine_mode(sgs_ai::AiEngineMode::HeuristicOnly);
         m1_ai.rebuild_from_history(&takeover_history);
         let mut m1_observed_stream = takeover_history.clone();
         let first_count = m1_ai.observed_events();
@@ -2791,8 +2797,10 @@ mod tests {
                 }
             } else {
                 let idx = spec.key.seat.index();
-                let ai =
-                    seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.key.seat, spec.preset));
+                let ai = seat_ais[idx].get_or_insert_with(|| {
+                    AiSeat::new(spec.key.seat, spec.preset)
+                        .with_engine_mode(sgs_ai::AiEngineMode::HeuristicOnly)
+                });
                 match &spec.event_sync {
                     AiEventSync::Rebuild(hist) => ai.rebuild_from_history(hist),
                     AiEventSync::Incremental(delta) => {
@@ -2858,8 +2866,10 @@ mod tests {
                 }
             } else {
                 let idx = spec.key.seat.index();
-                let ai =
-                    seat_ais[idx].get_or_insert_with(|| AiSeat::new(spec.key.seat, spec.preset));
+                let ai = seat_ais[idx].get_or_insert_with(|| {
+                    AiSeat::new(spec.key.seat, spec.preset)
+                        .with_engine_mode(sgs_ai::AiEngineMode::HeuristicOnly)
+                });
                 match &spec.event_sync {
                     AiEventSync::Rebuild(hist) => ai.rebuild_from_history(hist),
                     AiEventSync::Incremental(delta) => {

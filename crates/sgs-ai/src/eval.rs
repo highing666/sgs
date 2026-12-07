@@ -3,11 +3,12 @@
 
 use sgs_core::{
     Action, CardColor, CardId, CardKind, CardView, EquipSlot, GeneralId, Phase, PlayerView, Role,
-    SEAT_COUNT, Seat, SeatPublicView, SkillBucket, SkillId, StableHasher, Suit, ZoneCardPick,
-    general_def, skill_meta,
+    SEAT_COUNT, Seat, SeatPublicView, SimWorld, SkillBucket, SkillId, StableHasher, Suit,
+    ZoneCardPick, general_def, skill_meta,
 };
 
 use crate::AiPreset;
+use crate::belief::role_index;
 use crate::observed::{ActiveJudge, JudgeSource, ObservedState};
 
 /// Whether `general` owns `skill_id` in `sgs_core::GENERALS` metadata.
@@ -327,6 +328,76 @@ impl EvalContext {
             }
         });
 
+        let active_judge = observed
+            .active_judge()
+            .or_else(|| infer_judge_from_view(view));
+        Self::build_with_marginals(
+            view,
+            me,
+            my_role,
+            my_sv,
+            alive_count,
+            lord_hp,
+            marginals,
+            observed.active_slash_target(),
+            active_judge,
+            preset,
+        )
+    }
+
+    /// Build a fast interior-search `EvalContext` driven directly by a sampled `SimWorld`'s
+    /// determinized `Role`s (O(8), zero 105-dim marginal overhead, strictly inside a sampled world).
+    pub(crate) fn from_sampled_world(
+        view: &PlayerView,
+        world: &SimWorld,
+        preset: AiPreset,
+    ) -> Self {
+        let me = my_seat(view);
+        let my_role = me
+            .map(|s| world.player(s).role)
+            .or(view.my_role)
+            .unwrap_or(Role::Rebel);
+        let my_sv = me.map(|s| seat_view(view, s));
+
+        let mut alive_count = 0i32;
+        let mut marginals = [[0.0f64; 4]; SEAT_COUNT as usize];
+        for s in 0..SEAT_COUNT {
+            let idx = usize::from(s);
+            let p = world.player(Seat(s));
+            if p.alive {
+                alive_count += 1;
+            }
+            marginals[idx][role_index(p.role)] = 1.0;
+        }
+        let lord_hp = world.player(Seat::LORD).hp;
+
+        Self::build_with_marginals(
+            view,
+            me,
+            my_role,
+            my_sv,
+            alive_count,
+            lord_hp,
+            marginals,
+            None,
+            infer_judge_from_view(view),
+            preset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_marginals(
+        view: &PlayerView,
+        me: Option<Seat>,
+        my_role: Role,
+        my_sv: Option<&SeatPublicView>,
+        alive_count: i32,
+        lord_hp: i8,
+        marginals: [[f64; 4]; SEAT_COUNT as usize],
+        active_slash_target: Option<Seat>,
+        active_judge: Option<ActiveJudge>,
+        preset: AiPreset,
+    ) -> Self {
         // 2. Precompute the 8-seat hostility vector & table-wide enemy/ally flags once.
         let mut hostility = [0i32; SEAT_COUNT as usize];
         let mut alive_others = 0u8;
@@ -417,10 +488,6 @@ impl EvalContext {
         }
         let skill_bonuses = SkillCardBonuses::from_seat(my_sv);
 
-        let active_judge = observed
-            .active_judge()
-            .or_else(|| infer_judge_from_view(view));
-
         let mut ctx = Self {
             me,
             my_role,
@@ -442,7 +509,7 @@ impl EvalContext {
             enemy_has_vine,
             enemy_at_dist_one,
             has_strong_ally,
-            active_slash_target: observed.active_slash_target(),
+            active_slash_target,
             active_judge,
         };
 
