@@ -858,6 +858,7 @@ name = "sgs-ai"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "sgs-core",
  "ts-rs",
 ]

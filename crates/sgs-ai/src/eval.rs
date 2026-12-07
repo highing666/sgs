@@ -2,9 +2,9 @@
 //! deterministic action-identity tie-breaking (`StableHasher`), and 32-general draft scoring.
 
 use sgs_core::{
-    Action, CardColor, CardId, CardKind, CardView, EquipSlot, GENERAL_COUNT, GeneralId, Kingdom,
-    Phase, PlayerView, Role, SEAT_COUNT, Seat, SeatPublicView, SkillBucket, SkillId, StableHasher,
-    Suit, ZoneCardPick, general_def, skill_meta,
+    Action, CardColor, CardId, CardKind, CardView, EquipSlot, GeneralId, Phase, PlayerView, Role,
+    SEAT_COUNT, Seat, SeatPublicView, SkillBucket, SkillId, StableHasher, Suit, ZoneCardPick,
+    general_def, skill_meta,
 };
 
 use crate::AiPreset;
@@ -869,134 +869,4 @@ pub(crate) fn equip_quality(kind: CardKind) -> i32 {
         CardKind::GudingBlade => 39,
         _ => 20,
     }
-}
-
-/// Static 32-general role-affinity table: `[Lord, Loyalist, Rebel, Renegade]`.
-/// Indexed by `GeneralId(0..32)`.
-const GENERAL_ROLE_SCORES: [[i32; 4]; GENERAL_COUNT] = [
-    // 0: jie_caocao (Wei, Lord)
-    [92, 72, 66, 74],
-    // 1: jie_simayi (Wei)
-    [70, 82, 78, 84],
-    // 2: jie_guojia (Wei)
-    [72, 88, 80, 76],
-    // 3: jie_zhangliao (Wei)
-    [68, 76, 86, 78],
-    // 4: jie_zhenji (Wei)
-    [72, 74, 76, 86],
-    // 5: xunyu (Wei)
-    [70, 86, 84, 74],
-    // 6: caopi (Wei, Lord)
-    [84, 72, 70, 78],
-    // 7: zhanghe (Wei)
-    [66, 76, 80, 82],
-    // 8: jie_liubei (Shu, Lord)
-    [88, 76, 74, 72],
-    // 9: jie_guanyu (Shu)
-    [68, 76, 84, 76],
-    // 10: jie_zhangfei (Shu)
-    [62, 68, 80, 68],
-    // 11: jie_zhaoyun (Shu)
-    [72, 82, 76, 88],
-    // 12: jie_machao (Shu)
-    [64, 72, 84, 72],
-    // 13: zhugeliang (Shu)
-    [70, 84, 78, 82],
-    // 14: jie_huangyueying (Shu)
-    [70, 76, 88, 76],
-    // 15: wolong_zhuge (Shu)
-    [72, 84, 76, 86],
-    // 16: pangtong (Shu)
-    [70, 76, 82, 86],
-    // 17: jie_sunquan (Wu, Lord)
-    [98, 90, 92, 96],
-    // 18: jie_ganning (Wu)
-    [68, 76, 84, 76],
-    // 19: jie_huanggai (Wu)
-    [64, 72, 90, 72],
-    // 20: jie_zhouyu (Wu)
-    [72, 78, 86, 88],
-    // 21: jie_daqiao (Wu)
-    [68, 82, 80, 80],
-    // 22: jie_luxun (Wu)
-    [72, 78, 78, 88],
-    // 23: sunshangxiang (Wu)
-    [70, 76, 84, 82],
-    // 24: lusu (Wu)
-    [66, 84, 92, 74],
-    // 25: taishici (Wu)
-    [64, 72, 84, 74],
-    // 26: huatuo (Qun)
-    [72, 88, 84, 82],
-    // 27: jie_lvbu (Qun)
-    [68, 76, 84, 80],
-    // 28: jie_diaochan (Qun)
-    [70, 78, 88, 90],
-    // 29: yuanshao (Qun, Lord)
-    [82, 70, 82, 68],
-    // 30: zhangjiao (Qun, Lord)
-    [84, 74, 74, 76],
-    // 31: jiaxu (Qun)
-    [72, 78, 84, 88],
-];
-
-/// Pure deterministic base role-affinity + Lord-synergy draft score (no jitter).
-pub(crate) fn draft_general_base_score(
-    my_role: Role,
-    general_id: GeneralId,
-    lord_general: Option<GeneralId>,
-) -> i32 {
-    let idx = general_id.index().min(GENERAL_COUNT - 1);
-    let role_col = match my_role {
-        Role::Lord => 0,
-        Role::Loyalist => 1,
-        Role::Rebel => 2,
-        Role::Renegade => 3,
-    };
-    let mut score = GENERAL_ROLE_SCORES[idx][role_col];
-
-    if let Some(lord_id) = lord_general {
-        let lord_def = general_def(lord_id);
-        let cand_def = general_def(general_id);
-        if my_role == Role::Loyalist && cand_def.kingdom == lord_def.kingdom {
-            score += match lord_def.kingdom {
-                Kingdom::Wei | Kingdom::Shu | Kingdom::Wu | Kingdom::Qun => 10,
-            };
-        }
-        if my_role == Role::Rebel
-            && lord_def.skills.contains(&SkillId::Jianxiong)
-            && cand_def.skills.contains(&SkillId::Kurou)
-        {
-            score += 4;
-        }
-    }
-
-    score
-}
-
-/// Score a candidate `GeneralId` for drafting given `my_role`, optional revealed `lord_general`,
-/// `AiPreset`, and deterministic `seed`.
-pub(crate) fn draft_general_score(
-    my_role: Role,
-    general_id: GeneralId,
-    lord_general: Option<GeneralId>,
-    preset: AiPreset,
-    seed: u64,
-) -> i32 {
-    let role_col = match my_role {
-        Role::Lord => 0,
-        Role::Loyalist => 1,
-        Role::Rebel => 2,
-        Role::Renegade => 3,
-    };
-    let score = draft_general_base_score(my_role, general_id, lord_general);
-
-    let jitter_span: i32 = match preset {
-        AiPreset::Fast => 9,
-        AiPreset::Standard => 3,
-        AiPreset::Master => 1,
-    };
-    let h = mix_seed(seed, u64::from(general_id.0) ^ ((role_col as u64) << 16));
-    let jitter = (h % (jitter_span as u64 * 2 + 1)) as i32 - jitter_span;
-    score + jitter
 }
