@@ -3461,3 +3461,338 @@ fn play_phase_usable_skill_hints_cover_all_remaining_active_and_conversion_skill
         }
     });
 }
+
+#[test]
+fn generals_revealed_emitted_once_after_draft_before_initial_hand_deal_with_zero_leakage() {
+    use sgs_core::{
+        GameEvent, LeakError, MoveReason, RecordingSink, ViewEvent, project_events,
+        verify_zero_leakage_with_events,
+    };
+
+    let mut state = GameState::new_match(MatchConfig::standard_eight_player(), 68_001);
+    let mut sink = RecordingSink::new();
+
+    // Premature GeneralsRevealed while Drafting must be rejected by zero-leakage audit.
+    let premature = GameEvent::GeneralsRevealed {
+        generals: [sgs_core::GeneralId(0); 8],
+        max_hps: [4; 8],
+    };
+    assert!(matches!(
+        verify_zero_leakage_with_events(&state, &[premature]),
+        Err(LeakError::HiddenGeneralLeaked { .. })
+    ));
+
+    while state.status == MatchStatus::Drafting {
+        let prompt = match step_until_decision(&mut state, &mut sink) {
+            StepOutcome::NeedDecision(p) => p,
+            other => panic!("expected draft prompt, got {other:?}"),
+        };
+        let general_id = match prompt.kind {
+            PromptKind::DraftLord { candidates } | PromptKind::DraftOther { candidates, .. } => {
+                candidates[0]
+            }
+            other => panic!("unexpected prompt during draft: {other:?}"),
+        };
+        apply_action(&mut state, Action::PickGeneral { general_id }, &mut sink)
+            .expect("draft pick");
+    }
+
+    let events = sink.events();
+    let revealed_indices: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e, GameEvent::GeneralsRevealed { .. }).then_some(i))
+        .collect();
+    assert_eq!(
+        revealed_indices.len(),
+        1,
+        "GeneralsRevealed must be emitted exactly once after draft"
+    );
+    let revealed_idx = revealed_indices[0];
+
+    let first_deal_idx = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                GameEvent::CardsMoved {
+                    from: Zone::DrawPile,
+                    to: Zone::Hand(_),
+                    reason: MoveReason::Draw,
+                    ..
+                }
+            )
+        })
+        .expect("initial hand deal CardsMoved");
+    assert!(
+        revealed_idx < first_deal_idx,
+        "GeneralsRevealed (idx={revealed_idx}) must precede initial hand deal (idx={first_deal_idx})"
+    );
+
+    let expected_generals: [sgs_core::GeneralId; 8] =
+        core::array::from_fn(|i| state.players[i].general);
+    let expected_max_hps: [i8; 8] = core::array::from_fn(|i| state.players[i].max_hp);
+    assert_eq!(
+        events[revealed_idx],
+        GameEvent::GeneralsRevealed {
+            generals: expected_generals,
+            max_hps: expected_max_hps,
+        }
+    );
+
+    assert!(verify_zero_leakage_with_events(&state, events).is_ok());
+
+    for scope in (0..SEAT_COUNT)
+        .map(|s| ViewerScope::Seat(Seat(s)))
+        .chain(core::iter::once(ViewerScope::PublicObserver))
+    {
+        let projected = project_events(&state, scope, events);
+        assert_eq!(
+            projected[revealed_idx],
+            ViewEvent::GeneralsRevealed {
+                generals: expected_generals,
+                max_hps: expected_max_hps,
+            }
+        );
+    }
+}
+
+#[test]
+fn player_died_carries_revealed_role_and_passes_zero_leakage_audit() {
+    use sgs_core::{
+        CardKind, CardSpec, GameEvent, LeakError, Phase, ScenarioBuilder, ViewEvent,
+        project_events, verify_zero_leakage_with_events,
+    };
+
+    let mut runner = ScenarioBuilder::new(68_002)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_hp(Seat(0), 4, 4)
+        .seat_hp(Seat(1), 1, 4)
+        .seat_hp(Seat(2), 4, 4)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+
+    // Synthetic PlayerDied for an alive hidden-role seat must be rejected by zero-leakage audit.
+    let premature_death = GameEvent::PlayerDied {
+        seat: Seat(1),
+        killer: Some(Seat(0)),
+        role: Role::Rebel,
+    };
+    assert!(matches!(
+        verify_zero_leakage_with_events(runner.state(), &[premature_death]),
+        Err(LeakError::HiddenRoleLeaked {
+            target: Seat(1),
+            ..
+        })
+    ));
+
+    let slash = runner.state().zones.hand(Seat(0))[0];
+    runner.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![slash],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    // Pass Jink + all Dying Peach prompts until Seat(1) dies and control returns to Seat(0).
+    let _ =
+        runner.pass_until(|p| p.seat == Seat(0) && matches!(p.kind, PromptKind::PlayPhase { .. }));
+
+    assert!(!runner.state().players[1].alive);
+    assert!(runner.state().players[1].role_revealed);
+    assert!(
+        runner.events().iter().any(|e| matches!(
+            e,
+            GameEvent::PlayerDied {
+                seat: Seat(1),
+                killer: Some(Seat(0)),
+                role: Role::Rebel,
+            }
+        )),
+        "expected PlayerDied carrying revealed Role::Rebel, got {:?}",
+        runner.events()
+    );
+    assert!(verify_zero_leakage_with_events(runner.state(), runner.events()).is_ok());
+
+    for scope in (0..SEAT_COUNT)
+        .map(|s| ViewerScope::Seat(Seat(s)))
+        .chain(core::iter::once(ViewerScope::PublicObserver))
+    {
+        let projected = project_events(runner.state(), scope, runner.events());
+        assert!(projected.iter().any(|e| matches!(
+            e,
+            ViewEvent::PlayerDied {
+                seat: Seat(1),
+                killer: Some(Seat(0)),
+                role: Role::Rebel,
+            }
+        )));
+    }
+}
+
+#[test]
+fn response_passed_emitted_on_respond_card_and_lord_skill_windows_with_zero_leakage() {
+    use sgs_core::{
+        CardKind, CardSpec, GameEvent, GeneralId, Phase, RespondReason, ScenarioBuilder, SkillId,
+        Suit, ViewEvent, project_events, verify_zero_leakage_with_events,
+    };
+
+    // 1. Slash Jink pass + Dying Peach pass
+    let mut combat = ScenarioBuilder::new(68_003)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_hp(Seat(0), 4, 4)
+        .seat_hp(Seat(1), 1, 4)
+        .seat_hp(Seat(2), 4, 4)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let slash = combat.state().zones.hand(Seat(0))[0];
+    combat.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![slash],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let _ =
+        combat.pass_until(|p| p.seat == Seat(0) && matches!(p.kind, PromptKind::PlayPhase { .. }));
+    assert!(combat.events().contains(&GameEvent::ResponsePassed {
+        seat: Seat(1),
+        reason: RespondReason::Slash,
+        target_seat: Some(Seat(1)),
+        trick_kind: None,
+    }));
+    assert!(combat.events().contains(&GameEvent::ResponsePassed {
+        seat: Seat(0),
+        reason: RespondReason::Dying,
+        target_seat: Some(Seat(1)),
+        trick_kind: None,
+    }));
+    assert!(verify_zero_leakage_with_events(combat.state(), combat.events()).is_ok());
+
+    // 2. Nullification pass on ExNihilo carries trick_kind = Some(CardKind::ExNihilo)
+    let mut nullify = ScenarioBuilder::new(68_004)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::ExNihilo)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Nullification)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let ex = nullify.state().zones.hand(Seat(0))[0];
+    nullify.act(
+        Seat(0),
+        Action::UseCard {
+            cards: vec![ex],
+            targets: vec![],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let _ =
+        nullify.pass_until(|p| p.seat == Seat(0) && matches!(p.kind, PromptKind::PlayPhase { .. }));
+    assert!(nullify.events().contains(&GameEvent::ResponsePassed {
+        seat: Seat(1),
+        reason: RespondReason::Nullification,
+        target_seat: Some(Seat(0)),
+        trick_kind: Some(CardKind::ExNihilo),
+    }));
+    assert!(verify_zero_leakage_with_events(nullify.state(), nullify.events()).is_ok());
+
+    // 3. Lord Skill `Hujia` Wei ally pass
+    let mut hujia = ScenarioBuilder::new(68_005)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_general(Seat(0), GeneralId(0)) // 界曹操 (Hujia)
+        .seat_general(Seat(1), GeneralId(2)) // 界郭嘉 (Wei)
+        .enable_all_general_skills()
+        .seat_hand(Seat(2), &[CardSpec::kind(CardKind::Slash)])
+        .seat_equip(Seat(2), CardSpec::kind(CardKind::Blade))
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let slash2 = hujia.state().zones.hand(Seat(2))[0];
+    hujia.act(
+        Seat(2),
+        Action::UseCard {
+            cards: vec![slash2],
+            targets: vec![Seat(0)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    // Lord Cao Cao triggers Hujia -> Wei Seat(1) passes Hujia prompt
+    let lord_trigger = hujia.expect_prompt(Seat(0));
+    assert!(matches!(
+        lord_trigger.kind,
+        PromptKind::ChooseTriggerSkill { .. }
+    ));
+    hujia.act(
+        Seat(0),
+        Action::TriggerSkill {
+            skill_id: SkillId::Hujia,
+        },
+    );
+    let ally_prompt = hujia.expect_prompt(Seat(1));
+    assert!(matches!(
+        ally_prompt.kind,
+        PromptKind::RespondCard {
+            reason: RespondReason::Hujia,
+            ..
+        }
+    ));
+    hujia.act(Seat(1), Action::Pass);
+    assert!(hujia.events().contains(&GameEvent::ResponsePassed {
+        seat: Seat(1),
+        reason: RespondReason::Hujia,
+        target_seat: Some(Seat(0)),
+        trick_kind: None,
+    }));
+    assert!(verify_zero_leakage_with_events(hujia.state(), hujia.events()).is_ok());
+
+    // 4. Lord Skill `Songwei` Wei ally pass on black judge resolved
+    let mut songwei = ScenarioBuilder::new(68_006)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_general(Seat(0), GeneralId(6)) // 曹丕 (Songwei)
+        .seat_general(Seat(1), GeneralId(1)) // 界司马懿 (Wei)
+        .enable_all_general_skills()
+        .seat_judge(Seat(1), CardSpec::kind(CardKind::Indulgence), None)
+        .draw_pile_top(&[CardSpec::with_suit(CardKind::Slash, Suit::Spade)])
+        .start_at(Seat(1), Phase::Judge)
+        .build();
+    let _ = songwei.pass_until(|p| {
+        p.seat == Seat(1)
+            && matches!(
+                &p.kind,
+                PromptKind::ChooseTriggerSkill { options, .. }
+                    if options.iter().any(|o| o.skill_id == SkillId::Songwei)
+            )
+    });
+    songwei.apply(Action::Pass).expect("pass Songwei");
+    assert!(songwei.events().contains(&GameEvent::ResponsePassed {
+        seat: Seat(1),
+        reason: RespondReason::Songwei,
+        target_seat: Some(Seat(0)),
+        trick_kind: None,
+    }));
+    assert!(verify_zero_leakage_with_events(songwei.state(), songwei.events()).is_ok());
+    let projected = project_events(
+        songwei.state(),
+        ViewerScope::PublicObserver,
+        songwei.events(),
+    );
+    assert!(projected.contains(&ViewEvent::ResponsePassed {
+        seat: Seat(1),
+        reason: RespondReason::Songwei,
+        target_seat: Some(Seat(0)),
+        trick_kind: None,
+    }));
+}

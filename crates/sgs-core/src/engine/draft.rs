@@ -209,6 +209,11 @@ fn finalize_draft<S: EventSink>(state: &mut GameState, sink: &mut S) {
         player.general_revealed = true;
     }
 
+    sink.emit(GameEvent::GeneralsRevealed {
+        generals: core::array::from_fn(|i| state.players[i].general),
+        max_hps: core::array::from_fn(|i| state.players[i].max_hp),
+    });
+
     for s in 0..SEAT_COUNT {
         let seat = Seat(s);
         let mut dealt = FixedVec::<crate::types::CardId, STARTING_HAND_SIZE>::new();

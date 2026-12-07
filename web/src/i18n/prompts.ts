@@ -50,6 +50,7 @@ export const RESPOND_REASON_NAMES: Record<RespondReason, string> = {
   Dying: "濒死求救",
   Hujia: "响应【护驾】",
   Jijiang: "响应【激将】",
+  Songwei: "响应【颂威】",
 };
 
 export function formatRespondSkillInstruction(hint: RespondSkillHint): string {
