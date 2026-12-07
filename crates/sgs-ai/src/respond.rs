@@ -2,19 +2,20 @@
 //! consuming authoritative server-computed `selectable_cards`, `usable_skills`, and `RespondReason`.
 
 use sgs_core::{
-    Action, CardId, CardKind, CardView, NullifyContext, PlayerView, PromptKind, RespondReason,
-    Seat, SkillId,
+    Action, CardColor, CardId, CardKind, CardView, NullifyContext, PlayerView, PromptKind,
+    RespondReason, Seat, SkillId,
 };
 
-use crate::candidates::trim_top_k_candidates;
+use crate::candidates::{CandidateBreadth, canonicalize_cards, trim_top_k_candidates};
 use crate::eval::{EvalContext, equip_quality, is_masochism_general, seat_view};
 
 /// Generate bounded legal candidate `Action`s for `PromptKind::RespondCard`.
 pub(crate) fn generate_respond_candidates(
     ctx: &EvalContext,
     view: &PlayerView,
-    max_candidates: usize,
+    breadth: CandidateBreadth,
 ) -> Vec<Action> {
+    let max_candidates = breadth.max_candidates();
     let Some(PromptKind::RespondCard {
         selectable_cards,
         usable_skills,
@@ -59,20 +60,62 @@ pub(crate) fn generate_respond_candidates(
                 }
             }
             2 if hint.eligible_cards.len() >= 2 => {
-                let mut ranked: Vec<(i32, CardId)> = hint
+                // Medium Window 1: 【丈八蛇矛】 (`RespondCard`) explicit Red+Red, Black+Black, and Colorless pairs.
+                let mut ranked: Vec<(i32, CardView)> = hint
                     .eligible_cards
                     .iter()
                     .copied()
-                    .map(|id| (ctx.card_id_keep_value(id), id))
+                    .map(|id| {
+                        let cv = CardView::from_card_id(id);
+                        (ctx.card_keep_value(cv), cv)
+                    })
                     .collect();
-                ranked.sort_by_key(|&(v, id)| (v, id.0));
-                let act = Action::SubmitResponse {
-                    cards: vec![ranked[0].1, ranked[1].1],
-                    as_card: Some(hint.output_kind),
-                    skill_id: Some(hint.skill_id),
+                ranked.sort_by_key(|&(v, c)| (v, c.id.0));
+
+                let reds: Vec<(i32, CardView)> = ranked
+                    .iter()
+                    .copied()
+                    .filter(|&(_, c)| c.color == CardColor::Red)
+                    .collect();
+                let blacks: Vec<(i32, CardView)> = ranked
+                    .iter()
+                    .copied()
+                    .filter(|&(_, c)| c.color == CardColor::Black)
+                    .collect();
+
+                let mut push_pair = |a: CardView, b: CardView| {
+                    if a.id == b.id {
+                        return;
+                    }
+                    let act = Action::SubmitResponse {
+                        cards: canonicalize_cards(vec![a.id, b.id]),
+                        as_card: Some(hint.output_kind),
+                        skill_id: Some(hint.skill_id),
+                    };
+                    if !out.contains(&act) {
+                        out.push(act);
+                    }
                 };
-                if !out.contains(&act) {
-                    out.push(act);
+
+                // 1. Cheapest overall pair
+                push_pair(ranked[0].1, ranked[1].1);
+                // 2. Explicit Red+Red, Black+Black, and Colorless (Red+Black) pairs
+                if reds.len() >= 2 {
+                    push_pair(reds[0].1, reds[1].1);
+                }
+                if blacks.len() >= 2 {
+                    push_pair(blacks[0].1, blacks[1].1);
+                }
+                if !reds.is_empty() && !blacks.is_empty() {
+                    push_pair(reds[0].1, blacks[0].1);
+                    if !breadth.is_tree() {
+                        if reds.len() >= 2 {
+                            push_pair(reds[1].1, blacks[0].1);
+                        }
+                        if blacks.len() >= 2 {
+                            push_pair(reds[0].1, blacks[1].1);
+                        }
+                    }
                 }
             }
             _ => {}

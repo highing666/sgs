@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sgs_core::{Action, GeneralId, PlayerView, Role, Seat, SeatDeterminizer, ViewEvent};
 
-pub use candidates::generate_candidates;
+pub use candidates::{CandidateBreadth, generate_candidates, generate_candidates_with_breadth};
 pub use eval::EvalContext;
 pub use prior::{HeuristicPrior, PolicyPrior, ScoredCandidate};
 
@@ -189,26 +189,41 @@ impl AiSeat {
     }
 
     /// Generate, score via `PolicyPrior`, and rank the Top-K legal candidates for `view.my_prompt`
-    /// with deterministic action-identity tie-breaking.
+    /// with deterministic action-identity tie-breaking at root breadth.
     pub fn top_k_candidates(
         &self,
         view: &PlayerView,
         budget: SearchBudget,
         seed: u64,
     ) -> Vec<ScoredCandidate> {
-        let ctx = EvalContext::build(view, &self.observed, self.preset);
         let top_k = budget.effective_top_k(self.preset);
-        // Generate a wider pool before prior scoring so custom priors see all primary candidates,
-        // then truncate to `top_k` after sorting by `(score, action_tie_key)`.
-        let gen_limit = top_k.max(24);
-        let raw = generate_candidates(&ctx, view, gen_limit);
+        self.top_k_candidates_with_breadth(view, CandidateBreadth::Root(top_k), seed)
+    }
+
+    /// Generate, score via `PolicyPrior`, and rank legal candidates for `view.my_prompt`
+    /// under an explicit depth-aware `CandidateBreadth` (`Root(K)` vs `Tree(1..=3)`).
+    pub fn top_k_candidates_with_breadth(
+        &self,
+        view: &PlayerView,
+        breadth: CandidateBreadth,
+        seed: u64,
+    ) -> Vec<ScoredCandidate> {
+        let ctx = EvalContext::build(view, &self.observed, self.preset);
+        let limit = breadth.max_candidates();
+        // At root, generate a wider pool before prior scoring so custom priors see all primary
+        // candidates, then truncate to `limit` after sorting by `(score, action_tie_key)`.
+        let gen_breadth = match breadth {
+            CandidateBreadth::Root(k) => CandidateBreadth::Root(k.max(24)),
+            CandidateBreadth::Tree(k) => CandidateBreadth::Tree(k),
+        };
+        let raw = generate_candidates_with_breadth(&ctx, view, gen_breadth);
         let mut scored = self.prior.score_candidates(&ctx, view, &raw);
         scored.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
                 .then_with(|| action_tie_key(seed, &b.action).cmp(&action_tie_key(seed, &a.action)))
         });
-        scored.truncate(top_k);
+        scored.truncate(limit);
         scored
     }
 

@@ -66,10 +66,7 @@ impl PolicyPrior for HeuristicPrior {
             PromptKind::ChooseZoneCard { .. } => {
                 prompts::score_choose_zone_action(ctx, view, action)
             }
-            PromptKind::GuanxingArrange { .. } => match action {
-                Action::SubmitGuanxing { .. } => 100,
-                _ => -500,
-            },
+            PromptKind::GuanxingArrange { .. } => prompts::score_guanxing_action(ctx, view, action),
             PromptKind::DistributeCards { .. } => {
                 prompts::score_distribute_action(ctx, view, action)
             }
