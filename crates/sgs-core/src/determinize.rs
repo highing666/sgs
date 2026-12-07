@@ -3,10 +3,19 @@
 use rand_core::RngCore;
 
 use crate::deck::card_def;
-use crate::protocol::ViewerScope;
+use crate::engine;
+use crate::events::NoopSink;
+use crate::protocol::{Action, ActionError, PlayerView, Prompt, StepOutcome, ViewerScope};
+use crate::queries;
 use crate::rng::{GameRng, gen_range_u64};
-use crate::state::{Frame, GameState, ShuStrategySkillState, SkillActionFrame, SkillActionState};
-use crate::types::{CardColor, CardId, CardKind, FixedVec, Role, SEAT_COUNT, Seat, Zone};
+use crate::state::{
+    Frame, GameState, InvariantError, ShuStrategySkillState, SkillActionFrame, SkillActionState,
+};
+use crate::types::{
+    CardColor, CardId, CardKind, EquipSlot, FixedVec, Gender, GeneralId, JudgeCard, Kingdom,
+    MatchResult, MatchStatus, Phase, Role, SEAT_COUNT, Seat, SpecialPileKind, Zone,
+};
+use crate::view::{self, LeakError};
 use crate::visibility;
 
 /// Recommended lower floor for soft negative-evidence multipliers (spec 03 §5.4).
@@ -286,12 +295,232 @@ pub fn determinize(
     out
 }
 
+/// Zero-allocation, `Copy` snapshot of a single `Player`'s sampled state inside a [`SimWorld`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SimPlayerView {
+    pub seat: Seat,
+    pub role: Role,
+    pub general: GeneralId,
+    pub kingdom: Kingdom,
+    pub gender: Gender,
+    pub hp: i8,
+    pub max_hp: i8,
+    pub alive: bool,
+    pub chained: bool,
+    pub turned_over: bool,
+    pub drunk: bool,
+    pub skills_sealed: bool,
+    pub hand_cards_banned: bool,
+    pub limited_used_mask: u32,
+    pub paoxiao_pending_bonus: u8,
+    pub zhaxiang_slash_bonus: u8,
+    pub max_hand_size: u16,
+    pub countable_hand_size: u16,
+}
+
+/// Opaque, `Copy + Send + Sync` sampled simulation world produced exclusively by
+/// [`SeatDeterminizer::sample`] (ADR-0006).
+///
+/// Wraps a determinized `GameState` privately so `sgs-ai` can run microsecond-scale,
+/// zero-allocation static evaluations and `NoopSink`-backed rollouts without ever
+/// referencing `GameState` directly.
+#[derive(Copy, Clone)]
+pub struct SimWorld {
+    state: GameState,
+}
+
+impl core::fmt::Debug for SimWorld {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SimWorld")
+            .field("status", &self.state.status)
+            .field("round", &self.state.round)
+            .field("turn_count", &self.state.turn_count)
+            .field("active_turn_seat", &self.state.active_turn_seat)
+            .field("active_phase", &self.state.active_phase)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SimWorld {
+    #[inline]
+    pub const fn status(&self) -> MatchStatus {
+        self.state.status
+    }
+
+    #[inline]
+    pub const fn result(&self) -> Option<MatchResult> {
+        self.state.result
+    }
+
+    #[inline]
+    pub const fn round(&self) -> u16 {
+        self.state.round
+    }
+
+    #[inline]
+    pub const fn turn_count(&self) -> u16 {
+        self.state.turn_count
+    }
+
+    #[inline]
+    pub const fn active_turn_seat(&self) -> Seat {
+        self.state.active_turn_seat
+    }
+
+    #[inline]
+    pub const fn active_phase(&self) -> Option<Phase> {
+        self.state.active_phase
+    }
+
+    #[inline]
+    pub fn draw_pile_len(&self) -> usize {
+        self.state.zones.draw_pile().len()
+    }
+
+    #[inline]
+    pub fn discard_pile_len(&self) -> usize {
+        self.state.zones.discard_pile().len()
+    }
+
+    #[inline]
+    pub fn alive_count(&self) -> u8 {
+        let mut count = 0u8;
+        for p in &self.state.players {
+            if p.alive {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Zero-allocation per-`Seat` state snapshot in this sampled world.
+    #[inline]
+    pub fn player(&self, seat: Seat) -> SimPlayerView {
+        let p = &self.state.players[seat.index()];
+        SimPlayerView {
+            seat: p.seat,
+            role: p.role,
+            general: p.general,
+            kingdom: p.kingdom,
+            gender: p.gender,
+            hp: p.hp,
+            max_hp: p.max_hp,
+            alive: p.alive,
+            chained: p.chained,
+            turned_over: p.turned_over,
+            drunk: p.drunk,
+            skills_sealed: p.skills_sealed_until_turn_end,
+            hand_cards_banned: p.hand_cards_banned_until_turn_end,
+            limited_used_mask: p.limited_used_mask,
+            paoxiao_pending_bonus: p.paoxiao_pending_bonus,
+            zhaxiang_slash_bonus: p.zhaxiang_slash_bonus,
+            max_hand_size: queries::max_hand_size(&self.state, seat) as u16,
+            countable_hand_size: queries::countable_hand_size(&self.state, seat) as u16,
+        }
+    }
+
+    #[inline]
+    pub fn hand(&self, seat: Seat) -> &[CardId] {
+        self.state.zones.hand(seat)
+    }
+
+    #[inline]
+    pub fn equip(&self, seat: Seat, slot: EquipSlot) -> Option<CardId> {
+        self.state.zones.equip(seat, slot)
+    }
+
+    #[inline]
+    pub fn judge_zone(&self, seat: Seat) -> &[JudgeCard] {
+        self.state.zones.judge_zone(seat)
+    }
+
+    #[inline]
+    pub fn special_pile_count(&self, seat: Seat, kind: SpecialPileKind) -> usize {
+        self.state.zones.special_pile_count(seat, kind)
+    }
+
+    #[inline]
+    pub fn processing_zone(&self) -> &[CardId] {
+        self.state.zones.processing_zone()
+    }
+
+    #[inline]
+    pub fn is_exempt_from_hand_limit(&self, seat: Seat, card_id: CardId) -> bool {
+        self.state.players[seat.index()]
+            .exempt_from_hand_limit
+            .contains(card_id)
+    }
+
+    #[inline]
+    pub fn distance(&self, from: Seat, to: Seat) -> Option<u8> {
+        queries::distance(&self.state, from, to)
+    }
+
+    #[inline]
+    pub fn attack_range(&self, seat: Seat) -> u8 {
+        queries::attack_range(&self.state, seat)
+    }
+
+    #[inline]
+    pub fn in_attack_range(&self, from: Seat, to: Seat) -> bool {
+        queries::in_attack_range(&self.state, from, to)
+    }
+
+    #[inline]
+    pub fn state_hash(&self) -> u64 {
+        self.state.state_hash()
+    }
+
+    #[inline]
+    pub fn verify_invariants(&self) -> Result<(), InvariantError> {
+        self.state.verify_invariants()
+    }
+
+    #[inline]
+    pub fn verify_zero_leakage(&self) -> Result<(), LeakError> {
+        view::verify_zero_leakage(&self.state)
+    }
+
+    #[inline]
+    pub fn current_prompt(&self) -> Option<Prompt> {
+        view::current_prompt(&self.state)
+    }
+
+    #[inline]
+    pub fn project_view(&self, viewer: ViewerScope) -> PlayerView {
+        view::project_view(&self.state, viewer)
+    }
+
+    #[inline]
+    pub fn validate_action(&self, prompt: &Prompt, action: &Action) -> Result<(), ActionError> {
+        engine::validate_action(&self.state, prompt, action)
+    }
+
+    #[inline]
+    pub fn legal_actions(&self, prompt: &Prompt, out: &mut Vec<Action>) {
+        engine::legal_actions(&self.state, prompt, out);
+    }
+
+    /// Apply a semantic `Action` on this sampled world using `NoopSink` (zero event allocations).
+    #[inline]
+    pub fn apply_action(&mut self, action: Action) -> Result<(), ActionError> {
+        engine::apply_action(&mut self.state, action, &mut NoopSink)
+    }
+
+    /// Advance this sampled world to the next decision boundary or `MatchStatus::Finished`
+    /// using `NoopSink` (zero event allocations).
+    #[inline]
+    pub fn step_until_decision(&mut self) -> StepOutcome {
+        engine::step_until_decision(&mut self.state, &mut NoopSink)
+    }
+}
+
 /// Opaque, `Copy + Send + Sync` per-`Seat` determinizer handle constructed by trusted hosts
 /// (`sgs-server`, `sgs-sim`) and passed into `sgs-ai` (ADR-0002, ADR-0006).
 ///
 /// Preserves compile-time zero-cheating isolation: exposes ZERO read access to the underlying
 /// truth `GameState` (including redacted `Debug`) — callers can only inspect the pinned viewer
-/// `Seat` and sample determinized `GameState` worlds consistent with `viewer`'s `PlayerView`.
+/// `Seat` and sample determinized [`SimWorld`]s consistent with `viewer`'s `PlayerView`.
 #[derive(Copy, Clone)]
 pub struct SeatDeterminizer {
     state: GameState,
@@ -320,14 +549,14 @@ impl SeatDeterminizer {
         self.viewer
     }
 
-    /// Sample a self-consistent determinized `GameState` from `viewer`'s perspective.
+    /// Sample a self-consistent determinized [`SimWorld`] from `viewer`'s perspective.
     pub fn sample(
         &self,
         sampled_roles: [Role; SEAT_COUNT as usize],
         neg_evidence: &HandNegEvidence,
         rng: &mut GameRng,
-    ) -> GameState {
-        rng.with_rng(|sim_rng| {
+    ) -> SimWorld {
+        let state = rng.with_rng(|sim_rng| {
             determinize(
                 &self.state,
                 self.viewer,
@@ -335,6 +564,7 @@ impl SeatDeterminizer {
                 neg_evidence,
                 sim_rng,
             )
-        })
+        });
+        SimWorld { state }
     }
 }

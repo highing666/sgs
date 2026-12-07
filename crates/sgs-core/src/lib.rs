@@ -15,7 +15,8 @@ pub(crate) mod visibility;
 
 pub use deck::{CardDef, DECK_CARDS, GENERALS, GeneralDef, card_def, general_def};
 pub use determinize::{
-    HandNegEvidence, MIN_NEG_EVIDENCE_WEIGHT, SeatDeterminizer, SeatHandEvidence, determinize,
+    HandNegEvidence, MIN_NEG_EVIDENCE_WEIGHT, SeatDeterminizer, SeatHandEvidence, SimPlayerView,
+    SimWorld, determinize,
 };
 #[cfg(feature = "test-hooks")]
 pub use engine::{

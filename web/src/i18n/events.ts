@@ -5,6 +5,7 @@ import {
   EQUIP_SLOT_NAMES,
   MATCH_RESULT_NAMES,
   PHASE_NAMES,
+  ROLE_NAMES,
   SPECIAL_PILE_NAMES,
   SUIT_META,
   formatRank,
@@ -30,14 +31,16 @@ function describeZone(zone: Zone, seatLabel: (s: Seat) => string): string {
 }
 
 /**
- * Exhaustive Chinese battle-log formatter for all 29 `ViewEvent` variants.
- * Returns `null` for noisy internal phase-end/cleanup events to keep the log readable.
+ * Exhaustive Chinese battle-log formatter for all 31 `ViewEvent` variants.
+ * Returns `null` for noisy internal phase-end/cleanup/pass events to keep the log readable.
  */
 export function formatViewEvent(
   event: ViewEvent,
   seatLabel: (seat: Seat) => string,
 ): string | null {
   switch (event.type) {
+    case "GeneralsRevealed":
+      return "全体武将明置，对局开始";
     case "RoundStarted":
       return `—— 第 ${event.round} 轮开始 ——`;
     case "TurnStarted":
@@ -95,6 +98,8 @@ export function formatViewEvent(
     }
     case "CardResponded":
       return `${seatLabel(event.seat)} 打出【${CARD_KIND_NAMES[event.kind]}】`;
+    case "ResponsePassed":
+      return null;
     case "CardRecast":
       return `${seatLabel(event.seat)} 重铸了【铁索连环】`;
     case "CardShown":
@@ -124,7 +129,7 @@ export function formatViewEvent(
       return `${seatLabel(event.seat)} ${event.turned_over ? "翻面（背面朝上）" : "翻回正面"}`;
     case "PlayerDied": {
       const by = event.killer !== null ? `（击杀者：${seatLabel(event.killer)}）` : "";
-      return `☠ ${seatLabel(event.seat)} 阵亡${by}`;
+      return `☠ ${seatLabel(event.seat)}（${ROLE_NAMES[event.role]}）阵亡${by}`;
     }
     case "CascadeCleanupExecuted":
       return null;

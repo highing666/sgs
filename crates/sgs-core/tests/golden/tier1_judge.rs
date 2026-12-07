@@ -847,6 +847,7 @@ fn t1_judge_07_lightning_hit_sourceless_thunder_dying_death_no_rebel_reward() {
         GameEvent::PlayerDied {
             seat: Seat(3),
             killer: None,
+            ..
         }
     )));
     // No other seat received Rebel kill draw reward (only Seat 4 drew 2 for its own DrawPhase)

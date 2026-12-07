@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::RespondReason;
 use crate::skills::{SkillId, Timing};
 use crate::types::{
-    CardId, CardKind, DamageElement, MatchResult, MoveReason, Phase, Rank, Seat, Suit, Zone,
+    CardId, CardKind, DamageElement, GeneralId, MatchResult, MoveReason, Phase, Rank, Role,
+    SEAT_COUNT, Seat, Suit, Zone,
 };
 
 /// Zero-overhead event sink trait (ADR-0004).
@@ -69,6 +71,10 @@ impl EventSink for RecordingSink {
 #[serde(tag = "type")]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 pub enum GameEvent {
+    GeneralsRevealed {
+        generals: [GeneralId; SEAT_COUNT as usize],
+        max_hps: [i8; SEAT_COUNT as usize],
+    },
     RoundStarted {
         round: u16,
     },
@@ -129,6 +135,12 @@ pub enum GameEvent {
         seat: Seat,
         kind: CardKind,
         cards: Vec<CardId>,
+    },
+    ResponsePassed {
+        seat: Seat,
+        reason: RespondReason,
+        target_seat: Option<Seat>,
+        trick_kind: Option<CardKind>,
     },
     CardRecast {
         seat: Seat,
@@ -200,6 +212,7 @@ pub enum GameEvent {
     PlayerDied {
         seat: Seat,
         killer: Option<Seat>,
+        role: Role,
     },
     CascadeCleanupExecuted {
         frame_label: String,
@@ -219,6 +232,10 @@ pub enum GameEvent {
 #[serde(tag = "type")]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
 pub enum ViewEvent {
+    GeneralsRevealed {
+        generals: [GeneralId; SEAT_COUNT as usize],
+        max_hps: [i8; SEAT_COUNT as usize],
+    },
     RoundStarted {
         round: u16,
     },
@@ -284,6 +301,12 @@ pub enum ViewEvent {
         kind: CardKind,
         cards: Vec<CardId>,
     },
+    ResponsePassed {
+        seat: Seat,
+        reason: RespondReason,
+        target_seat: Option<Seat>,
+        trick_kind: Option<CardKind>,
+    },
     CardRecast {
         seat: Seat,
         card_id: CardId,
@@ -354,6 +377,7 @@ pub enum ViewEvent {
     PlayerDied {
         seat: Seat,
         killer: Option<Seat>,
+        role: Role,
     },
     CascadeCleanupExecuted {
         frame_label: String,

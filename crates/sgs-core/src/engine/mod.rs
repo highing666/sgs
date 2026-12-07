@@ -648,12 +648,18 @@ pub fn apply_action<S: EventSink>(
     action: Action,
     sink: &mut S,
 ) -> Result<(), ActionError> {
-    let validated_pick = decision::validate(state, &action)?;
+    let (active_decision, validated_pick) = decision::validate(state, &action)?;
 
     let actor = state.pending.seat;
     let top_frame = state.stack.last().ok_or(ActionError::NoActivePrompt)?.frame;
     state.frame_seq += 1;
     state.clear_decision();
+
+    if matches!(action, Action::Pass)
+        && let Some(event) = active_decision.pass_response_event(state)
+    {
+        sink.emit(event);
+    }
 
     match (top_frame, action) {
         (Frame::Draft(_), Action::PickGeneral { general_id }) => {
