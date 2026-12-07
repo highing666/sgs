@@ -2,15 +2,18 @@
 //!
 //! Compile-time information isolation: every public entry point accepts ONLY the acting seat's
 //! projected `&PlayerView`, emit-time `&ViewEvent`s, an opaque `SeatDeterminizer`,
-//! `AiPreset`, `SearchBudget`, and a deterministic `seed: u64` — NEVER `&GameState`.
+//! `AiPreset`, `SearchBudget`, and a deterministic `seed: u64` — NEVER authoritative engine state.
 
 mod candidates;
+mod draft;
 mod eval;
+mod evaluator;
 mod observed;
 mod play;
 mod prior;
 mod prompts;
 mod respond;
+mod weights;
 
 use std::time::Duration;
 
@@ -18,8 +21,15 @@ use serde::{Deserialize, Serialize};
 use sgs_core::{Action, GeneralId, PlayerView, Role, Seat, SeatDeterminizer, ViewEvent};
 
 pub use candidates::generate_candidates;
+pub use draft::{draft_general_base_score, role_prior_multipliers, seat_distance_to_lord};
 pub use eval::EvalContext;
+pub use evaluator::{
+    BoardFactionInput, Evaluator, Faction, FactionValues, GENERAL_ARCHETYPES, GeneralArchetype,
+    GeneralArchetypeProfile, MindsetAdvisor, NoopMindsetAdvisor, StaticEvaluator,
+    aggregate_faction_values, effective_hp_value, general_archetype_profile, static_equip_value,
+};
 pub use prior::{HeuristicPrior, PolicyPrior, ScoredCandidate};
+pub use weights::EvalWeights;
 
 use crate::eval::action_tie_key;
 use crate::observed::ObservedState;
@@ -104,6 +114,7 @@ pub struct AiSeat {
     preset: AiPreset,
     observed: ObservedState,
     prior: Box<dyn PolicyPrior>,
+    weights: EvalWeights,
 }
 
 impl core::fmt::Debug for AiSeat {
@@ -117,13 +128,14 @@ impl core::fmt::Debug for AiSeat {
 }
 
 impl AiSeat {
-    /// Create a new stateful `AiSeat` using the default `HeuristicPrior`.
+    /// Create a new stateful `AiSeat` using the default `HeuristicPrior` and compiled `EvalWeights`.
     pub fn new(seat: Seat, preset: AiPreset) -> Self {
         Self {
             seat,
             preset,
             observed: ObservedState::new(),
             prior: Box::new(HeuristicPrior),
+            weights: EvalWeights::default(),
         }
     }
 
@@ -134,7 +146,29 @@ impl AiSeat {
             preset,
             observed: ObservedState::new(),
             prior,
+            weights: EvalWeights::default(),
         }
+    }
+
+    /// Create a new stateful `AiSeat` with runtime-overridden `EvalWeights`.
+    pub fn with_weights(seat: Seat, preset: AiPreset, weights: EvalWeights) -> Self {
+        Self {
+            seat,
+            preset,
+            observed: ObservedState::new(),
+            prior: Box::new(HeuristicPrior),
+            weights,
+        }
+    }
+
+    #[inline]
+    pub const fn weights(&self) -> &EvalWeights {
+        &self.weights
+    }
+
+    #[inline]
+    pub fn set_weights(&mut self, weights: EvalWeights) {
+        self.weights = weights;
     }
 
     #[inline]
@@ -181,8 +215,22 @@ impl AiSeat {
             .iter()
             .copied()
             .max_by(|&a, &b| {
-                let sa = eval::draft_general_score(my_role, a, lord_general, self.preset, seed);
-                let sb = eval::draft_general_score(my_role, b, lord_general, self.preset, seed);
+                let sa = draft::draft_general_score(
+                    self.seat,
+                    my_role,
+                    a,
+                    lord_general,
+                    self.preset,
+                    seed,
+                );
+                let sb = draft::draft_general_score(
+                    self.seat,
+                    my_role,
+                    b,
+                    lord_general,
+                    self.preset,
+                    seed,
+                );
                 sa.cmp(&sb).then_with(|| b.0.cmp(&a.0))
             })
             .unwrap_or(GeneralId(0))
@@ -216,7 +264,7 @@ impl AiSeat {
     /// Top-K candidate generation, `PolicyPrior`, and deterministic tie-breaking.
     ///
     /// `determinizer` is accepted here to establish the M4 SO-ISMCTS zero-cheat seam
-    /// without ever exposing `&GameState` to `sgs-ai`.
+    /// without ever exposing raw engine state to `sgs-ai`.
     pub fn decide(
         &mut self,
         view: &PlayerView,

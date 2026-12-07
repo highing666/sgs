@@ -1,8 +1,9 @@
 //! Pluggable `PolicyPrior` seam (ADR-0006) satisfied by `HeuristicPrior` and test adapters.
 
-use sgs_core::{Action, PlayerView, PromptKind, Role};
+use sgs_core::{Action, PlayerView, PromptKind, Role, Seat};
 
-use crate::eval::{EvalContext, draft_general_base_score};
+use crate::draft::draft_general_base_score;
+use crate::eval::EvalContext;
 use crate::{play, prompts, respond};
 
 /// A legal candidate `Action` paired with its `PolicyPrior` heuristic/prior score.
@@ -48,14 +49,17 @@ impl PolicyPrior for HeuristicPrior {
         match &prompt.kind {
             PromptKind::DraftLord { .. } => match action {
                 Action::PickGeneral { general_id } => {
-                    draft_general_base_score(Role::Lord, *general_id, None)
+                    draft_general_base_score(Seat::LORD, Role::Lord, *general_id, None)
                 }
                 _ => -500,
             },
             PromptKind::DraftOther { lord_general, .. } => match action {
-                Action::PickGeneral { general_id } => {
-                    draft_general_base_score(ctx.my_role(), *general_id, Some(*lord_general))
-                }
+                Action::PickGeneral { general_id } => draft_general_base_score(
+                    ctx.me().unwrap_or(Seat(1)),
+                    ctx.my_role(),
+                    *general_id,
+                    Some(*lord_general),
+                ),
                 _ => -500,
             },
             PromptKind::PlayPhase {
