@@ -297,28 +297,35 @@ impl EvalContext {
         let my_role = view.my_role.unwrap_or(Role::Rebel);
         let my_sv = me.map(|s| seat_view(view, s));
 
-        // 1. Single O(8) pass for alive count & dead revealed roles.
-        let mut dead_loyalists = 0i32;
-        let mut dead_rebels = 0i32;
-        let mut dead_renegades = 0i32;
+        // 1. Single O(8) pass for alive count & publicly revealed roles in `view`.
         let mut alive_count = 0i32;
+        let mut view_revealed_roles = [None; SEAT_COUNT as usize];
         for s in 0..SEAT_COUNT {
             let sv = &view.seats[usize::from(s)];
             if sv.alive {
                 alive_count += 1;
-            } else if let Some(r) = sv.role {
-                match r {
-                    Role::Loyalist => dead_loyalists += 1,
-                    Role::Rebel => dead_rebels += 1,
-                    Role::Renegade => dead_renegades += 1,
-                    Role::Lord => {}
-                }
+            }
+            if let Some(r) = sv.role {
+                view_revealed_roles[usize::from(s)] = Some(r);
             }
         }
-        let rem_loyalists = (2 - dead_loyalists - i32::from(my_role == Role::Loyalist)).max(0);
-        let rem_rebels = (4 - dead_rebels - i32::from(my_role == Role::Rebel)).max(0);
-        let rem_renegades = (1 - dead_renegades - i32::from(my_role == Role::Renegade)).max(0);
         let lord_hp = seat_view(view, Seat::LORD).hp;
+
+        // Project 105-dim public belief onto `(me, my_role)` intersected with view's public roles.
+        let marginals = me.map_or([[0.0; 4]; SEAT_COUNT as usize], |viewer| {
+            let m = observed.role_marginals_with_revealed(viewer, my_role, view_revealed_roles);
+            // Guard against synthetic ScenarioBuilder tests with illegal role multisets
+            // (e.g., 4 dead Rebels + 1 dead Renegade while match is still live).
+            let impossible_live_lord_team = matches!(my_role, Role::Lord | Role::Loyalist)
+                && (1..usize::from(SEAT_COUNT))
+                    .filter(|&s| s != viewer.index() && view.seats[s].alive)
+                    .all(|s| m[s][2] + m[s][3] < 1e-6);
+            if impossible_live_lord_team {
+                observed.role_marginals(viewer, my_role)
+            } else {
+                m
+            }
+        });
 
         // 2. Precompute the 8-seat hostility vector & table-wide enemy/ally flags once.
         let mut hostility = [0i32; SEAT_COUNT as usize];
@@ -338,10 +345,7 @@ impl EvalContext {
                 &view.seats[usize::from(s)],
                 alive_count,
                 lord_hp,
-                rem_loyalists,
-                rem_rebels,
-                rem_renegades,
-                observed.lord_clue(target),
+                marginals[usize::from(s)],
             );
             hostility[usize::from(s)] = h;
 
@@ -711,7 +715,6 @@ fn infer_judge_from_view(view: &PlayerView) -> Option<ActiveJudge> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_seat_hostility(
     me: Option<Seat>,
     my_role: Role,
@@ -719,10 +722,7 @@ fn compute_seat_hostility(
     tv: &SeatPublicView,
     alive_count: i32,
     lord_hp: i8,
-    rem_loyalists: i32,
-    rem_rebels: i32,
-    rem_renegades: i32,
-    lord_clue: i32,
+    target_marginals: [f64; 4],
 ) -> i32 {
     let Some(me) = me else {
         return 0;
@@ -758,36 +758,36 @@ fn compute_seat_hostility(
         };
     }
 
-    let mut base = match my_role {
+    // Expected hostility driven directly by the 105-dim Bayesian `Role` marginals
+    // `[Lord, Loyalist, Rebel, Renegade]`.
+    let p_loy = target_marginals[1];
+    let p_reb = target_marginals[2];
+    let p_ren = target_marginals[3];
+
+    let base = match my_role {
         Role::Lord => {
-            if rem_loyalists == 0 {
+            if p_loy <= 1e-6 {
                 110
             } else {
-                let enemies = rem_rebels + rem_renegades;
-                let total = (enemies + rem_loyalists).max(1);
-                ((enemies * 90 - rem_loyalists * 40) / total).max(20)
+                (p_loy * -105.0 + p_reb * 115.0 + p_ren * 75.0).round() as i32
             }
         }
         Role::Loyalist => {
             if target_is_lord {
                 -130
-            } else if rem_loyalists == 0 {
+            } else if p_loy <= 1e-6 {
                 115
             } else {
-                let enemies = rem_rebels + rem_renegades;
-                let total = (enemies + rem_loyalists).max(1);
-                ((enemies * 95 - rem_loyalists * 35) / total).max(30)
+                (p_loy * -105.0 + p_reb * 115.0 + p_ren * 75.0).round() as i32
             }
         }
         Role::Rebel => {
             if target_is_lord {
                 145
-            } else if rem_rebels == 0 {
+            } else if p_reb <= 1e-6 {
                 95
             } else {
-                let enemies = rem_loyalists + rem_renegades;
-                let total = (enemies + rem_rebels).max(1);
-                (enemies * 35 - rem_rebels * 10) / total
+                (p_loy * 95.0 + p_reb * -75.0 + p_ren * 35.0).round() as i32
             }
         }
         Role::Renegade => {
@@ -800,31 +800,10 @@ fn compute_seat_hostility(
                     -20
                 }
             } else {
-                80
+                (p_loy * 85.0 + p_reb * 85.0 + p_ren * 40.0).round() as i32
             }
         }
     };
-
-    // Apply bounded public Lord-interaction clues for unknown non-Lord seats.
-    if !target_is_lord && lord_clue != 0 {
-        match my_role {
-            Role::Lord | Role::Loyalist => {
-                if lord_clue > 0 {
-                    base += (lord_clue * 18).min(36);
-                } else {
-                    base += (lord_clue * 22).max(-44);
-                }
-            }
-            Role::Rebel => {
-                if lord_clue > 0 {
-                    base -= (lord_clue * 14).min(28);
-                } else {
-                    base += (-lord_clue * 20).min(40);
-                }
-            }
-            Role::Renegade => {}
-        }
-    }
 
     let mut score = base;
     if base > 0 {
