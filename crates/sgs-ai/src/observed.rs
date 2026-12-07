@@ -945,6 +945,18 @@ impl ObservedState {
         self.belief.sample_roles(viewer_seat, my_role, rng)
     }
 
+    #[inline]
+    pub(crate) fn sample_roles_with_revealed(
+        &self,
+        viewer_seat: Seat,
+        my_role: Role,
+        extra_revealed: [Option<Role>; SEAT_COUNT as usize],
+        rng: &mut GameRng,
+    ) -> [Role; SEAT_COUNT as usize] {
+        self.belief
+            .sample_roles_with_revealed(viewer_seat, my_role, extra_revealed, rng)
+    }
+
     pub(crate) fn observe(
         &mut self,
         event: &ViewEvent,

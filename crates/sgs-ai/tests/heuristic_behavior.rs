@@ -1,4 +1,4 @@
-use sgs_ai::{AiPreset, AiSeat, SearchBudget};
+use sgs_ai::{AiEngineMode, AiPreset, AiSeat, SearchBudget};
 use sgs_core::{
     Action, CardKind, CardSpec, EquipSlot, GeneralId, MatchConfig, MatchStatus, NoopSink, Phase,
     PromptKind, Role, ScenarioBuilder, Seat, SeatDeterminizer, SkillId, StepOutcome, Suit,
@@ -13,7 +13,8 @@ fn assert_legal_heuristic_action(
 ) -> Action {
     let view = project_view(state, ViewerScope::Seat(prompt.seat));
     let determinizer = SeatDeterminizer::from_state(state, prompt.seat);
-    let mut ai = AiSeat::new(prompt.seat, AiPreset::Standard);
+    let mut ai =
+        AiSeat::new(prompt.seat, AiPreset::Standard).with_engine_mode(AiEngineMode::HeuristicOnly);
     let action = ai.decide(
         &view,
         Some(determinizer),
@@ -573,7 +574,8 @@ fn respond_card_nullifies_enemy_ex_nihilo_and_protects_self_and_huatuo_jijiu_sav
     for preset in [AiPreset::Fast, AiPreset::Standard, AiPreset::Master] {
         let view = project_view(ht.state(), ViewerScope::Seat(dying_p.seat));
         let determinizer = SeatDeterminizer::from_state(ht.state(), dying_p.seat);
-        let mut ai = AiSeat::new(dying_p.seat, preset);
+        let mut ai =
+            AiSeat::new(dying_p.seat, preset).with_engine_mode(AiEngineMode::HeuristicOnly);
         let act = ai.decide(
             &view,
             Some(determinizer),

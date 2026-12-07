@@ -1,0 +1,793 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use sgs_ai::{
+    AiEngineMode, AiPreset, AiSeat, EvalContext, Evaluator, FactionValues, MindsetAdvisor,
+    NoopMindsetAdvisor, PolicyPrior, SearchBudget, StaticEvaluator,
+};
+use sgs_core::{
+    Action, CardKind, CardSpec, EquipSlot, GeneralId, MatchConfig, Phase, PlayerView, PromptKind,
+    RecordingSink, Role, ScenarioBuilder, Seat, SeatDeterminizer, SimWorld, StepOutcome, Suit,
+    ViewerScope, apply_action, card_def, project_events, project_view, step_until_decision,
+    validate_action, verify_zero_leakage,
+};
+
+#[test]
+fn presets_engine_mode_and_builder_seams_match_m4_contract() {
+    // 1. Updated M4 simulation counts, wall-clock caps, and worker thread defaults.
+    assert_eq!(AiPreset::Fast.default_simulations(), 128);
+    assert_eq!(AiPreset::Standard.default_simulations(), 512);
+    assert_eq!(AiPreset::Master.default_simulations(), 1536);
+
+    assert_eq!(AiPreset::Fast.default_time_cap_ms(), 500);
+    assert_eq!(AiPreset::Standard.default_time_cap_ms(), 2500);
+    assert_eq!(AiPreset::Master.default_time_cap_ms(), 5000);
+
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    assert_eq!(AiPreset::Fast.default_worker_threads(), 1);
+    assert_eq!(
+        AiPreset::Standard.default_worker_threads(),
+        4usize.min(avail).max(1)
+    );
+    assert_eq!(
+        AiPreset::Master.default_worker_threads(),
+        6usize.min(avail).max(1)
+    );
+
+    // 2. Default engine mode is FullSearch, with builder/getter/setter + worker thread override.
+    assert_eq!(AiEngineMode::default(), AiEngineMode::FullSearch);
+
+    struct FlatEval;
+    impl Evaluator for FlatEval {
+        fn evaluate(&self, _world: &SimWorld) -> FactionValues {
+            FactionValues {
+                lord_team: 0.5,
+                rebel: 0.5,
+                renegade: 0.5,
+            }
+        }
+    }
+
+    let mut ai = AiSeat::new(Seat(1), AiPreset::Standard)
+        .with_engine_mode(AiEngineMode::NoBeliefSearch)
+        .with_worker_threads(Some(2))
+        .with_evaluator(Box::new(FlatEval))
+        .with_mindset_advisor(Box::new(NoopMindsetAdvisor));
+
+    assert_eq!(ai.engine_mode(), AiEngineMode::NoBeliefSearch);
+    assert_eq!(ai.worker_threads(), Some(2));
+
+    ai.set_engine_mode(AiEngineMode::HeuristicOnly);
+    assert_eq!(ai.engine_mode(), AiEngineMode::HeuristicOnly);
+
+    ai.set_worker_threads(None);
+    assert_eq!(ai.worker_threads(), None);
+
+    ai.set_evaluator(Box::new(StaticEvaluator::default()));
+    ai.set_mindset_advisor(Box::new(NoopMindsetAdvisor));
+}
+
+#[test]
+fn fixed_simulations_is_bit_identical_across_repeated_runs_and_worker_thread_counts() {
+    let mut runner = ScenarioBuilder::new(9501)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_hp(Seat(0), 3, 5)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::ExNihilo),
+                CardSpec::kind(CardKind::EightDiagram),
+                CardSpec::kind(CardKind::Snatch),
+                CardSpec::kind(CardKind::Indulgence),
+            ],
+        )
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(0));
+    let view = project_view(runner.state(), ViewerScope::Seat(Seat(0)));
+    let det = SeatDeterminizer::from_state(runner.state(), Seat(0));
+
+    struct CountingEval {
+        inner: StaticEvaluator,
+        calls: Arc<AtomicU32>,
+    }
+    impl Evaluator for CountingEval {
+        fn evaluate(&self, world: &SimWorld) -> FactionValues {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.evaluate(world)
+        }
+    }
+
+    for mode in [AiEngineMode::FullSearch, AiEngineMode::NoBeliefSearch] {
+        for seed in [42u64, 1337u64, 99999u64] {
+            let calls_t1 = Arc::new(AtomicU32::new(0));
+            let calls_t4 = Arc::new(AtomicU32::new(0));
+
+            let mut ai_t1_a = AiSeat::new(Seat(0), AiPreset::Standard)
+                .with_engine_mode(mode)
+                .with_worker_threads(Some(1))
+                .with_evaluator(Box::new(CountingEval {
+                    inner: StaticEvaluator::default(),
+                    calls: Arc::clone(&calls_t1),
+                }));
+            let mut ai_t1_b = AiSeat::new(Seat(0), AiPreset::Standard)
+                .with_engine_mode(mode)
+                .with_worker_threads(Some(1));
+            let mut ai_t2 = AiSeat::new(Seat(0), AiPreset::Standard)
+                .with_engine_mode(mode)
+                .with_worker_threads(Some(2));
+            let mut ai_t4 = AiSeat::new(Seat(0), AiPreset::Standard)
+                .with_engine_mode(mode)
+                .with_worker_threads(Some(4))
+                .with_evaluator(Box::new(CountingEval {
+                    inner: StaticEvaluator::default(),
+                    calls: Arc::clone(&calls_t4),
+                }));
+
+            let budget = SearchBudget::FixedSimulations(64);
+            let act_t1_a = ai_t1_a.decide(&view, Some(det), budget, seed);
+            let act_t1_b = ai_t1_b.decide(&view, Some(det), budget, seed);
+            let act_t2 = ai_t2.decide(&view, Some(det), budget, seed);
+            let act_t4 = ai_t4.decide(&view, Some(det), budget, seed);
+
+            assert!(validate_action(runner.state(), &prompt, &act_t1_a).is_ok());
+            assert_eq!(act_t1_a, act_t1_b, "repeated runs must be bit-identical");
+            assert_eq!(
+                act_t1_a, act_t2,
+                "1 thread vs 2 threads must be bit-identical ({mode:?}, seed={seed})"
+            );
+            assert_eq!(
+                act_t1_a, act_t4,
+                "1 thread vs 4 threads must be bit-identical ({mode:?}, seed={seed})"
+            );
+            assert_eq!(
+                calls_t1.load(Ordering::Relaxed),
+                64,
+                "FixedSimulations(64) must run all 64 simulations with zero wall-clock Early Stopping"
+            );
+            assert_eq!(
+                calls_t4.load(Ordering::Relaxed),
+                64,
+                "FixedSimulations(64) across 4 threads must run exact 64 simulations"
+            );
+        }
+    }
+}
+
+#[test]
+fn custom_evaluator_mindset_advisor_and_engine_modes_steer_decisions() {
+    struct PreferEndPlayPrior;
+    impl PolicyPrior for PreferEndPlayPrior {
+        fn score_action(&self, _ctx: &EvalContext, _view: &PlayerView, action: &Action) -> i32 {
+            match action {
+                Action::EndPlayPhase => 500,
+                _ => 10,
+            }
+        }
+    }
+
+    struct RewardArmorEval {
+        calls: Arc<AtomicU32>,
+    }
+    impl Evaluator for RewardArmorEval {
+        fn evaluate(&self, world: &SimWorld) -> FactionValues {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let has_armor = world.equip(Seat(0), EquipSlot::Armor).is_some();
+            FactionValues {
+                lord_team: if has_armor { 1.0 } else { 0.0 },
+                rebel: if has_armor { 0.0 } else { 1.0 },
+                renegade: 0.2,
+            }
+        }
+    }
+
+    struct InvertMindset;
+    impl MindsetAdvisor for InvertMindset {
+        fn adjust_values(&self, _world: &SimWorld, values: FactionValues) -> FactionValues {
+            FactionValues {
+                lord_team: 1.0 - values.lord_team,
+                rebel: 1.0 - values.rebel,
+                renegade: values.renegade,
+            }
+        }
+    }
+
+    let mut runner = ScenarioBuilder::new(9502)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::EightDiagram)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(0));
+    let view = project_view(runner.state(), ViewerScope::Seat(Seat(0)));
+    let det = SeatDeterminizer::from_state(runner.state(), Seat(0));
+
+    // 1. HeuristicOnly uses PolicyPrior directly (0 evaluator calls) -> EndPlayPhase.
+    let heur_calls = Arc::new(AtomicU32::new(0));
+    let mut heur_ai = AiSeat::with_prior(Seat(0), AiPreset::Standard, Box::new(PreferEndPlayPrior))
+        .with_engine_mode(AiEngineMode::HeuristicOnly)
+        .with_evaluator(Box::new(RewardArmorEval {
+            calls: Arc::clone(&heur_calls),
+        }));
+    let heur_act = heur_ai.decide(&view, Some(det), SearchBudget::FixedSimulations(64), 7);
+    assert_eq!(heur_act, Action::EndPlayPhase);
+    assert_eq!(heur_calls.load(Ordering::Relaxed), 0);
+
+    // 2. FullSearch with RewardArmorEval overrides PreferEndPlayPrior -> equips EightDiagram!
+    let search_calls = Arc::new(AtomicU32::new(0));
+    let mut search_ai =
+        AiSeat::with_prior(Seat(0), AiPreset::Standard, Box::new(PreferEndPlayPrior))
+            .with_engine_mode(AiEngineMode::FullSearch)
+            .with_evaluator(Box::new(RewardArmorEval {
+                calls: Arc::clone(&search_calls),
+            }));
+    let search_act = search_ai.decide(&view, Some(det), SearchBudget::FixedSimulations(64), 7);
+    assert!(validate_action(runner.state(), &prompt, &search_act).is_ok());
+    assert!(
+        matches!(&search_act, Action::UseCard { cards, .. } if card_def(cards[0]).kind == CardKind::EightDiagram),
+        "FullSearch + RewardArmorEval must equip EightDiagram, got {search_act:?}"
+    );
+    assert_eq!(search_calls.load(Ordering::Relaxed), 64);
+
+    // 3. Adding InvertMindset flips RewardArmorEval -> picks EndPlayPhase!
+    let mut mindset_ai =
+        AiSeat::with_prior(Seat(0), AiPreset::Standard, Box::new(PreferEndPlayPrior))
+            .with_engine_mode(AiEngineMode::FullSearch)
+            .with_evaluator(Box::new(RewardArmorEval {
+                calls: Arc::new(AtomicU32::new(0)),
+            }))
+            .with_mindset_advisor(Box::new(InvertMindset));
+    let mindset_act = mindset_ai.decide(&view, Some(det), SearchBudget::FixedSimulations(64), 7);
+    assert_eq!(
+        mindset_act,
+        Action::EndPlayPhase,
+        "MindsetAdvisor inverting armor value must steer search back to EndPlayPhase"
+    );
+}
+
+#[test]
+fn time_limit_returns_under_1ms_with_zero_sims_for_single_candidate_prompt() {
+    struct CountingEval {
+        inner: StaticEvaluator,
+        calls: Arc<AtomicU32>,
+    }
+    impl Evaluator for CountingEval {
+        fn evaluate(&self, world: &SimWorld) -> FactionValues {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.evaluate(world)
+        }
+    }
+
+    // Empty-hand PlayPhase -> sole legal candidate is `Action::EndPlayPhase`.
+    let mut runner = ScenarioBuilder::new(9510)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_hand(Seat(0), &[])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(0));
+    let view = project_view(runner.state(), ViewerScope::Seat(Seat(0)));
+    let det = SeatDeterminizer::from_state(runner.state(), Seat(0));
+
+    let calls = Arc::new(AtomicU32::new(0));
+    let mut ai = AiSeat::new(Seat(0), AiPreset::Master).with_evaluator(Box::new(CountingEval {
+        inner: StaticEvaluator::default(),
+        calls: Arc::clone(&calls),
+    }));
+
+    // Warm up allocator/cache once, then measure timed single-candidate instant return.
+    let _ = ai.decide(
+        &view,
+        Some(det),
+        SearchBudget::TimeLimit(Duration::from_secs(5)),
+        1,
+    );
+    calls.store(0, Ordering::Relaxed);
+
+    let t0 = Instant::now();
+    let action = ai.decide(
+        &view,
+        Some(det),
+        SearchBudget::TimeLimit(Duration::from_secs(5)),
+        2,
+    );
+    let elapsed = t0.elapsed();
+
+    assert_eq!(action, Action::EndPlayPhase);
+    assert!(validate_action(runner.state(), &prompt, &action).is_ok());
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "single-candidate prompt must execute 0 simulations"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1),
+        "single-candidate prompt must return in < 1 ms, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn time_limit_respects_min_cap_window_tiering_and_early_stopping() {
+    struct RewardArmorEval {
+        calls: Arc<AtomicU32>,
+    }
+    impl Evaluator for RewardArmorEval {
+        fn evaluate(&self, world: &SimWorld) -> FactionValues {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let has_armor = world.equip(Seat(0), EquipSlot::Armor).is_some();
+            FactionValues {
+                lord_team: if has_armor { 1.0 } else { 0.0 },
+                rebel: if has_armor { 0.0 } else { 1.0 },
+                renegade: 0.2,
+            }
+        }
+    }
+
+    let mut runner = ScenarioBuilder::new(9511)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::EightDiagram)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(0));
+    let view = project_view(runner.state(), ViewerScope::Seat(Seat(0)));
+    let det = SeatDeterminizer::from_state(runner.state(), Seat(0));
+
+    // 1. Tight room_cap (40ms) bounds Standard preset (2500ms) -> `min(preset_cap, room_cap)`.
+    let tight_calls = Arc::new(AtomicU32::new(0));
+    let mut tight_ai =
+        AiSeat::new(Seat(0), AiPreset::Standard).with_evaluator(Box::new(RewardArmorEval {
+            calls: Arc::clone(&tight_calls),
+        }));
+    let t0 = Instant::now();
+    let tight_act = tight_ai.decide(
+        &view,
+        Some(det),
+        SearchBudget::TimeLimit(Duration::from_millis(40)),
+        77,
+    );
+    let tight_elapsed = t0.elapsed();
+    assert!(validate_action(runner.state(), &prompt, &tight_act).is_ok());
+    assert!(tight_calls.load(Ordering::Relaxed) > 0);
+    assert!(
+        tight_elapsed < Duration::from_millis(300),
+        "room_cap=40ms must not wait for 2500ms preset cap, took {tight_elapsed:?}"
+    );
+
+    // 2. Clearly dominating root move (`1.0` vs `0.0`) under 1200ms TimeLimit triggers
+    //    Early Stopping right after `>= 25%` time (300ms) and `>= 128` sims!
+    let es_calls = Arc::new(AtomicU32::new(0));
+    let mut es_ai =
+        AiSeat::new(Seat(0), AiPreset::Standard).with_evaluator(Box::new(RewardArmorEval {
+            calls: Arc::clone(&es_calls),
+        }));
+    let t1 = Instant::now();
+    let es_act = es_ai.decide(
+        &view,
+        Some(det),
+        SearchBudget::TimeLimit(Duration::from_millis(1200)),
+        88,
+    );
+    let es_elapsed = t1.elapsed();
+    assert!(
+        matches!(&es_act, Action::UseCard { cards, .. } if card_def(cards[0]).kind == CardKind::EightDiagram),
+        "dominating armor action must win Early Stopping search, got {es_act:?}"
+    );
+    assert!(
+        es_calls.load(Ordering::Relaxed) >= 128,
+        "Early Stopping must require >= 128 total sims, got {}",
+        es_calls.load(Ordering::Relaxed)
+    );
+    assert!(
+        es_elapsed >= Duration::from_millis(280),
+        "Early Stopping must not fire before 25% allocated time (300ms), fired at {es_elapsed:?}"
+    );
+    assert!(
+        es_elapsed < Duration::from_millis(900),
+        "Early Stopping must finish well before full 1200ms deadline, took {es_elapsed:?}"
+    );
+}
+
+#[test]
+fn time_limit_window_tiering_caps_simple_trigger_at_twenty_percent_of_preset() {
+    struct FlatEval {
+        calls: Arc<AtomicU32>,
+    }
+    impl Evaluator for FlatEval {
+        fn evaluate(&self, _world: &SimWorld) -> FactionValues {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            FactionValues {
+                lord_team: 0.5,
+                rebel: 0.5,
+                renegade: 0.5,
+            }
+        }
+    }
+
+    // Trigger prompt (`ChooseTriggerSkill`): 20% window tier!
+    // Under Fast preset (500ms cap) and room_cap=5000ms:
+    // effective_cap = min(500ms, 5000ms) = 500ms -> 20% tier = 100ms!
+    // FlatEval guarantees Early Stopping never triggers (0.0 value lead < 0.08).
+    let mut runner = ScenarioBuilder::new(9512)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(4)) // Jie Zhen Ji (Luoshen at Prepare phase)
+        .enable_all_general_skills()
+        .start_at(Seat(0), Phase::Prepare)
+        .build();
+    let prompt = runner.expect_prompt(Seat(0));
+    assert!(matches!(prompt.kind, PromptKind::ChooseTriggerSkill { .. }));
+    let view = project_view(runner.state(), ViewerScope::Seat(Seat(0)));
+    let det = SeatDeterminizer::from_state(runner.state(), Seat(0));
+
+    let calls = Arc::new(AtomicU32::new(0));
+    let mut ai = AiSeat::new(Seat(0), AiPreset::Fast).with_evaluator(Box::new(FlatEval {
+        calls: Arc::clone(&calls),
+    }));
+
+    let t0 = Instant::now();
+    let act = ai.decide(
+        &view,
+        Some(det),
+        SearchBudget::TimeLimit(Duration::from_secs(5)),
+        99,
+    );
+    let elapsed = t0.elapsed();
+
+    assert!(validate_action(runner.state(), &prompt, &act).is_ok());
+    assert!(calls.load(Ordering::Relaxed) > 0);
+    assert!(
+        elapsed < Duration::from_millis(350),
+        "Fast (500ms) x 20% simple trigger tier = 100ms must finish well under 350ms, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn search_sequences_multi_card_play_phase_alcohol_slash_lethal_combo() {
+    // Rebel Seat(1) holds `[Alcohol, Slash]` against 2-HP empty-hand Lord Seat(0).
+    // Even under a PolicyPrior that strongly prefers playing `Slash` immediately (+300) over
+    // `Alcohol` (+10), SO-ISMCTS must look ahead to depth 1 (`acting_seat == viewer`, exact
+    // Action key) and discover `Alcohol -> Slash` = 2 damage lethal (`RebelWin` = 1.0)!
+    struct PreferSlashFirstPrior;
+    impl PolicyPrior for PreferSlashFirstPrior {
+        fn score_action(&self, _ctx: &EvalContext, _view: &PlayerView, action: &Action) -> i32 {
+            match action {
+                Action::UseCard { cards, .. } if card_def(cards[0]).kind.is_slash() => 300,
+                Action::UseCard { cards, .. } if card_def(cards[0]).kind == CardKind::Alcohol => 10,
+                Action::EndPlayPhase => 0,
+                _ => 5,
+            }
+        }
+    }
+
+    let mut runner = ScenarioBuilder::new(9520)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_hp(Seat(0), 2, 5)
+        .seat_hand(Seat(0), &[])
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::with_suit(CardKind::Slash, Suit::Spade),
+                CardSpec::with_suit(CardKind::Alcohol, Suit::Spade),
+            ],
+        )
+        .start_at(Seat(1), Phase::Play)
+        .build();
+
+    let prompt1 = runner.expect_prompt(Seat(1));
+    let view1 = project_view(runner.state(), ViewerScope::Seat(Seat(1)));
+    let det1 = SeatDeterminizer::from_state(runner.state(), Seat(1));
+
+    let mut ai = AiSeat::with_prior(Seat(1), AiPreset::Standard, Box::new(PreferSlashFirstPrior));
+    let act1 = ai.decide(&view1, Some(det1), SearchBudget::FixedSimulations(96), 2026);
+    assert!(validate_action(runner.state(), &prompt1, &act1).is_ok());
+    assert!(
+        matches!(&act1, Action::UseCard { cards, .. } if card_def(cards[0]).kind == CardKind::Alcohol),
+        "SO-ISMCTS must play Alcohol BEFORE Slash to secure 2-damage lethal on Lord, got {act1:?}"
+    );
+
+    // Step 2: after drinking Alcohol, Rebel must follow up with Slash on Lord!
+    runner.act(Seat(1), act1);
+    let prompt2 = runner.expect_prompt(Seat(1));
+    let view2 = project_view(runner.state(), ViewerScope::Seat(Seat(1)));
+    let det2 = SeatDeterminizer::from_state(runner.state(), Seat(1));
+    let act2 = ai.decide(&view2, Some(det2), SearchBudget::FixedSimulations(64), 2027);
+    assert!(validate_action(runner.state(), &prompt2, &act2).is_ok());
+    assert!(
+        matches!(
+            &act2,
+            Action::UseCard { cards, targets, .. }
+                if card_def(cards[0]).kind.is_slash() && targets.as_slice() == [Seat::LORD]
+        ),
+        "SO-ISMCTS must follow Alcohol with lethal Slash on Lord, got {act2:?}"
+    );
+}
+
+#[test]
+fn search_sequences_qinggang_equip_before_black_slash_vs_renwang_shield() {
+    // Rebel Seat(1) holds `[QinggangSword, Black Slash]` against 1-HP empty-hand Lord wearing
+    // `RenwangShield` (which blocks Black Slash unless QinggangSword is equipped first!).
+    let mut runner = ScenarioBuilder::new(9521)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_hp(Seat(0), 1, 5)
+        .seat_hand(Seat(0), &[])
+        .seat_equip(
+            Seat(0),
+            CardSpec::with_suit(CardKind::RenwangShield, Suit::Club),
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::with_suit(CardKind::Slash, Suit::Spade),
+                CardSpec::with_suit(CardKind::QinggangSword, Suit::Spade),
+            ],
+        )
+        .start_at(Seat(1), Phase::Play)
+        .build();
+
+    let prompt1 = runner.expect_prompt(Seat(1));
+    let view1 = project_view(runner.state(), ViewerScope::Seat(Seat(1)));
+    let det1 = SeatDeterminizer::from_state(runner.state(), Seat(1));
+
+    let mut ai = AiSeat::new(Seat(1), AiPreset::Standard);
+    let act1 = ai.decide(&view1, Some(det1), SearchBudget::FixedSimulations(96), 3001);
+    assert!(validate_action(runner.state(), &prompt1, &act1).is_ok());
+    assert!(
+        matches!(&act1, Action::UseCard { cards, .. } if card_def(cards[0]).kind == CardKind::QinggangSword),
+        "SO-ISMCTS must equip QinggangSword first to bypass RenwangShield, got {act1:?}"
+    );
+
+    runner.act(Seat(1), act1);
+    let prompt2 = runner.expect_prompt(Seat(1));
+    let view2 = project_view(runner.state(), ViewerScope::Seat(Seat(1)));
+    let det2 = SeatDeterminizer::from_state(runner.state(), Seat(1));
+    let act2 = ai.decide(&view2, Some(det2), SearchBudget::FixedSimulations(64), 3002);
+    assert!(validate_action(runner.state(), &prompt2, &act2).is_ok());
+    assert!(
+        matches!(
+            &act2,
+            Action::UseCard { cards, targets, .. }
+                if card_def(cards[0]).kind.is_slash() && targets.as_slice() == [Seat::LORD]
+        ),
+        "After equipping QinggangSword, SO-ISMCTS must finish Lord with Black Slash, got {act2:?}"
+    );
+}
+
+#[test]
+fn renegade_search_avoids_kingmaking_in_phase_a_and_eliminates_lord_in_phase_b() {
+    // Phase A: Lord is at 1 HP with empty hand while Rebels are alive.
+    // Renegade Seat(1) holds `SavageAssault` — even with a naive PolicyPrior that favors
+    // `SavageAssault`, SO-ISMCTS sees that casting it kills the Lord (`RebelWin` -> `renegade = 0.0`)
+    // and MUST choose `EndPlayPhase` instead!
+    struct NaiveAoePrior;
+    impl PolicyPrior for NaiveAoePrior {
+        fn score_action(&self, _ctx: &EvalContext, _view: &PlayerView, action: &Action) -> i32 {
+            match action {
+                Action::UseCard { cards, .. }
+                    if card_def(cards[0]).kind == CardKind::SavageAssault =>
+                {
+                    250
+                }
+                Action::EndPlayPhase => 0,
+                _ => 10,
+            }
+        }
+    }
+
+    let mut phase_a = ScenarioBuilder::new(9530)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Renegade)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Loyalist)
+        .seat_role(Seat(7), Role::Loyalist)
+        .seat_hp(Seat(0), 1, 5)
+        .seat_hand(Seat(0), &[])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::SavageAssault)])
+        .seat_hand(Seat(2), &[])
+        .seat_hand(Seat(3), &[])
+        .seat_hand(Seat(4), &[])
+        .seat_hand(Seat(5), &[])
+        .seat_hand(Seat(6), &[])
+        .seat_hand(Seat(7), &[])
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let prompt_a = phase_a.expect_prompt(Seat(1));
+    let view_a = project_view(phase_a.state(), ViewerScope::Seat(Seat(1)));
+    let det_a = SeatDeterminizer::from_state(phase_a.state(), Seat(1));
+
+    let mut ren_a = AiSeat::with_prior(Seat(1), AiPreset::Standard, Box::new(NaiveAoePrior));
+    let act_a = ren_a.decide(
+        &view_a,
+        Some(det_a),
+        SearchBudget::FixedSimulations(96),
+        4001,
+    );
+    assert!(validate_action(phase_a.state(), &prompt_a, &act_a).is_ok());
+    assert_eq!(
+        act_a,
+        Action::EndPlayPhase,
+        "Phase A Renegade must hold SavageAssault rather than Kingmaking Rebels by killing 1-HP Lord"
+    );
+
+    // Phase B (1v1 endgame): All Rebels & Loyalists dead; only 1-HP empty-hand Lord and
+    // Renegade Seat(1) remain. Renegade holds `Slash` -> MUST kill Lord (`RenegadeWin` = 1.0)!
+    let mut phase_b = ScenarioBuilder::new(9531)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Renegade)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Loyalist)
+        .seat_role(Seat(7), Role::Loyalist)
+        .seat_hp(Seat(0), 1, 5)
+        .seat_hand(Seat(0), &[])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let prompt_b = phase_b.expect_prompt(Seat(1));
+    let view_b = project_view(phase_b.state(), ViewerScope::Seat(Seat(1)));
+    let det_b = SeatDeterminizer::from_state(phase_b.state(), Seat(1));
+
+    let mut ren_b = AiSeat::new(Seat(1), AiPreset::Standard);
+    let act_b = ren_b.decide(
+        &view_b,
+        Some(det_b),
+        SearchBudget::FixedSimulations(64),
+        4002,
+    );
+    assert!(validate_action(phase_b.state(), &prompt_b, &act_b).is_ok());
+    assert!(
+        matches!(
+            &act_b,
+            Action::UseCard { cards, targets, .. }
+                if card_def(cards[0]).kind.is_slash() && targets.as_slice() == [Seat::LORD]
+        ),
+        "Phase B 1v1 Renegade must eliminate 1-HP Lord for RenegadeWin, got {act_b:?}"
+    );
+}
+
+#[test]
+fn full_search_and_no_belief_search_maintain_100_percent_legality_across_real_match_steps() {
+    for mode in [AiEngineMode::FullSearch, AiEngineMode::NoBeliefSearch] {
+        let mut state = sgs_core::GameState::new_match(MatchConfig::standard_eight_player(), 8801);
+        let mut seats: [AiSeat; 8] = std::array::from_fn(|s| {
+            AiSeat::new(Seat(s as u8), AiPreset::Fast)
+                .with_engine_mode(mode)
+                .with_worker_threads(Some(2))
+        });
+
+        let mut decisions = 0usize;
+        while decisions < 30 {
+            let mut sink = RecordingSink::new();
+            let outcome = step_until_decision(&mut state, &mut sink);
+            for (s, seat_ai) in seats.iter_mut().enumerate() {
+                let projected =
+                    project_events(&state, ViewerScope::Seat(Seat(s as u8)), sink.events());
+                for ev in &projected {
+                    seat_ai.observe(ev);
+                }
+            }
+            let prompt = match outcome {
+                StepOutcome::NeedDecision(p) => p,
+                StepOutcome::Finished(_) => break,
+            };
+
+            let view = project_view(&state, ViewerScope::Seat(prompt.seat));
+            let det = SeatDeterminizer::from_state(&state, prompt.seat);
+            let action = seats[prompt.seat.index()].decide(
+                &view,
+                Some(det),
+                SearchBudget::FixedSimulations(24),
+                9000 + decisions as u64,
+            );
+            assert!(
+                validate_action(&state, &prompt, &action).is_ok(),
+                "{mode:?} produced illegal action {action:?} at step {decisions} for {:?}",
+                prompt.kind
+            );
+
+            let mut act_sink = RecordingSink::new();
+            apply_action(&mut state, action, &mut act_sink).expect("apply_action");
+            for (s, seat_ai) in seats.iter_mut().enumerate() {
+                let projected =
+                    project_events(&state, ViewerScope::Seat(Seat(s as u8)), act_sink.events());
+                for ev in &projected {
+                    seat_ai.observe(ev);
+                }
+            }
+            assert!(state.verify_invariants().is_ok());
+            assert!(verify_zero_leakage(&state).is_ok());
+            decisions += 1;
+        }
+        assert!(
+            decisions >= 12,
+            "{mode:?} must progress cleanly past Drafting into real Playing decisions"
+        );
+    }
+}
+
+#[test]
+fn full_search_uses_observed_beliefs_to_target_proven_rebel_over_suspected_ally() {
+    // Lord Seat(0) holds a single `Slash` in PlayPhase; Seat(1) and Seat(7) are both at 1 HP
+    // with empty hands and distance 1 from Lord.
+    // Lord observes Seat(1) Slashing Lord (strongly raising P(Seat(1) = Rebel)) while Seat(7)
+    // previously healed Lord with Peach (strongly raising P(Seat(7) = Loyalist)).
+    // Even under a uniform PolicyPrior, `FullSearch` must target Seat(1) (killing Rebel = +3 cards
+    // and Rebel eliminated) rather than Seat(7) (killing Loyalist = Lord discards all cards!).
+    struct FlatPlayPrior;
+    impl PolicyPrior for FlatPlayPrior {
+        fn score_action(&self, _ctx: &EvalContext, _view: &PlayerView, action: &Action) -> i32 {
+            match action {
+                Action::UseCard { .. } => 100,
+                Action::EndPlayPhase => 0,
+                _ => 0,
+            }
+        }
+    }
+
+    let mut runner = ScenarioBuilder::new(9540)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(7), Role::Loyalist)
+        .seat_hp(Seat(0), 3, 5)
+        .seat_hp(Seat(1), 1, 4)
+        .seat_hp(Seat(7), 1, 4)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(1), &[])
+        .seat_hand(Seat(7), &[])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(0));
+    let view = project_view(runner.state(), ViewerScope::Seat(Seat(0)));
+    let det = SeatDeterminizer::from_state(runner.state(), Seat(0));
+
+    let mut lord_ai = AiSeat::with_prior(Seat(0), AiPreset::Standard, Box::new(FlatPlayPrior))
+        .with_engine_mode(AiEngineMode::FullSearch);
+
+    // Feed public ViewEvents: Seat(1) Slashed Lord; Seat(7) used Peach on Lord.
+    lord_ai.observe(&sgs_core::ViewEvent::CardUsed {
+        seat: Seat(1),
+        kind: CardKind::Slash,
+        cards: vec![sgs_core::CardId(0)],
+        targets: vec![Seat::LORD],
+    });
+    lord_ai.observe(&sgs_core::ViewEvent::CardUsed {
+        seat: Seat(7),
+        kind: CardKind::Peach,
+        cards: vec![sgs_core::CardId(30)],
+        targets: vec![Seat::LORD],
+    });
+
+    let marginals = lord_ai.role_marginals(Role::Lord);
+    assert!(
+        marginals[1][2] > marginals[7][2],
+        "belief filter must assign higher Rebel probability to Seat(1) than Seat(7)"
+    );
+
+    let act = lord_ai.decide(&view, Some(det), SearchBudget::FixedSimulations(96), 5001);
+    assert!(validate_action(runner.state(), &prompt, &act).is_ok());
+    assert!(
+        matches!(
+            &act,
+            Action::UseCard { targets, .. } if targets.as_slice() == [Seat(1)]
+        ),
+        "FullSearch must exploit observed belief to Slash proven Rebel Seat(1) over Loyalist Seat(7), got {act:?}"
+    );
+}

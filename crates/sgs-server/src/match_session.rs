@@ -1030,8 +1030,10 @@ mod tests {
     use super::*;
 
     fn drive_ai_spec(ai_seats: &mut [Option<AiSeat>; 8], spec: &AiTaskSpec) -> Action {
-        let ai = ai_seats[spec.key.seat.index()]
-            .get_or_insert_with(|| AiSeat::new(spec.key.seat, spec.preset));
+        let ai = ai_seats[spec.key.seat.index()].get_or_insert_with(|| {
+            AiSeat::new(spec.key.seat, spec.preset)
+                .with_engine_mode(sgs_ai::AiEngineMode::HeuristicOnly)
+        });
         ai.set_preset(spec.preset);
         match &spec.event_sync {
             AiEventSync::Rebuild(history) => ai.rebuild_from_history(history),
