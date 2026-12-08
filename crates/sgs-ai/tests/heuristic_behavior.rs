@@ -988,3 +988,248 @@ fn play_phase_ai_uses_server_range_bypass_and_hand_ban_options() {
         }
     );
 }
+
+#[test]
+fn kurou_with_zhaxiang_prefers_preserving_red_slash_and_exposes_alternative_discard() {
+    let mut runner = ScenarioBuilder::new(7046)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(17)) // Lord Sun Quan
+        .seat_general(Seat(1), GeneralId(19)) // Rebel Jie Huang Gai (Kurou + Zhaxiang)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 2, 5)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::with_suit(CardKind::Slash, Suit::Heart),
+                CardSpec::with_suit(CardKind::Jink, Suit::Diamond),
+            ],
+        )
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(1));
+    let hand = runner.state().zones.hand(Seat(1));
+    let red_slash = hand[0];
+    let jink = hand[1];
+    assert_eq!(sgs_core::card_def(red_slash).kind, CardKind::Slash);
+    assert_eq!(sgs_core::card_def(jink).kind, CardKind::Jink);
+
+    let view = sgs_core::project_view(runner.state(), sgs_core::ViewerScope::Seat(Seat(1)));
+    let seat = sgs_ai::AiSeat::new(Seat(1), sgs_ai::AiPreset::Standard);
+    let cands = seat.top_k_candidates(&view, sgs_ai::SearchBudget::FixedSimulations(64), 46);
+    assert!(
+        cands.iter().any(|sc| matches!(
+            &sc.action,
+            Action::UseActiveSkill {
+                skill_id: SkillId::Kurou,
+                cards,
+                ..
+            } if cards == &vec![jink]
+        )),
+        "Kurou root candidates must include discarding Jink to preserve red Slash for Zhaxiang, got: {cands:?}"
+    );
+
+    let chosen = assert_legal_heuristic_action(runner.state(), &prompt, 46);
+    assert_eq!(
+        chosen,
+        Action::UseActiveSkill {
+            skill_id: SkillId::Kurou,
+            cards: vec![jink],
+            targets: Vec::new(),
+            option: None,
+        },
+        "Healthy Jie Huang Gai using Kurou must discard Jink rather than throwing away the red Slash buffed by Zhaxiang"
+    );
+}
+
+#[test]
+fn renegade_heuristic_prioritizes_rebels_when_rebels_outnumber_lord_team() {
+    // Alive: Lord(0, 3 HP), Loyalist(1, 2 HP), Rebels(2, 3, 4, 5 at 3 HP each), Renegade(7, 4 HP).
+    // Dead: Loyalist(6) -> leaves 1 Loyalist vs 4 Rebels; Renegade with Slash & weapon must focus a
+    // Rebel rather than slashing the low-HP Loyalist and causing Kingmaking!
+    let mut runner = ScenarioBuilder::new(7047)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Loyalist)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_general(Seat(0), GeneralId(17))
+        .seat_general(Seat(1), GeneralId(26)) // Hua Tuo
+        .seat_general(Seat(2), GeneralId(10))
+        .seat_general(Seat(3), GeneralId(11))
+        .seat_general(Seat(4), GeneralId(12))
+        .seat_general(Seat(5), GeneralId(18))
+        .seat_general(Seat(6), GeneralId(19))
+        .seat_general(Seat(7), GeneralId(9))
+        .enable_all_general_skills()
+        .seat_dead(Seat(6))
+        .seat_hp(Seat(0), 3, 5)
+        .seat_hp(Seat(1), 2, 3)
+        .seat_hp(Seat(2), 3, 4)
+        .seat_hp(Seat(3), 3, 4)
+        .seat_hp(Seat(4), 3, 4)
+        .seat_hp(Seat(5), 3, 4)
+        .seat_hp(Seat(7), 4, 4)
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .seat_hand(Seat(7), &[CardSpec::kind(CardKind::Slash)])
+        .seat_equip(Seat(7), CardSpec::kind(CardKind::KylinBow))
+        .start_at(Seat(1), Phase::Play)
+        .build();
+
+    // Prelude: Loyalist Hua Tuo (Seat 1) heals Lord Seat(0) via Qingnang, exposing Seat(1) as the
+    // sole surviving Loyalist -> Seats(2..=5) are deduced as the 4 Rebels!
+    let _ = runner.expect_prompt(Seat(1));
+    let mut ai = sgs_ai::AiSeat::new(Seat(7), sgs_ai::AiPreset::Standard)
+        .with_engine_mode(sgs_ai::AiEngineMode::HeuristicOnly);
+    let cost = runner.state().zones.hand(Seat(1))[0];
+    runner.act(
+        Seat(1),
+        Action::UseActiveSkill {
+            skill_id: SkillId::Qingnang,
+            cards: vec![cost],
+            targets: vec![Seat(0)],
+            option: None,
+        },
+    );
+    let raw_prelude = runner.take_events();
+    for ev in sgs_core::project_events(
+        runner.state(),
+        sgs_core::ViewerScope::Seat(Seat(7)),
+        &raw_prelude,
+    ) {
+        ai.observe(&ev);
+    }
+    loop {
+        match runner.step() {
+            sgs_core::StepOutcome::NeedDecision(p) => {
+                let raw = runner.take_events();
+                for ev in sgs_core::project_events(
+                    runner.state(),
+                    sgs_core::ViewerScope::Seat(Seat(7)),
+                    &raw,
+                ) {
+                    ai.observe(&ev);
+                }
+                if p.seat == Seat(7) && matches!(p.kind, sgs_core::PromptKind::PlayPhase { .. }) {
+                    let view = sgs_core::project_view(
+                        runner.state(),
+                        sgs_core::ViewerScope::Seat(Seat(7)),
+                    );
+                    let action =
+                        ai.decide(&view, None, sgs_ai::SearchBudget::FixedSimulations(64), 47);
+                    sgs_core::validate_action(runner.state(), &p, &action)
+                        .expect("Renegade action must be legal");
+                    match action {
+                        Action::UseCard { targets, .. } => {
+                            assert!(
+                                !targets.contains(&Seat(1)) && !targets.contains(&Seat(0)),
+                                "Renegade must attack a Rebel when 4 Rebels dominate 1 Loyalist, not Loyalist Seat(1) or Lord Seat(0); got {targets:?}"
+                            );
+                        }
+                        other => panic!("expected Renegade Slash on a Rebel, got {other:?}"),
+                    }
+                    break;
+                }
+                let pass = if matches!(p.kind, sgs_core::PromptKind::PlayPhase { .. }) {
+                    Action::EndPlayPhase
+                } else {
+                    Action::Pass
+                };
+                runner.act(p.seat, pass);
+            }
+            sgs_core::StepOutcome::Finished(r) => panic!("unexpected finish: {r:?}"),
+        }
+    }
+}
+
+#[test]
+fn renegade_in_3p_endgame_with_healthy_lord_considers_pressuring_lord() {
+    let mut runner = ScenarioBuilder::new(7048)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_general(Seat(0), GeneralId(17))
+        .seat_general(Seat(1), GeneralId(11))
+        .seat_general(Seat(7), GeneralId(9))
+        .enable_all_general_skills()
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hp(Seat(1), 3, 4)
+        .seat_hp(Seat(7), 4, 4)
+        .seat_equip(Seat(0), CardSpec::kind(CardKind::EightDiagram))
+        .seat_hand(Seat(7), &[CardSpec::kind(CardKind::Dismantlement)])
+        .start_at(Seat(7), Phase::Play)
+        .build();
+    let _ = runner.expect_prompt(Seat(7));
+    let view = sgs_core::project_view(runner.state(), sgs_core::ViewerScope::Seat(Seat(7)));
+    let ai = sgs_ai::AiSeat::new(Seat(7), sgs_ai::AiPreset::Standard);
+    let cands = ai.top_k_candidates(&view, sgs_ai::SearchBudget::FixedSimulations(64), 48);
+    assert!(
+        cands.iter().any(|sc| matches!(
+            &sc.action,
+            Action::UseCard { targets, .. } if targets.contains(&Seat(0))
+        )),
+        "In 3p Lord(4HP)+Loyalist+Renegade endgame, Renegade candidates must allow pressuring/stripping healthy Lord, got: {cands:?}"
+    );
+}
+
+#[test]
+fn renegade_attacks_last_loyalist_when_no_rebels_remain_even_when_lord_is_low_hp() {
+    // 3p endgame: Lord (1 HP) + last Loyalist (2 HP) + Renegade (3 HP), all 4 Rebels dead.
+    // Even though Lord is at 1 HP, zero Rebels remain — the Loyalist MUST be Renegade's primary
+    // target, never treated as an ally!
+    let mut runner = ScenarioBuilder::new(7049)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Rebel)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_general(Seat(0), GeneralId(17))
+        .seat_general(Seat(1), GeneralId(11))
+        .seat_general(Seat(7), GeneralId(9))
+        .enable_all_general_skills()
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_hp(Seat(0), 1, 5)
+        .seat_hp(Seat(1), 2, 4)
+        .seat_hp(Seat(7), 3, 4)
+        .seat_equip(Seat(7), CardSpec::kind(CardKind::QinggangSword))
+        .seat_hand(Seat(7), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(7), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(7));
+    let action = assert_legal_heuristic_action(runner.state(), &prompt, 49);
+    match action {
+        Action::UseCard { targets, .. } => {
+            assert_eq!(
+                targets,
+                vec![Seat(1)],
+                "With 0 Rebels alive and 1-HP Lord, Renegade must attack the remaining Loyalist Seat(1), got {targets:?}"
+            );
+        }
+        other => panic!(
+            "With 0 Rebels alive and 1-HP Lord, Renegade must Slash the last Loyalist Seat(1) rather than passing: got {other:?}"
+        ),
+    }
+}

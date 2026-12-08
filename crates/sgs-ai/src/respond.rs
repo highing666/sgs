@@ -3,7 +3,7 @@
 
 use sgs_core::{
     Action, CardId, CardKind, CardView, NullifyContext, PlayerView, PromptKind, RespondReason,
-    Seat, SkillId,
+    Role, Seat, SkillId,
 };
 
 use crate::candidates::{
@@ -173,7 +173,12 @@ pub(crate) fn score_respond_action(ctx: &EvalContext, view: &PlayerView, action:
             }
 
             let asking_jink = required_cards.contains(&CardKind::Jink);
-            if asking_jink && is_masochism_general(my_sv.general) && my_sv.hp >= 3 && cost >= 95 {
+            let min_tank_hp = if ctx.my_role() == Role::Lord { 4 } else { 3 };
+            if asking_jink
+                && is_masochism_general(my_sv.general)
+                && my_sv.hp >= min_tank_hp
+                && cost >= 95
+            {
                 return -50 - cost;
             }
 

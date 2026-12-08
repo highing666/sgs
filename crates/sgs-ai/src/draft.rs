@@ -20,41 +20,41 @@ pub const fn seat_distance_to_lord(seat: Seat) -> u8 {
 fn base_role_scores(code: &str) -> [i32; 4] {
     match code {
         // Wei (8)
-        "jie_caocao" => [92, 72, 66, 74],
+        "jie_caocao" => [92, 72, 66, 86],
         "jie_simayi" => [70, 82, 78, 84],
-        "jie_guojia" => [72, 88, 80, 76],
-        "jie_zhangliao" => [68, 76, 86, 78],
-        "jie_zhenji" => [72, 74, 76, 86],
-        "xunyu" => [70, 86, 84, 74],
+        "jie_guojia" => [72, 88, 80, 78],
+        "jie_zhangliao" => [68, 76, 86, 90],
+        "jie_zhenji" => [72, 74, 76, 76],
+        "xunyu" => [70, 86, 84, 86],
         "caopi" => [84, 72, 70, 78],
-        "zhanghe" => [66, 76, 80, 82],
+        "zhanghe" => [66, 76, 80, 88],
         // Shu (9)
         "jie_liubei" => [88, 76, 74, 72],
-        "jie_guanyu" => [68, 76, 84, 76],
+        "jie_guanyu" => [68, 76, 84, 86],
         "jie_zhangfei" => [62, 68, 83, 68],
-        "jie_zhaoyun" => [72, 82, 76, 88],
-        "jie_machao" => [64, 72, 84, 72],
-        "zhugeliang" => [70, 84, 78, 82],
-        "jie_huangyueying" => [70, 76, 88, 76],
-        "wolong_zhuge" => [72, 84, 76, 86],
-        "pangtong" => [70, 76, 82, 86],
+        "jie_zhaoyun" => [72, 82, 76, 82],
+        "jie_machao" => [64, 72, 84, 86],
+        "zhugeliang" => [70, 84, 78, 76],
+        "jie_huangyueying" => [70, 76, 88, 80],
+        "wolong_zhuge" => [72, 84, 76, 76],
+        "pangtong" => [70, 76, 82, 84],
         // Wu (9)
         "jie_sunquan" => [98, 90, 92, 96],
-        "jie_ganning" => [68, 76, 84, 76],
+        "jie_ganning" => [68, 76, 84, 88],
         "jie_huanggai" => [64, 72, 90, 72],
-        "jie_zhouyu" => [72, 78, 86, 88],
-        "jie_daqiao" => [68, 82, 80, 80],
-        "jie_luxun" => [72, 78, 78, 88],
-        "sunshangxiang" => [70, 76, 84, 82],
+        "jie_zhouyu" => [72, 78, 86, 92],
+        "jie_daqiao" => [68, 82, 80, 82],
+        "jie_luxun" => [72, 78, 78, 78],
+        "sunshangxiang" => [70, 76, 84, 84],
         "lusu" => [66, 84, 92, 74],
-        "taishici" => [64, 72, 84, 74],
+        "taishici" => [64, 72, 84, 80],
         // Qun (6)
         "huatuo" => [72, 88, 84, 82],
-        "jie_lvbu" => [68, 76, 84, 80],
-        "jie_diaochan" => [70, 78, 88, 90],
+        "jie_lvbu" => [68, 76, 84, 88],
+        "jie_diaochan" => [70, 78, 88, 94],
         "yuanshao" => [82, 70, 82, 68],
         "zhangjiao" => [84, 74, 74, 76],
-        "jiaxu" => [72, 78, 84, 88],
+        "jiaxu" => [72, 78, 84, 92],
         _ => [70, 75, 75, 75],
     }
 }
@@ -126,26 +126,26 @@ fn seat_position_bonus(seat: Seat, my_role: Role, general_id: GeneralId) -> i32 
         }
         Role::Renegade => {
             if dist == 1 {
-                // Near-Lord Renegade wants durable low-aggro survival to avoid early focus.
+                // Near-Lord Renegade wants durable 4-HP / strong 1v1 engines that survive early focus.
                 match key {
-                    "jie_sunquan" | "jie_zhaoyun" | "jiaxu" | "jie_luxun" | "wolong_zhuge"
-                    | "jie_zhenji" => 7,
-                    "jie_simayi" | "jie_zhouyu" | "pangtong" => 3,
+                    "jie_sunquan" | "jie_zhangliao" | "jiaxu" | "jie_lvbu" | "jie_caocao"
+                    | "jie_zhaoyun" => 6,
+                    "jie_zhouyu" | "jie_diaochan" | "jie_ganning" | "jie_simayi" => 3,
                     "lusu" | "yuanshao" | "jie_zhangfei" | "jie_huanggai" => -6,
                     _ => 0,
                 }
             } else if dist >= 3 {
-                // Far-Seat Renegade scales with control & late-game 1v1 engines.
+                // Far-Seat Renegade scales with control & late-game 1v1 carry engines.
                 match key {
-                    "jie_sunquan" | "jie_diaochan" | "jie_zhouyu" | "pangtong" | "zhanghe"
-                    | "jie_luxun" | "jiaxu" | "zhugeliang" => 6,
-                    "jie_zhaoyun" | "wolong_zhuge" | "jie_simayi" => 3,
+                    "jie_sunquan" | "jie_diaochan" | "jie_zhouyu" | "jie_zhangliao" | "zhanghe"
+                    | "jie_machao" | "jiaxu" | "jie_ganning" => 6,
+                    "jie_lvbu" | "xunyu" | "pangtong" | "jie_guanyu" => 3,
                     "jie_zhangfei" | "jie_huanggai" => -4,
                     _ => 0,
                 }
             } else {
                 match key {
-                    "jie_sunquan" | "jie_zhaoyun" | "jie_luxun" | "jiaxu" | "jie_diaochan" => 3,
+                    "jie_sunquan" | "jie_diaochan" | "jie_zhouyu" | "jiaxu" | "jie_zhangliao" => 3,
                     _ => 0,
                 }
             }

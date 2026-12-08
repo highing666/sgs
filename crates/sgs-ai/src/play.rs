@@ -284,6 +284,22 @@ fn collect_skill_candidates(
                         option: None,
                     },
                 );
+                if !breadth.is_tree()
+                    && let Some(&(_, alt)) = ranked
+                        .iter()
+                        .skip(1)
+                        .find(|&&(_, c)| c.kind != cost.kind || c.color != cost.color)
+                {
+                    push_unique(
+                        out,
+                        Action::UseActiveSkill {
+                            skill_id: SkillId::Kurou,
+                            cards: vec![alt.id],
+                            targets: Vec::new(),
+                            option: None,
+                        },
+                    );
+                }
             }
         }
         SkillId::Qingnang => {
@@ -696,7 +712,14 @@ pub(crate) fn score_play_phase_action(
                         if h > 0 {
                             net += (h * weight) / 80;
                         } else if h < 0 {
-                            net += (h * (weight + 10)) / 70;
+                            let ally_extra = if target == Seat::LORD && sv.hp <= 2 {
+                                28
+                            } else if sv.hp <= 1 {
+                                22
+                            } else {
+                                10
+                            };
+                            net += (h * (weight + ally_extra)) / 70;
                         }
                     }
                     if net > 4 { 62 + net.min(40) } else { -10 }
@@ -819,11 +842,24 @@ pub(crate) fn score_play_phase_action(
         } => match skill_id {
             SkillId::Zhiheng => score_zhiheng_action(ctx, view, my_sv, cards),
             SkillId::Kurou => {
-                let safe_hp = my_sv.hp >= 3
-                    || (my_sv.hp == 2
-                        && seat_has_active_skill(my_sv, SkillId::Zhaxiang)
-                        && ctx.has_peach_in_hand());
-                if safe_hp { 88 } else { -20 }
+                let has_zhaxiang = seat_has_active_skill(my_sv, SkillId::Zhaxiang);
+                let safe_hp =
+                    my_sv.hp >= 3 || (my_sv.hp == 2 && has_zhaxiang && ctx.has_peach_in_hand());
+                if !safe_hp {
+                    -20
+                } else {
+                    let discarding_red_slash = cards.first().is_some_and(|&cid| {
+                        let def = card_def(cid);
+                        def.kind.is_slash() && def.suit.color() == CardColor::Red
+                    });
+                    if has_zhaxiang && !discarding_red_slash {
+                        102
+                    } else if has_zhaxiang {
+                        84
+                    } else {
+                        88
+                    }
+                }
             }
             SkillId::Qingnang => 95,
             SkillId::Jieyin => score_jieyin_action(ctx, view, my_sv, cards, targets),

@@ -584,6 +584,12 @@ fn run_single_simulation(
     let root_alive_mask = alive_mask(&world);
     let root_alive_count = world.alive_count().max(1);
     let root_turn_count = world.turn_count();
+    let root_dying_ignore_mask = match &ctx.prompt.kind {
+        PromptKind::RespondCard {
+            dying_ctx: Some(d), ..
+        } => 1u8 << d.dying_seat.0,
+        _ => 0u8,
+    };
 
     // 2. Root selection (`depth == 0`, NEVER folded; exact legal `Action` keys).
     let root_edge_idx = select_root_edge(&mut tree.nodes[0]);
@@ -624,9 +630,12 @@ fn run_single_simulation(
         if should_truncate(
             &outcome,
             &world,
-            root_alive_mask,
-            root_alive_count,
-            root_turn_count,
+            TruncationHorizon {
+                root_alive_mask: root_alive_mask & !root_dying_ignore_mask,
+                ignore_death_mask: root_dying_ignore_mask,
+                root_alive_count,
+                root_turn_count,
+            },
             decision_steps,
             raw_steps,
         ) {
@@ -751,23 +760,31 @@ fn is_forced_pass_prompt(prompt: &Prompt) -> bool {
 /// (b) Any `Player` died since root (after kill draw / discard penalties have settled)
 /// (c) `alive_count` turns elapsed (symmetric 1 full `Round`)
 /// (d) Hard safety cap of `48` decision steps
+#[derive(Copy, Clone)]
+struct TruncationHorizon {
+    root_alive_mask: u8,
+    ignore_death_mask: u8,
+    root_alive_count: u8,
+    root_turn_count: u16,
+}
+
 #[inline]
 fn should_truncate(
     outcome: &StepOutcome,
     world: &SimWorld,
-    root_alive_mask: u8,
-    root_alive_count: u8,
-    root_turn_count: u16,
+    horizon: TruncationHorizon,
     decision_steps: u32,
     raw_steps: u32,
 ) -> bool {
     if matches!(outcome, StepOutcome::Finished(_)) || world.status() == MatchStatus::Finished {
         return true;
     }
-    if alive_mask(world) != root_alive_mask {
+    if (alive_mask(world) & !horizon.ignore_death_mask) != horizon.root_alive_mask {
         return true;
     }
-    if world.turn_count().saturating_sub(root_turn_count) >= u16::from(root_alive_count) {
+    if world.turn_count().saturating_sub(horizon.root_turn_count)
+        >= u16::from(horizon.root_alive_count)
+    {
         return true;
     }
     decision_steps >= MAX_SIM_DECISION_STEPS || raw_steps >= MAX_SIM_RAW_STEPS
@@ -1010,10 +1027,9 @@ fn fold_deep_prompt(world: &SimWorld, prompt: &Prompt) -> Option<Action> {
                 if Faction::from_role(victim_role) == my_faction {
                     return Some(resp_action);
                 }
-                // Renegade Phase A: save endangered Lord while Rebels live to prevent Kingmaking.
-                if my_role == Role::Renegade
-                    && victim_role == Role::Lord
-                    && alive_rebel_count(world) > 0
+                // Renegade anti-Kingmaking: save endangered Lord whenever >2 players live
+                // (Lord dying while any Rebel or Loyalist lives hands victory to Rebels).
+                if my_role == Role::Renegade && victim_role == Role::Lord && world.alive_count() > 2
                 {
                     return Some(resp_action);
                 }
@@ -1050,7 +1066,10 @@ fn fold_deep_prompt(world: &SimWorld, prompt: &Prompt) -> Option<Action> {
                     target_vulnerable_to_strip: target.is_some_and(|t| {
                         world.hand(t).len() <= 2 || world.equip(t, EquipSlot::Armor).is_some()
                     }),
-                    target_low_hp_for_aoe: target.is_some_and(|t| world.player(t).hp <= 1),
+                    target_low_hp_for_aoe: target.is_some_and(|t| {
+                        let hp = world.player(t).hp;
+                        hp <= 1 || (t == Seat::LORD && hp <= 2)
+                    }),
                 });
 
                 return Some(if should_nullify {
@@ -1093,7 +1112,8 @@ fn fold_deep_prompt(world: &SimWorld, prompt: &Prompt) -> Option<Action> {
             let asking_jink = required_cards.contains(&CardKind::Jink);
             let is_masochist = !me.skills_sealed
                 && general_archetype_profile(me.general).has(GeneralArchetype::Masochism);
-            if asking_jink && is_masochist && me.hp >= 3 && !me.chained {
+            let masochist_safe_hp = if my_role == Role::Lord { 4 } else { 3 };
+            if asking_jink && is_masochist && me.hp >= masochist_safe_hp && !me.chained {
                 // Healthy masochism general taking 1 non-lethal hit prefers converting damage to cards
                 // unless holding surplus Jinks.
                 let jinks = world
