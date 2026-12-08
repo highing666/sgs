@@ -1,17 +1,39 @@
 //! Headless self-play simulator, invariant verifier, and Replay round-trip harness for SGS.
 
+mod belief_eval;
+mod report;
+mod stats;
+
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
-use sgs_ai::{AiEngineMode, AiPreset, AiSeat, SearchBudget};
+use sgs_ai::{AiEngineMode, AiPreset, AiSeat, EvalWeights, ROLE_PERM_COUNT, SearchBudget};
 use sgs_core::{
-    Action, ActionError, GENERAL_COUNT, GameState, GeneralId, InvariantError, LeakError,
+    Action, ActionError, GENERAL_COUNT, GameEvent, GameState, GeneralId, InvariantError, LeakError,
     MatchConfig, MatchResult, NoopSink, Prompt, PromptKind, RecordingSink, Replay, ReplayError,
-    ReplayRecorder, SEAT_COUNT, Seat, SeatDeterminizer, StepOutcome, ViewerScope, apply_action,
-    general_def, legal_actions, project_events, project_view, step_until_decision, validate_action,
-    verify_zero_leakage, verify_zero_leakage_with_events,
+    ReplayRecorder, Role, SEAT_COUNT, Seat, SeatDeterminizer, StepOutcome, TURN_LIMIT, ViewerScope,
+    apply_action, general_def, legal_actions, project_events, project_view, step_until_decision,
+    validate_action, verify_zero_leakage, verify_zero_leakage_with_events,
+};
+
+pub use belief_eval::{
+    BeliefObserverMetrics, M5_BELIEF_ALPHA, M5_MIN_AUROC, MAJORITY_REBEL_BASELINE,
+    ObserverMatchSample, PRE_GAME_PRIOR_DESCRIPTION, Round2BeliefReport, Round2MatchBeliefInput,
+    Round2MatchBeliefSample, UNIFORM_ROLE_BASELINE, aggregate_round2_beliefs,
+    evaluate_round2_snapshot,
+};
+pub use report::{
+    FactionWinRates, GateCheck, GeneralDiagnostic, M5_LORD_TEAM_WIN_RATE_MAX_PCT,
+    M5_LORD_TEAM_WIN_RATE_MIN_PCT, M5_MAX_DRAW_RATE_PCT, M5_REBEL_WIN_RATE_MAX_PCT,
+    M5_REBEL_WIN_RATE_MIN_PCT, M5_RENEGADE_WIN_RATE_MAX_PCT, M5_RENEGADE_WIN_RATE_MIN_PCT,
+    Tier1GateEvaluation, Tier1JsonReport,
+};
+pub use stats::{
+    AurocResult, compute_binary_auroc, exact_binomial_upper_tail_p,
+    perm_105_log_likelihood_and_brier,
 };
 
 /// Default number of games run by the M2 32-general headless deep smoke gate.
@@ -33,7 +55,7 @@ pub const DEFAULT_MIN_GENERAL_APPEARANCES: u32 = 100;
 /// Strict upper bound on `DrawByTurnLimit` percentage (`draws * 100 < games * max_pct`, i.e. `< 5%`).
 pub const DEFAULT_MAX_DRAW_RATE_PERCENT: u8 = 5;
 
-/// Compute a sensible default per-general minimum appearance floor scaled to `games`.
+/// Compute a sensible default per-general minimum appearance floor scaled to `games` for Random smoke.
 pub const fn scaled_min_general_appearances(games: usize) -> Option<u32> {
     if games >= DEFAULT_SMOKE_GAMES {
         Some(DEFAULT_MIN_GENERAL_APPEARANCES)
@@ -42,6 +64,47 @@ pub const fn scaled_min_general_appearances(games: usize) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Compute the default per-general minimum appearance floor for a given `SimPolicy` and game count.
+///
+/// - `SimPolicy::Random`: preserves the strict 32-general coverage floor (`100` at 1,000 games,
+///   `games / 10` at `>= 100` games).
+/// - AI policies (`Heuristic`, `NoBeliefSearch`, `Ismcts`): enforces non-zero coverage (`>= 1`)
+///   for all 32 generals when `games >= 100` without distorting rational role-aware drafting,
+///   and disables the floor for small smoke runs (`games < 100`).
+pub const fn default_min_general_appearances(policy: SimPolicy, games: usize) -> Option<u32> {
+    match policy {
+        SimPolicy::Random => scaled_min_general_appearances(games),
+        SimPolicy::Heuristic(_) | SimPolicy::NoBeliefSearch(_) | SimPolicy::Ismcts(_) => {
+            if games >= 100 { Some(1) } else { None }
+        }
+    }
+}
+
+/// Serialize compiled default `EvalWeights::default()` as a pretty-printed JSON template.
+pub fn default_weights_json() -> Result<String, SmokeError> {
+    serde_json::to_string_pretty(&EvalWeights::default()).map_err(|err| {
+        SmokeError::WeightsParseFailed {
+            reason: err.to_string(),
+        }
+    })
+}
+
+/// Parse an `EvalWeights` JSON string, inheriting `EvalWeights::default()` for any omitted fields.
+pub fn parse_weights_json(json: &str) -> Result<EvalWeights, SmokeError> {
+    serde_json::from_str::<EvalWeights>(json).map_err(|err| SmokeError::WeightsParseFailed {
+        reason: err.to_string(),
+    })
+}
+
+/// Load an `EvalWeights` JSON override file from disk, inheriting defaults for omitted fields.
+pub fn load_weights_from_path(path: &Path) -> Result<EvalWeights, SmokeError> {
+    let raw = std::fs::read_to_string(path).map_err(|err| SmokeError::WeightsIoFailed {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    })?;
+    parse_weights_json(&raw)
 }
 
 /// Action-selection policy used by all 8 seats in headless self-play.
@@ -73,8 +136,8 @@ impl SimPolicy {
     }
 }
 
-/// Configuration for running a batch of fixed-seed headless self-play smoke matches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Configuration for running a batch of fixed-seed headless self-play smoke / Tier 1 matches.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SmokeConfig {
     pub games: usize,
     pub base_seed: u64,
@@ -91,6 +154,14 @@ pub struct SmokeConfig {
     /// `games == 1`, or game-level concurrent workers (with 1 thread per AI decision to avoid
     /// oversubscription) when `games > 1`.
     pub threads: Option<usize>,
+    /// Optional runtime `EvalWeights` override applied to all 8 AI seats.
+    pub weights: Option<EvalWeights>,
+    /// Optional directory where any match ending in `DrawByTurnLimit` saves its full `Replay` JSON.
+    pub save_draws_dir: Option<PathBuf>,
+    /// Optional `MatchConfig::turn_limit` override (`None` uses standard `TURN_LIMIT = 200`).
+    pub turn_limit: Option<u16>,
+    /// Enforce M5 Tier 1 ecology, 32-general (`> 0`), and Round-2-end hidden `Role` inference gates.
+    pub enforce_tier1_gates: bool,
 }
 
 impl Default for SmokeConfig {
@@ -105,6 +176,40 @@ impl Default for SmokeConfig {
             max_draw_rate_percent: Some(DEFAULT_MAX_DRAW_RATE_PERCENT),
             sims_override: None,
             threads: None,
+            weights: None,
+            save_draws_dir: None,
+            turn_limit: None,
+            enforce_tier1_gates: false,
+        }
+    }
+}
+
+/// Full option bundle for running one headless self-play match.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SingleGameOptions {
+    pub seed: u64,
+    pub policy: SimPolicy,
+    pub checkpoint_interval: Option<u32>,
+    pub max_actions: usize,
+    pub sims_override: Option<u32>,
+    pub worker_threads: Option<usize>,
+    pub weights: Option<EvalWeights>,
+    pub save_draws_dir: Option<PathBuf>,
+    pub turn_limit: Option<u16>,
+}
+
+impl Default for SingleGameOptions {
+    fn default() -> Self {
+        Self {
+            seed: DEFAULT_SMOKE_BASE_SEED,
+            policy: SimPolicy::Random,
+            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
+            max_actions: DEFAULT_MAX_ACTIONS_PER_GAME,
+            sims_override: None,
+            worker_threads: None,
+            weights: None,
+            save_draws_dir: None,
+            turn_limit: None,
         }
     }
 }
@@ -150,7 +255,7 @@ pub struct SingleStepBenchReport {
 }
 
 /// Summary metrics for one completed and replay-verified match.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GameSummary {
     pub seed: u64,
     pub result: MatchResult,
@@ -159,10 +264,16 @@ pub struct GameSummary {
     pub final_state_hash: u64,
     pub replay_bytes: usize,
     pub generals: [GeneralId; SEAT_COUNT as usize],
+    pub roles: [Role; SEAT_COUNT as usize],
+    /// Round-2-end hidden `Role` inference sample captured at the first `RoundStarted { round: 3 }`,
+    /// or `None` for `SimPolicy::Random` / matches that ended before Round 3.
+    pub round2_belief: Option<Round2MatchBeliefSample>,
+    /// Path of the saved `Replay` JSON archive if this match hit `DrawByTurnLimit` with `--save-draws`.
+    pub saved_draw_replay: Option<PathBuf>,
 }
 
-/// Aggregate report across a batch of smoke matches.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Aggregate report across a batch of smoke / Tier 1 matches.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SmokeReport {
     pub games_run: usize,
     pub total_actions: usize,
@@ -172,6 +283,9 @@ pub struct SmokeReport {
     pub draws_by_turn_limit: usize,
     pub replays_verified: usize,
     pub general_appearances: [u32; GENERAL_COUNT],
+    pub general_wins: [u32; GENERAL_COUNT],
+    pub round2_belief: Option<Round2BeliefReport>,
+    pub saved_draw_replays: Vec<PathBuf>,
     pub summaries: Vec<GameSummary>,
 }
 
@@ -202,7 +316,7 @@ impl SmokeReport {
         (GeneralId(best_idx as u8), best_val)
     }
 
-    /// Return `DrawByTurnLimit` percentage (`0.0..=100.0`).
+    /// Return `DrawByTurnLimit` percentage (`0.0..=100.0`) over total completed matches.
     pub fn draw_rate_pct(&self) -> f64 {
         if self.games_run == 0 {
             0.0
@@ -211,9 +325,41 @@ impl SmokeReport {
         }
     }
 
-    /// Enforce configured M2 DoD assertions (100% replay verification, 32-general appearance floor,
-    /// and strict `< max_draw_rate_percent%` draw-rate cap).
-    pub fn validate_gates(&self, config: SmokeConfig) -> Result<(), SmokeError> {
+    /// Return three-`Faction` win rates and `DrawByTurnLimit` rate over total completed matches
+    /// (including draws).
+    pub fn faction_win_rates(&self) -> FactionWinRates {
+        report::compute_faction_win_rates(self)
+    }
+
+    /// Return per-`General` appearance, pick-rate, win-count, and win-rate diagnostics for all 32 generals.
+    pub fn general_diagnostics(&self) -> Vec<GeneralDiagnostic> {
+        report::compute_general_diagnostics(self)
+    }
+
+    /// Evaluate all M5 Tier 1 ecology, 32-`General`, and Round-2-end hidden `Role` inference gates.
+    pub fn evaluate_tier1_gates(&self, policy: SimPolicy) -> Tier1GateEvaluation {
+        report::evaluate_tier1_gates(self, policy)
+    }
+
+    /// Build a structured serializable Tier 1 JSON report.
+    pub fn to_json_report(&self, policy: SimPolicy, sims_override: Option<u32>) -> Tier1JsonReport {
+        report::build_json_report(self, policy, sims_override)
+    }
+
+    /// Format a Markdown diagnostic table of pick rates and win rates across all 32 generals.
+    pub fn format_general_table(&self) -> String {
+        report::format_general_table(self)
+    }
+
+    /// Render a full Markdown Tier 1 evaluation report (three-faction win rates, Round-2-end belief
+    /// inference, M5 gate checklist, and 32-general diagnostic table).
+    pub fn format_markdown(&self, policy: SimPolicy, sims_override: Option<u32>) -> String {
+        report::format_markdown(self, policy, sims_override)
+    }
+
+    /// Enforce configured DoD assertions (100% replay verification, 32-general appearance floor,
+    /// strict `< max_draw_rate_percent%` draw-rate cap, and optional M5 Tier 1 ecology/belief gates).
+    pub fn validate_gates(&self, config: &SmokeConfig) -> Result<(), SmokeError> {
         if self.replays_verified != self.games_run {
             return Err(SmokeError::ReplayCountMismatch {
                 expected: self.games_run,
@@ -240,6 +386,14 @@ impl SmokeReport {
                 games: self.games_run,
                 max_draw_rate_percent: max_pct,
             });
+        }
+        if config.enforce_tier1_gates {
+            let eval = self.evaluate_tier1_gates(config.policy);
+            if !eval.all_passed {
+                return Err(SmokeError::Tier1GateFailed {
+                    failures: eval.failure_messages(),
+                });
+            }
         }
         Ok(())
     }
@@ -317,6 +471,24 @@ pub enum SmokeError {
     BenchSetupFailed {
         seed: u64,
         reason: &'static str,
+    },
+    WeightsIoFailed {
+        path: PathBuf,
+        reason: String,
+    },
+    WeightsParseFailed {
+        reason: String,
+    },
+    DrawReplayWriteFailed {
+        seed: u64,
+        path: PathBuf,
+        reason: String,
+    },
+    InvalidTurnLimit {
+        turn_limit: u16,
+    },
+    Tier1GateFailed {
+        failures: Vec<String>,
     },
 }
 
@@ -414,6 +586,27 @@ impl fmt::Display for SmokeError {
                     "seed={seed}: single-step benchmark setup failed: {reason}"
                 )
             }
+            Self::WeightsIoFailed { path, reason } => {
+                write!(
+                    f,
+                    "failed to read EvalWeights JSON at {}: {reason}",
+                    path.display()
+                )
+            }
+            Self::WeightsParseFailed { reason } => {
+                write!(f, "failed to parse/serialize EvalWeights JSON: {reason}")
+            }
+            Self::DrawReplayWriteFailed { seed, path, reason } => write!(
+                f,
+                "seed={seed}: failed to save DrawByTurnLimit replay to {}: {reason}",
+                path.display()
+            ),
+            Self::InvalidTurnLimit { turn_limit } => {
+                write!(f, "invalid turn_limit={turn_limit} (must be >= 1)")
+            }
+            Self::Tier1GateFailed { failures } => {
+                write!(f, "M5 Tier 1 gate failed: {}", failures.join("; "))
+            }
         }
     }
 }
@@ -442,6 +635,30 @@ pub fn run_single_game(
 
 /// Run a single complete 8-player 32-general Junzheng match under `policy` with explicit
 /// `FixedSimulations` and per-decision Root-Parallel worker thread overrides.
+pub fn run_single_game_with_options(
+    seed: u64,
+    policy: SimPolicy,
+    checkpoint_interval: Option<u32>,
+    max_actions: usize,
+    sims_override: Option<u32>,
+    worker_threads: Option<usize>,
+) -> Result<GameSummary, SmokeError> {
+    run_single_game_detailed(&SingleGameOptions {
+        seed,
+        policy,
+        checkpoint_interval,
+        max_actions,
+        sims_override,
+        worker_threads,
+        weights: None,
+        save_draws_dir: None,
+        turn_limit: None,
+    })
+}
+
+/// Run a single complete 8-player 32-general Junzheng match with full M5 options (runtime
+/// `EvalWeights` override, Round-2-end belief snapshot capture, and optional `DrawByTurnLimit`
+/// `Replay` JSON archival).
 ///
 /// In AI-driven modes (`Heuristic`, `NoBeliefSearch`, `Ismcts`), eight stateful `AiSeat`
 /// instances each receive ONLY their own `ViewerScope::Seat(seat)` emit-time `ViewEvent`s,
@@ -458,15 +675,16 @@ pub fn run_single_game(
 ///
 /// Upon completion, serializes the recorded `Replay` to JSON, deserializes it back, and runs
 /// `Replay::verify_and_replay()` to confirm bit-exact `state_hash` and checkpoint reproduction.
-pub fn run_single_game_with_options(
-    seed: u64,
-    policy: SimPolicy,
-    checkpoint_interval: Option<u32>,
-    max_actions: usize,
-    sims_override: Option<u32>,
-    worker_threads: Option<usize>,
-) -> Result<GameSummary, SmokeError> {
-    let config = MatchConfig::standard_eight_player();
+pub fn run_single_game_detailed(options: &SingleGameOptions) -> Result<GameSummary, SmokeError> {
+    let seed = options.seed;
+    let turn_limit = options.turn_limit.unwrap_or(TURN_LIMIT);
+    if turn_limit == 0 {
+        return Err(SmokeError::InvalidTurnLimit { turn_limit });
+    }
+    let config = MatchConfig {
+        seat_count: SEAT_COUNT,
+        turn_limit,
+    };
     let mut state = GameState::new_match(config, seed);
     if state.general_skills_enabled_mask != 0xFF {
         return Err(SmokeError::GeneralSkillsDisabled {
@@ -487,19 +705,24 @@ pub fn run_single_game_with_options(
         error,
     })?;
 
-    let mut recorder = ReplayRecorder::new(config, seed, checkpoint_interval);
+    let mut recorder = ReplayRecorder::new(config, seed, options.checkpoint_interval);
     let mut action_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x9E37_79B9_7F4A_7C15);
     let mut noop_sink = NoopSink;
     let mut rec_sink = RecordingSink::new();
-    let ai_cfg = policy.ai_config();
+    let ai_cfg = options.policy.ai_config();
     let mut ai_seats: Option<[AiSeat; SEAT_COUNT as usize]> =
         ai_cfg.map(|(preset, engine_mode)| {
             core::array::from_fn(|s| {
-                AiSeat::new(Seat(s as u8), preset)
+                let seat_ai = match options.weights.as_ref() {
+                    Some(w) => AiSeat::with_weights(Seat(s as u8), preset, w.clone()),
+                    None => AiSeat::new(Seat(s as u8), preset),
+                };
+                seat_ai
                     .with_engine_mode(engine_mode)
-                    .with_worker_threads(worker_threads)
+                    .with_worker_threads(options.worker_threads)
             })
         });
+    let mut round2_belief: Option<Round2MatchBeliefSample> = None;
     let mut legal = Vec::with_capacity(64);
     let mut step = 0usize;
 
@@ -512,8 +735,11 @@ pub fn run_single_game_with_options(
             };
             match outcome {
                 StepOutcome::NeedDecision(prompt) => {
-                    if step >= max_actions {
-                        return Err(SmokeError::ActionLimitExceeded { seed, max_actions });
+                    if step >= options.max_actions {
+                        return Err(SmokeError::ActionLimitExceeded {
+                            seed,
+                            max_actions: options.max_actions,
+                        });
                     }
 
                     // Verify invariants & zero-leakage while the active Prompt is live.
@@ -521,7 +747,14 @@ pub fn run_single_game_with_options(
                         .verify_invariants()
                         .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
                     if let Some(seats) = ai_seats.as_mut() {
-                        audit_and_observe_events(&state, &mut rec_sink, seats, seed, step)?;
+                        audit_and_observe_events(
+                            &state,
+                            &mut rec_sink,
+                            seats,
+                            Some(&mut round2_belief),
+                            seed,
+                            step,
+                        )?;
                     } else {
                         verify_zero_leakage(&state)
                             .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
@@ -530,7 +763,9 @@ pub fn run_single_game_with_options(
                     let action = if let Some((preset, _)) = ai_cfg {
                         let view = project_view(&state, ViewerScope::Seat(prompt.seat));
                         let determinizer = SeatDeterminizer::from_state(&state, prompt.seat);
-                        let sims = sims_override.unwrap_or_else(|| preset.default_simulations());
+                        let sims = options
+                            .sims_override
+                            .unwrap_or_else(|| preset.default_simulations());
                         let budget = SearchBudget::FixedSimulations(sims);
                         let step_seed = action_rng.next_u64();
                         ai_seats.as_mut().expect("ai_seats initialized")[prompt.seat.index()]
@@ -574,7 +809,14 @@ pub fn run_single_game_with_options(
                         .verify_invariants()
                         .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
                     if let Some(seats) = ai_seats.as_mut() {
-                        audit_and_observe_events(&state, &mut rec_sink, seats, seed, step)?;
+                        audit_and_observe_events(
+                            &state,
+                            &mut rec_sink,
+                            seats,
+                            Some(&mut round2_belief),
+                            seed,
+                            step,
+                        )?;
                     } else {
                         verify_zero_leakage(&state)
                             .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
@@ -586,7 +828,14 @@ pub fn run_single_game_with_options(
                         .verify_invariants()
                         .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
                     if let Some(seats) = ai_seats.as_mut() {
-                        audit_and_observe_events(&state, &mut rec_sink, seats, seed, step)?;
+                        audit_and_observe_events(
+                            &state,
+                            &mut rec_sink,
+                            seats,
+                            Some(&mut round2_belief),
+                            seed,
+                            step,
+                        )?;
                     } else {
                         verify_zero_leakage(&state)
                             .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
@@ -599,6 +848,7 @@ pub fn run_single_game_with_options(
     let final_state_hash = state.state_hash();
     let turns = state.turn_count;
     let generals = core::array::from_fn(|s| state.players[s].general);
+    let roles = core::array::from_fn(|s| state.players[s].role);
     let replay = recorder.finish(&state, result);
 
     let json = replay
@@ -619,6 +869,27 @@ pub fn run_single_game_with_options(
         });
     }
 
+    let saved_draw_replay = if result == MatchResult::DrawByTurnLimit {
+        if let Some(dir) = options.save_draws_dir.as_deref() {
+            std::fs::create_dir_all(dir).map_err(|err| SmokeError::DrawReplayWriteFailed {
+                seed,
+                path: dir.to_path_buf(),
+                reason: err.to_string(),
+            })?;
+            let path = dir.join(format!("draw_seed_{seed}.json"));
+            std::fs::write(&path, &json).map_err(|err| SmokeError::DrawReplayWriteFailed {
+                seed,
+                path: path.clone(),
+                reason: err.to_string(),
+            })?;
+            Some(path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(GameSummary {
         seed,
         result,
@@ -627,6 +898,9 @@ pub fn run_single_game_with_options(
         final_state_hash,
         replay_bytes,
         generals,
+        roles,
+        round2_belief,
+        saved_draw_replay,
     })
 }
 
@@ -635,6 +909,14 @@ pub fn run_single_game_with_options(
 /// (`sims/sec`) under `SearchBudget::FixedSimulations(config.sims)`.
 pub fn run_single_step_bench(
     config: SingleStepBenchConfig,
+) -> Result<SingleStepBenchReport, SmokeError> {
+    run_single_step_bench_with_weights(config, None)
+}
+
+/// Same as [`run_single_step_bench`], with optional runtime `EvalWeights` override.
+pub fn run_single_step_bench_with_weights(
+    config: SingleStepBenchConfig,
+    weights: Option<&EvalWeights>,
 ) -> Result<SingleStepBenchReport, SmokeError> {
     let Some((preset, engine_mode)) = config.policy.ai_config() else {
         return Err(SmokeError::BenchSetupFailed {
@@ -654,14 +936,25 @@ pub fn run_single_step_bench(
     let mut action_rng = ChaCha8Rng::seed_from_u64(config.seed ^ 0x9E37_79B9_7F4A_7C15);
     let mut rec_sink = RecordingSink::new();
     let mut ai_seats: [AiSeat; SEAT_COUNT as usize] = core::array::from_fn(|s| {
-        AiSeat::new(Seat(s as u8), preset).with_engine_mode(AiEngineMode::HeuristicOnly)
+        let seat_ai = match weights {
+            Some(w) => AiSeat::with_weights(Seat(s as u8), preset, w.clone()),
+            None => AiSeat::new(Seat(s as u8), preset),
+        };
+        seat_ai.with_engine_mode(AiEngineMode::HeuristicOnly)
     });
     let mut step = 0usize;
 
     loop {
         match step_until_decision(&mut state, &mut rec_sink) {
             StepOutcome::NeedDecision(prompt) => {
-                audit_and_observe_events(&state, &mut rec_sink, &mut ai_seats, config.seed, step)?;
+                audit_and_observe_events(
+                    &state,
+                    &mut rec_sink,
+                    &mut ai_seats,
+                    None,
+                    config.seed,
+                    step,
+                )?;
                 let view = project_view(&state, ViewerScope::Seat(prompt.seat));
                 let determinizer = SeatDeterminizer::from_state(&state, prompt.seat);
                 let step_seed = action_rng.next_u64();
@@ -736,7 +1029,14 @@ pub fn run_single_step_bench(
                     }
                 })?;
                 step += 1;
-                audit_and_observe_events(&state, &mut rec_sink, &mut ai_seats, config.seed, step)?;
+                audit_and_observe_events(
+                    &state,
+                    &mut rec_sink,
+                    &mut ai_seats,
+                    None,
+                    config.seed,
+                    step,
+                )?;
             }
             StepOutcome::Finished(_) => {
                 return Err(SmokeError::BenchSetupFailed {
@@ -748,10 +1048,51 @@ pub fn run_single_step_bench(
     }
 }
 
+fn observe_event_slice(
+    state: &GameState,
+    events: &[GameEvent],
+    ai_seats: &mut [AiSeat; SEAT_COUNT as usize],
+) {
+    if events.is_empty() {
+        return;
+    }
+    for s in 0..SEAT_COUNT {
+        let projected = project_events(state, ViewerScope::Seat(Seat(s)), events);
+        let seat_ai = &mut ai_seats[usize::from(s)];
+        for ev in &projected {
+            seat_ai.observe(ev);
+        }
+    }
+}
+
+fn capture_round2_snapshot(
+    state: &GameState,
+    ai_seats: &[AiSeat; SEAT_COUNT as usize],
+) -> Round2MatchBeliefSample {
+    let true_roles: [Role; SEAT_COUNT as usize] = core::array::from_fn(|s| state.players[s].role);
+    let shadow = ai_seats[Seat::LORD.index()].board_shadow();
+    let alive: [bool; SEAT_COUNT as usize] = core::array::from_fn(|s| shadow.seats()[s].alive);
+    let revealed: [Option<Role>; SEAT_COUNT as usize] =
+        core::array::from_fn(|s| shadow.seats()[s].revealed_role);
+    let seat_public_beliefs: [[f64; ROLE_PERM_COUNT]; SEAT_COUNT as usize] =
+        core::array::from_fn(|s| *ai_seats[s].public_belief());
+    let seat_marginals: [[[f64; 4]; SEAT_COUNT as usize]; SEAT_COUNT as usize] =
+        core::array::from_fn(|s| ai_seats[s].role_marginals(true_roles[s]));
+
+    evaluate_round2_snapshot(&Round2MatchBeliefInput {
+        true_roles,
+        alive,
+        revealed,
+        seat_public_beliefs,
+        seat_marginals,
+    })
+}
+
 fn audit_and_observe_events(
     state: &GameState,
     rec_sink: &mut RecordingSink,
     ai_seats: &mut [AiSeat; SEAT_COUNT as usize],
+    round2_slot: Option<&mut Option<Round2MatchBeliefSample>>,
     seed: u64,
     step: usize,
 ) -> Result<(), SmokeError> {
@@ -762,24 +1103,50 @@ fn audit_and_observe_events(
         error,
     })?;
     if !raw.is_empty() {
-        for s in 0..SEAT_COUNT {
-            let projected = project_events(state, ViewerScope::Seat(Seat(s)), raw);
-            let seat_ai = &mut ai_seats[usize::from(s)];
-            for ev in &projected {
-                seat_ai.observe(ev);
-            }
+        // Split observation cleanly at the first `RoundStarted { round: 3 }` so the Round-2-end
+        // snapshot sees every Round 1-2 event and zero Round 3 events.
+        if let Some(slot) = round2_slot
+            && slot.is_none()
+            && let Some(r3_idx) = raw
+                .iter()
+                .position(|ev| matches!(ev, GameEvent::RoundStarted { round: 3 }))
+        {
+            observe_event_slice(state, &raw[..=r3_idx], ai_seats);
+            *slot = Some(capture_round2_snapshot(state, ai_seats));
+            observe_event_slice(state, &raw[r3_idx + 1..], ai_seats);
+        } else {
+            observe_event_slice(state, raw, ai_seats);
         }
     }
     rec_sink.clear();
     Ok(())
 }
 
-/// Run a deterministic batch of fixed-seed headless self-play smoke matches.
+#[inline]
+const fn seat_won_match(result: MatchResult, role: Role) -> bool {
+    matches!(
+        (result, role),
+        (MatchResult::LordLoyalistWin, Role::Lord | Role::Loyalist)
+            | (MatchResult::RebelWin, Role::Rebel)
+            | (MatchResult::RenegadeWin, Role::Renegade)
+    )
+}
+
+/// Run a deterministic batch of fixed-seed headless self-play smoke / Tier 1 matches.
 ///
 /// Games are executed concurrently across available CPU threads while preserving
 /// exact deterministic seed ordering in `SmokeReport::summaries`. Enforces configured
-/// DoD assertions (`min_general_appearances`, `< max_draw_rate_percent%`, and 100% replay).
+/// DoD assertions (`min_general_appearances`, `< max_draw_rate_percent%`, 100% replay,
+/// and optional M5 Tier 1 ecology & Round-2-end hidden `Role` inference gates).
 pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
+    if let Some(dir) = config.save_draws_dir.as_deref() {
+        std::fs::create_dir_all(dir).map_err(|err| SmokeError::DrawReplayWriteFailed {
+            seed: config.base_seed,
+            path: dir.to_path_buf(),
+            reason: err.to_string(),
+        })?;
+    }
+
     let requested_threads = config.threads.map(|t| t.max(1));
     let workers = if config.games <= 1 {
         1
@@ -806,43 +1173,50 @@ pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
         (0..config.games)
             .map(|i| {
                 let seed = config.base_seed.wrapping_add(i as u64);
-                run_single_game_with_options(
+                run_single_game_detailed(&SingleGameOptions {
                     seed,
-                    config.policy,
-                    config.checkpoint_interval,
-                    config.max_actions_per_game,
-                    config.sims_override,
-                    per_seat_threads,
-                )
+                    policy: config.policy,
+                    checkpoint_interval: config.checkpoint_interval,
+                    max_actions: config.max_actions_per_game,
+                    sims_override: config.sims_override,
+                    worker_threads: per_seat_threads,
+                    weights: config.weights.clone(),
+                    save_draws_dir: config.save_draws_dir.clone(),
+                    turn_limit: config.turn_limit,
+                })
             })
             .collect()
     } else {
         let chunk_size = config.games.div_ceil(workers);
+        let cfg_ref = &config;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for w in 0..workers {
                 let start = w * chunk_size;
-                let end = (start + chunk_size).min(config.games);
+                let end = (start + chunk_size).min(cfg_ref.games);
                 if start >= end {
                     break;
                 }
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::with_capacity(end - start);
                     for i in start..end {
-                        let seed = config.base_seed.wrapping_add(i as u64);
-                        local.push(run_single_game_with_options(
+                        let seed = cfg_ref.base_seed.wrapping_add(i as u64);
+                        local.push(run_single_game_detailed(&SingleGameOptions {
                             seed,
-                            config.policy,
-                            config.checkpoint_interval,
-                            config.max_actions_per_game,
-                            config.sims_override,
-                            per_seat_threads,
-                        ));
+                            policy: cfg_ref.policy,
+                            checkpoint_interval: cfg_ref.checkpoint_interval,
+                            max_actions: cfg_ref.max_actions_per_game,
+                            sims_override: cfg_ref.sims_override,
+                            worker_threads: per_seat_threads,
+                            weights: cfg_ref.weights.clone(),
+                            save_draws_dir: cfg_ref.save_draws_dir.clone(),
+                            turn_limit: cfg_ref.turn_limit,
+                        }));
                     }
                     local
                 }));
             }
-            let mut combined = Vec::with_capacity(config.games);
+            let mut combined = Vec::with_capacity(cfg_ref.games);
             for handle in handles {
                 combined.extend(handle.join().expect("smoke worker thread panicked"));
             }
@@ -859,16 +1233,25 @@ pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
         draws_by_turn_limit: 0,
         replays_verified: 0,
         general_appearances: [0u32; GENERAL_COUNT],
+        general_wins: [0u32; GENERAL_COUNT],
+        round2_belief: None,
+        saved_draw_replays: Vec::new(),
         summaries: Vec::with_capacity(config.games),
     };
+
+    let mut per_match_beliefs = Vec::with_capacity(config.games);
 
     for res in results {
         let summary = res?;
         report.games_run += 1;
         report.total_actions += summary.actions;
         report.replays_verified += 1;
-        for &gen_id in &summary.generals {
-            report.general_appearances[gen_id.index()] += 1;
+        for s in 0..usize::from(SEAT_COUNT) {
+            let gen_idx = summary.generals[s].index();
+            report.general_appearances[gen_idx] += 1;
+            if seat_won_match(summary.result, summary.roles[s]) {
+                report.general_wins[gen_idx] += 1;
+            }
         }
         match summary.result {
             MatchResult::LordLoyalistWin => report.lord_loyalist_wins += 1,
@@ -876,10 +1259,18 @@ pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
             MatchResult::RenegadeWin => report.renegade_wins += 1,
             MatchResult::DrawByTurnLimit => report.draws_by_turn_limit += 1,
         }
+        if let Some(path) = &summary.saved_draw_replay {
+            report.saved_draw_replays.push(path.clone());
+        }
+        per_match_beliefs.push(summary.round2_belief.clone());
         report.summaries.push(summary);
     }
 
-    report.validate_gates(config)?;
+    if config.policy.ai_config().is_some() {
+        report.round2_belief = Some(aggregate_round2_beliefs(&per_match_beliefs));
+    }
+
+    report.validate_gates(&config)?;
     Ok(report)
 }
 
@@ -899,6 +1290,9 @@ mod tests {
             draws_by_turn_limit: draws,
             replays_verified: games,
             general_appearances,
+            general_wins: [0; GENERAL_COUNT],
+            round2_belief: None,
+            saved_draw_replays: Vec::new(),
             summaries: Vec::new(),
         }
     }
@@ -920,13 +1314,13 @@ mod tests {
 
         // 49/1000 = 4.9% (< 5%) and min general appearances == 100 -> PASS
         let ok_report = synthetic_report(1_000, 49, 100);
-        assert!(ok_report.validate_gates(cfg).is_ok());
+        assert!(ok_report.validate_gates(&cfg).is_ok());
         assert_eq!(ok_report.min_general_appearances(), (GeneralId(13), 100));
 
         // 50/1000 = 5.0% (NOT strictly < 5%) -> FAIL
         let high_draw = synthetic_report(1_000, 50, 100);
         assert!(matches!(
-            high_draw.validate_gates(cfg),
+            high_draw.validate_gates(&cfg),
             Err(SmokeError::DrawRateExceeded {
                 draws: 50,
                 games: 1_000,
@@ -937,7 +1331,7 @@ mod tests {
         // GeneralId(13) appearances == 99 (< 100) -> FAIL
         let low_cov = synthetic_report(1_000, 10, 99);
         assert!(matches!(
-            low_cov.validate_gates(cfg),
+            low_cov.validate_gates(&cfg),
             Err(SmokeError::GeneralCoverageBelowFloor {
                 general: GeneralId(13),
                 appearances: 99,
@@ -949,7 +1343,7 @@ mod tests {
         let mut bad_replay = synthetic_report(1_000, 0, 100);
         bad_replay.replays_verified = 999;
         assert!(matches!(
-            bad_replay.validate_gates(cfg),
+            bad_replay.validate_gates(&cfg),
             Err(SmokeError::ReplayCountMismatch {
                 expected: 1_000,
                 actual: 999
@@ -969,8 +1363,9 @@ mod tests {
             max_draw_rate_percent: None,
             sims_override: None,
             threads: None,
+            ..SmokeConfig::default()
         };
-        let r1 = run_smoke_suite(cfg).expect("4-game deterministic smoke suite must pass");
+        let r1 = run_smoke_suite(cfg.clone()).expect("4-game deterministic smoke suite must pass");
         let r2 = run_smoke_suite(cfg).expect("repeat 4-game smoke suite must pass");
         assert_eq!(
             r1, r2,
