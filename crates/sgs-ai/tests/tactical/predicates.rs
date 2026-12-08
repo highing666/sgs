@@ -1,6 +1,8 @@
 use std::fmt;
 
-use sgs_core::{Action, CardKind, EquipSlot, PlayerView, PromptKind, Seat, SkillId, card_def};
+use sgs_core::{
+    Action, CardKind, EquipSlot, PlayerView, PromptKind, Seat, SkillId, Suit, card_def,
+};
 
 /// Semantic matcher for `Action` target seat lists.
 #[derive(Clone, Debug)]
@@ -12,6 +14,8 @@ pub enum TargetMatcher {
     OneOf(Vec<Seat>),
     Contains(Seat),
     NotContaining(Seat),
+    ExactUnorderedPair(Seat, Seat),
+    FirstIs(Seat),
 }
 
 impl TargetMatcher {
@@ -23,6 +27,12 @@ impl TargetMatcher {
             Self::OneOf(seats) => targets.len() == 1 && seats.contains(&targets[0]),
             Self::Contains(seat) => targets.contains(seat),
             Self::NotContaining(seat) => !targets.contains(seat),
+            Self::ExactUnorderedPair(a, b) => {
+                targets.len() == 2
+                    && ((targets[0] == *a && targets[1] == *b)
+                        || (targets[0] == *b && targets[1] == *a))
+            }
+            Self::FirstIs(seat) => targets.first() == Some(seat),
         }
     }
 }
@@ -39,6 +49,8 @@ impl fmt::Display for TargetMatcher {
             }
             Self::Contains(s) => write!(f, "contains(Seat({}))", s.0),
             Self::NotContaining(s) => write!(f, "!contains(Seat({}))", s.0),
+            Self::ExactUnorderedPair(a, b) => write!(f, "{{Seat({}), Seat({})}}", a.0, b.0),
+            Self::FirstIs(s) => write!(f, "first=Seat({})", s.0),
         }
     }
 }
@@ -65,6 +77,12 @@ pub enum ActionPredicate {
         kind: CardKind,
         target: TargetMatcher,
     },
+    UseCardRecast(CardKind),
+    UseCardWithSkill {
+        skill: SkillId,
+        kind: CardKind,
+        target: TargetMatcher,
+    },
     UseAnyDamageCardOn {
         target: TargetMatcher,
     },
@@ -75,6 +93,8 @@ pub enum ActionPredicate {
     },
     TriggerSkill(SkillId),
     SubmitResponseKind(Vec<CardKind>),
+    ConfirmCardSuit(Suit),
+    ConfirmCardLightningHit,
     PickZone(ZoneMatcher),
     DistributeAnyTo(Seat),
     Never,
@@ -96,6 +116,33 @@ impl ActionPredicate {
                     recast: false,
                     ..
                 } => effective_card_kind(cards, *as_card) == Some(*kind) && target.matches(targets),
+                _ => false,
+            },
+            Self::UseCardRecast(kind) => match action {
+                Action::UseCard {
+                    cards,
+                    as_card,
+                    recast: true,
+                    ..
+                } => effective_card_kind(cards, *as_card) == Some(*kind),
+                _ => false,
+            },
+            Self::UseCardWithSkill {
+                skill,
+                kind,
+                target,
+            } => match action {
+                Action::UseCard {
+                    cards,
+                    targets,
+                    as_card,
+                    recast: false,
+                    skill_id,
+                } => {
+                    *skill_id == Some(*skill)
+                        && effective_card_kind(cards, *as_card) == Some(*kind)
+                        && target.matches(targets)
+                }
                 _ => false,
             },
             Self::UseAnyDamageCardOn { target } => match action {
@@ -146,6 +193,21 @@ impl ActionPredicate {
                 }
                 _ => false,
             },
+            Self::ConfirmCardSuit(suit) => match action {
+                Action::ConfirmCards { cards } => {
+                    !cards.is_empty() && cards.iter().all(|&c| card_def(c).suit == *suit)
+                }
+                _ => false,
+            },
+            Self::ConfirmCardLightningHit => match action {
+                Action::ConfirmCards { cards } => {
+                    cards.len() == 1 && {
+                        let d = card_def(cards[0]);
+                        d.suit == Suit::Spade && (2..=9).contains(&d.rank.0)
+                    }
+                }
+                _ => false,
+            },
             Self::PickZone(zone) => match (zone, action) {
                 (
                     ZoneMatcher::Hand,
@@ -193,6 +255,12 @@ impl fmt::Display for ActionPredicate {
             Self::Pass => write!(f, "Pass"),
             Self::EndPlayPhase => write!(f, "EndPlayPhase"),
             Self::UseCardKind { kind, target } => write!(f, "UseCard({kind:?} -> {target})"),
+            Self::UseCardRecast(kind) => write!(f, "UseCardRecast({kind:?})"),
+            Self::UseCardWithSkill {
+                skill,
+                kind,
+                target,
+            } => write!(f, "UseCard({kind:?} via {skill:?} -> {target})"),
             Self::UseAnyDamageCardOn { target } => write!(f, "UseDamageCard(-> {target})"),
             Self::UseAoeCard => write!(f, "UseAoeCard(SavageAssault|ArcheryAttack)"),
             Self::UseActiveSkill { skill, target } => {
@@ -200,6 +268,8 @@ impl fmt::Display for ActionPredicate {
             }
             Self::TriggerSkill(skill) => write!(f, "TriggerSkill({skill:?})"),
             Self::SubmitResponseKind(kinds) => write!(f, "SubmitResponse({kinds:?})"),
+            Self::ConfirmCardSuit(suit) => write!(f, "ConfirmCardSuit({suit:?})"),
+            Self::ConfirmCardLightningHit => write!(f, "ConfirmCardLightningHit(Spade 2..=9)"),
             Self::PickZone(zone) => write!(f, "PickZone({zone:?})"),
             Self::DistributeAnyTo(seat) => write!(f, "DistributeAnyTo(Seat({}))", seat.0),
             Self::Never => write!(f, "Never"),
@@ -279,7 +349,10 @@ pub fn describe_action(action: &Action, view: &PlayerView) -> String {
         Action::ConfirmCards { cards } => {
             let kinds: Vec<String> = cards
                 .iter()
-                .map(|&c| format!("{:?}", card_def(c).kind))
+                .map(|&c| {
+                    let d = card_def(c);
+                    format!("{:?}({:?}{})", d.kind, d.suit, d.rank.0)
+                })
                 .collect();
             format!("ConfirmCards([{}])", kinds.join(", "))
         }

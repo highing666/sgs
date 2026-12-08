@@ -25,13 +25,19 @@ pub enum TacticalCategory {
     LoyalistProtection,
     RebelFocusFire,
     RenegadeControl,
+    NullificationControl,
+    MasochismChainRetrial,
+    SignatureCombos,
 }
 
 impl TacticalCategory {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 6] = [
         Self::LoyalistProtection,
         Self::RebelFocusFire,
         Self::RenegadeControl,
+        Self::NullificationControl,
+        Self::MasochismChainRetrial,
+        Self::SignatureCombos,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -39,6 +45,11 @@ impl TacticalCategory {
             Self::LoyalistProtection => "1. 忠臣保主与协同 (Loyalist Protection & Synergy)",
             Self::RebelFocusFire => "2. 反贼集火/补刀与防误收 (Rebel Focus-Fire & Anti-FF)",
             Self::RenegadeControl => "3. 内奸控场与防 Kingmaking (Renegade Control & Anti-KM)",
+            Self::NullificationControl => "4. 核心【无懈可击】留存与克制 (Nullification Control)",
+            Self::MasochismChainRetrial => {
+                "5. 卖血将控刀/属性 Chained/改判 Retrial 协同 (Masochism/Chain/Retrial)"
+            }
+            Self::SignatureCombos => "6. 32 General 招牌连招与必杀 (32-General Signature Combos)",
         }
     }
 }
@@ -510,6 +521,17 @@ impl SuiteReport {
     }
 
     pub fn assert_gates(&self) {
+        let red_line_forbidden: Vec<(&str, u64)> = self
+            .forbidden_hits
+            .iter()
+            .filter(|h| h.red_line)
+            .map(|h| (h.puzzle_id, h.seed))
+            .collect();
+        assert!(
+            red_line_forbidden.is_empty(),
+            "RED-LINE FORBIDDEN HIT ({} hits): {red_line_forbidden:?}",
+            red_line_forbidden.len()
+        );
         let failed_red_lines: Vec<&str> = self
             .puzzles
             .iter()
@@ -524,11 +546,12 @@ impl SuiteReport {
         );
         assert!(
             self.pass_rate() + 1e-9 >= self.config.min_pass_rate,
-            "Tactical suite pass rate {:.1}% ({}/{}) is below {:.1}% gate",
+            "Tactical suite pass rate {:.1}% ({}/{}) is below {:.1}% gate (forbidden_hits={})",
             self.pass_rate() * 100.0,
             self.total_passed(),
             self.total_puzzles(),
-            self.config.min_pass_rate * 100.0
+            self.config.min_pass_rate * 100.0,
+            self.forbidden_hits.len()
         );
     }
 }
