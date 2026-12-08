@@ -4,7 +4,7 @@ use std::path::Path;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
-use sgs_ai::{AiPreset, AiSeat, SearchBudget};
+use sgs_ai::{AiEngineMode, AiPreset, AiSeat, SearchBudget};
 use sgs_core::{
     GameState, MatchConfig, MatchStatus, RecordingSink, Replay, ReplayRecorder, SEAT_COUNT, Seat,
     SeatDeterminizer, SpecialPileKind, StepOutcome, ViewEvent, ViewerScope, Zone, apply_action,
@@ -24,8 +24,9 @@ fn generate_valid_replay(seed: u64) -> Replay {
     let mut state = GameState::new_match(config, seed);
     let mut recorder = ReplayRecorder::new(config, seed, Some(50));
     let mut sink = RecordingSink::new();
-    let mut ai_seats: [AiSeat; SEAT_COUNT as usize] =
-        core::array::from_fn(|s| AiSeat::new(Seat(s as u8), AiPreset::Fast));
+    let mut ai_seats: [AiSeat; SEAT_COUNT as usize] = core::array::from_fn(|s| {
+        AiSeat::new(Seat(s as u8), AiPreset::Fast).with_engine_mode(AiEngineMode::HeuristicOnly)
+    });
     let budget = SearchBudget::default_for_preset(AiPreset::Fast);
 
     let feed_events = |state: &GameState,

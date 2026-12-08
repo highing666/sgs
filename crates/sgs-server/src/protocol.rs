@@ -67,7 +67,7 @@ impl Default for RoomSettings {
     fn default() -> Self {
         Self {
             ai_preset: AiPreset::Standard,
-            ai_max_think_ms: 2000,
+            ai_max_think_ms: 2500,
             ai_min_step_delay_ms: 500,
             human_turn_timeout_secs: None,
         }
@@ -486,6 +486,24 @@ pub fn render_generals_ts() -> String {
          export type GeneralCode = (typeof GENERAL_CATALOG)[number][\"code\"];\n",
     );
     out
+}
+
+#[cfg(test)]
+mod room_settings_tests {
+    use super::*;
+
+    #[test]
+    fn default_room_settings_match_m4_standard_think_budget() {
+        let defaults = RoomSettings::default();
+        assert_eq!(defaults.ai_preset, AiPreset::Standard);
+        assert_eq!(defaults.ai_max_think_ms, 2500);
+        assert_eq!(
+            u64::from(defaults.ai_max_think_ms),
+            AiPreset::Standard.default_time_cap_ms()
+        );
+        assert_eq!(defaults.ai_min_step_delay_ms, 500);
+        assert_eq!(defaults.human_turn_timeout_secs, None);
+    }
 }
 
 #[cfg(all(test, feature = "ts-rs"))]

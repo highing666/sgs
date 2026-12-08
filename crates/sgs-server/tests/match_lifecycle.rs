@@ -5,7 +5,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use sgs_core::{MatchResult, MatchStatus, Replay};
 use sgs_server::protocol::{
-    ClientMessage, MemberId, RoomControl, RoomPhase, RoomPublicState, ServerMessage,
+    AiPreset, ClientMessage, MemberId, RoomControl, RoomPhase, RoomPublicState, RoomSettings,
+    ServerMessage,
 };
 use sgs_server::{ServerConfig, bind_listener, build_router};
 use tempfile::TempDir;
@@ -96,8 +97,27 @@ async fn ws_full_match_runs_spawn_blocking_ai_persists_replay_before_replay_read
 
     let mut c1 = connect_ws(&url).await;
     let mut c2 = connect_ws(&url).await;
-    let (m1, _) = join_new(&mut c1, "曹操").await;
+    let (m1, initial_room) = join_new(&mut c1, "曹操").await;
+    assert_eq!(initial_room.settings.ai_preset, AiPreset::Standard);
+    assert_eq!(initial_room.settings.ai_max_think_ms, 2500);
     let (m2, _) = join_new(&mut c2, "刘备").await;
+
+    // Configure a fast per-step cap so this full 8-player TCP/WS integration test finishes quickly
+    // under M4 FullSearch even in debug builds.
+    send_msg(
+        &mut c1,
+        &ClientMessage::RoomControl {
+            control: RoomControl::UpdateSettings {
+                settings: RoomSettings {
+                    ai_preset: AiPreset::Fast,
+                    ai_max_think_ms: 100,
+                    ai_min_step_delay_ms: 0,
+                    human_turn_timeout_secs: None,
+                },
+            },
+        },
+    )
+    .await;
 
     send_msg(
         &mut c1,

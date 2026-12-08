@@ -170,7 +170,7 @@ function makeRoom(overrides: Partial<RoomPublicState> = {}): RoomPublicState {
     max_humans: 8,
     settings: {
       ai_preset: "Standard",
-      ai_max_think_ms: 2000,
+      ai_max_think_ms: 2500,
       ai_min_step_delay_ms: 500,
       human_turn_timeout_secs: null,
     },
