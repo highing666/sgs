@@ -219,3 +219,23 @@ pub fn perm_105_log_likelihood_and_brier(
     let brier = (1.0 - 2.0 * p_true + sum_sq).clamp(0.0, 2.0);
     (log_likelihood, brier)
 }
+
+/// Exact one-sided paired McNemar / binomial sign test p-value testing `H1: candidate > baseline`
+/// given discordant pair counts `n10` (only Candidate won) and `n01` (only Baseline won):
+///
+/// `p = P(Binomial(n10 + n01, 0.5) >= n10)` (or `1.0` when `n10 + n01 == 0`).
+pub fn exact_mcnemar_one_sided_p(n10: usize, n01: usize) -> f64 {
+    let discordant = n10.saturating_add(n01);
+    if discordant == 0 {
+        return 1.0;
+    }
+    exact_binomial_upper_tail_p(n10, discordant, 0.5)
+}
+
+/// Exact one-sided paired McNemar regression p-value testing `H1: baseline > candidate`
+/// (i.e. Candidate regressed relative to Baseline):
+///
+/// `p_reg = P(Binomial(n10 + n01, 0.5) >= n01) = exact_mcnemar_one_sided_p(n01, n10)`.
+pub fn exact_mcnemar_regression_p(n10: usize, n01: usize) -> f64 {
+    exact_mcnemar_one_sided_p(n01, n10)
+}

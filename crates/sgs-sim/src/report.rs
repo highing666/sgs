@@ -9,7 +9,7 @@ use crate::belief_eval::{
     BeliefObserverMetrics, M5_BELIEF_ALPHA, M5_MIN_AUROC, MAJORITY_REBEL_BASELINE,
     Round2BeliefReport, UNIFORM_ROLE_BASELINE,
 };
-use crate::{SimPolicy, SmokeReport};
+use crate::{SimPolicy, SingleStepBenchReport, SmokeReport};
 
 /// M5 Tier 1 strict upper bound on `DrawByTurnLimit` percentage (`< 1.0%`).
 pub const M5_MAX_DRAW_RATE_PCT: f64 = 1.0;
@@ -488,5 +488,136 @@ pub(crate) fn format_markdown(
     let _ = writeln!(out);
     out.push_str(&format_general_table(report));
 
+    out
+}
+
+/// Online latency-bridge evaluation verifying whether measured single-step throughput stably
+/// completes at least `min_sims` within the online `budget_ms` wall-clock cap (`ai_max_think_ms`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BenchLatencyBridge {
+    pub budget_ms: u64,
+    pub min_sims: u32,
+    pub projected_sims_in_budget: f64,
+    pub estimated_ms_for_min_sims: f64,
+    pub headroom_ratio: f64,
+    pub passed: bool,
+}
+
+/// Structured JSON report for `sgs-sim bench` (including optional online latency-bridge verdict).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BenchJsonReport {
+    pub seed: u64,
+    pub policy: String,
+    pub turn_count: u16,
+    pub seat: u8,
+    pub root_candidates: usize,
+    pub sims: u32,
+    pub worker_threads: usize,
+    pub elapsed_ms: f64,
+    pub sims_per_sec: f64,
+    pub chosen_action: String,
+    pub latency_bridge: Option<BenchLatencyBridge>,
+}
+
+pub(crate) fn evaluate_bench_latency_bridge(
+    report: &SingleStepBenchReport,
+    budget_ms: u64,
+    min_sims: u32,
+) -> BenchLatencyBridge {
+    let budget_secs = (budget_ms as f64) / 1000.0;
+    let projected_sims_in_budget = report.sims_per_sec * budget_secs;
+    let estimated_ms_for_min_sims = if report.sims_per_sec > 0.0 && report.sims_per_sec.is_finite()
+    {
+        (f64::from(min_sims) / report.sims_per_sec) * 1000.0
+    } else {
+        f64::INFINITY
+    };
+    let headroom_ratio = if min_sims > 0 {
+        projected_sims_in_budget / f64::from(min_sims)
+    } else {
+        f64::INFINITY
+    };
+    let passed = budget_ms > 0
+        && projected_sims_in_budget.is_finite()
+        && projected_sims_in_budget >= f64::from(min_sims);
+    BenchLatencyBridge {
+        budget_ms,
+        min_sims,
+        projected_sims_in_budget,
+        estimated_ms_for_min_sims,
+        headroom_ratio,
+        passed,
+    }
+}
+
+pub(crate) fn build_bench_json_report(
+    report: &SingleStepBenchReport,
+    latency_bridge: Option<BenchLatencyBridge>,
+) -> BenchJsonReport {
+    BenchJsonReport {
+        seed: report.seed,
+        policy: format!("{:?}", report.policy),
+        turn_count: report.turn_count,
+        seat: report.seat.0,
+        root_candidates: report.root_candidates,
+        sims: report.sims,
+        worker_threads: report.worker_threads,
+        elapsed_ms: report.elapsed.as_secs_f64() * 1000.0,
+        sims_per_sec: report.sims_per_sec,
+        chosen_action: format!("{:?}", report.chosen_action),
+        latency_bridge,
+    }
+}
+
+pub(crate) fn format_bench_markdown(
+    report: &SingleStepBenchReport,
+    latency_bridge: Option<&BenchLatencyBridge>,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# SGS Single-Step Search Throughput & Latency-Bridge Report"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "- **Policy**: `{:?}`", report.policy);
+    let _ = writeln!(
+        out,
+        "- **Position**: seed `{}` (turn `{}`, seat `{}`, root candidates `{}`)",
+        report.seed, report.turn_count, report.seat.0, report.root_candidates
+    );
+    let _ = writeln!(
+        out,
+        "- **Measurement**: `{}` simulations on `{}` worker thread(s) in `{:.1} ms` (`{:.1} sims/sec`)",
+        report.sims,
+        report.worker_threads,
+        report.elapsed.as_secs_f64() * 1000.0,
+        report.sims_per_sec
+    );
+    if let Some(b) = latency_bridge {
+        let _ = writeln!(
+            out,
+            "- **Online Latency-Bridge Gate**: {}",
+            if b.passed { "PASS" } else { "FAIL" }
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "| Online Budget | Required Sims | Projected Sims in Budget | Est. Time for Required Sims | Headroom | Status |"
+        );
+        let _ = writeln!(
+            out,
+            "|--------------:|--------------:|-------------------------:|----------------------------:|---------:|:------:|"
+        );
+        let _ = writeln!(
+            out,
+            "| {} ms | {} | {:.1} | {:.1} ms | {:.2}x | {} |",
+            b.budget_ms,
+            b.min_sims,
+            b.projected_sims_in_budget,
+            b.estimated_ms_for_min_sims,
+            b.headroom_ratio,
+            if b.passed { "PASS" } else { "FAIL" }
+        );
+    }
     out
 }

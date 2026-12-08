@@ -1,6 +1,7 @@
 //! Headless self-play simulator, invariant verifier, and Replay round-trip harness for SGS.
 
 mod belief_eval;
+mod matchup;
 mod report;
 mod stats;
 
@@ -25,15 +26,24 @@ pub use belief_eval::{
     Round2MatchBeliefSample, UNIFORM_ROLE_BASELINE, aggregate_round2_beliefs,
     evaluate_round2_snapshot,
 };
+pub use matchup::{
+    DEFAULT_MATCHUP_PAIRS, M5_HOLDOUT_TIER1_SEED_START, M5_HOLDOUT_TIER2_HEURISTIC_SEED_START,
+    M5_HOLDOUT_TIER2_NO_BELIEF_SEED_START, M5_TIER2_REGRESSION_ALPHA, M5_TIER2_VS_HEURISTIC_ALPHA,
+    M5_TIER2_VS_HEURISTIC_MIN_LORD_DELTA, M5_TIER2_VS_HEURISTIC_MIN_POOLED_DELTA,
+    M5_TIER2_VS_HEURISTIC_MIN_REBEL_DELTA, M5_TIER2_VS_HEURISTIC_MIN_RENEGADE_DELTA,
+    M5_TIER2_VS_NO_BELIEF_ALPHA, M5_TIER2_VS_NO_BELIEF_TARGET_ALPHA, MatchupAllocation,
+    MatchupConfig, MatchupJsonReport, MatchupReport, MirrorPairSummary, PairedOutcomeStats,
+    TargetFaction, Tier2GateEvaluation, Tier2GateMode, run_matchup_suite,
+};
 pub use report::{
-    FactionWinRates, GateCheck, GeneralDiagnostic, M5_LORD_TEAM_WIN_RATE_MAX_PCT,
-    M5_LORD_TEAM_WIN_RATE_MIN_PCT, M5_MAX_DRAW_RATE_PCT, M5_REBEL_WIN_RATE_MAX_PCT,
-    M5_REBEL_WIN_RATE_MIN_PCT, M5_RENEGADE_WIN_RATE_MAX_PCT, M5_RENEGADE_WIN_RATE_MIN_PCT,
-    Tier1GateEvaluation, Tier1JsonReport,
+    BenchJsonReport, BenchLatencyBridge, FactionWinRates, GateCheck, GeneralDiagnostic,
+    M5_LORD_TEAM_WIN_RATE_MAX_PCT, M5_LORD_TEAM_WIN_RATE_MIN_PCT, M5_MAX_DRAW_RATE_PCT,
+    M5_REBEL_WIN_RATE_MAX_PCT, M5_REBEL_WIN_RATE_MIN_PCT, M5_RENEGADE_WIN_RATE_MAX_PCT,
+    M5_RENEGADE_WIN_RATE_MIN_PCT, Tier1GateEvaluation, Tier1JsonReport,
 };
 pub use stats::{
-    AurocResult, compute_binary_auroc, exact_binomial_upper_tail_p,
-    perm_105_log_likelihood_and_brier,
+    AurocResult, compute_binary_auroc, exact_binomial_upper_tail_p, exact_mcnemar_one_sided_p,
+    exact_mcnemar_regression_p, perm_105_log_likelihood_and_brier,
 };
 
 /// Default number of games run by the M2 32-general headless deep smoke gate.
@@ -214,6 +224,29 @@ impl Default for SingleGameOptions {
     }
 }
 
+/// Configuration for a single `Seat`'s AI policy, compute budget, and optional `EvalWeights`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatAgentConfig {
+    pub policy: SimPolicy,
+    pub sims_override: Option<u32>,
+    pub weights: Option<EvalWeights>,
+}
+
+/// Full option bundle for running one mixed-seat headless AI match where each of the 8 `Seat`s
+/// may bind an independent AI policy (`Heuristic`, `NoBeliefSearch`, or `Ismcts`), simulation
+/// budget, and `EvalWeights`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MixedGameOptions {
+    pub seed: u64,
+    pub seat_configs: [SeatAgentConfig; SEAT_COUNT as usize],
+    pub checkpoint_interval: Option<u32>,
+    pub max_actions: usize,
+    pub worker_threads: Option<usize>,
+    pub save_draws_dir: Option<PathBuf>,
+    pub draw_replay_tag: Option<String>,
+    pub turn_limit: Option<u16>,
+}
+
 /// Configuration for benchmarking single-step Root-Parallel SO-ISMCTS throughput on a real
 /// mid-game `PlayPhase` decision reached deterministically from `seed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +285,43 @@ pub struct SingleStepBenchReport {
     pub elapsed: Duration,
     pub sims_per_sec: f64,
     pub chosen_action: Action,
+}
+
+impl SingleStepBenchReport {
+    /// Evaluate whether measured throughput stably completes at least `min_sims` within the
+    /// online `budget_ms` wall-clock cap (`ai_max_think_ms`).
+    pub fn evaluate_latency_bridge(&self, budget_ms: u64, min_sims: u32) -> BenchLatencyBridge {
+        report::evaluate_bench_latency_bridge(self, budget_ms, min_sims)
+    }
+
+    /// Enforce the online latency-bridge assertion, returning `Err(SmokeError::BenchLatencyBridgeFailed)`
+    /// if projected simulations within `budget_ms` fall below `min_sims`.
+    pub fn validate_latency_bridge(
+        &self,
+        budget_ms: u64,
+        min_sims: u32,
+    ) -> Result<BenchLatencyBridge, SmokeError> {
+        let bridge = self.evaluate_latency_bridge(budget_ms, min_sims);
+        if !bridge.passed {
+            return Err(SmokeError::BenchLatencyBridgeFailed {
+                budget_ms,
+                min_sims,
+                projected_sims: bridge.projected_sims_in_budget,
+                sims_per_sec: self.sims_per_sec,
+            });
+        }
+        Ok(bridge)
+    }
+
+    /// Build a structured serializable JSON report for this benchmark measurement.
+    pub fn to_json_report(&self, latency_bridge: Option<BenchLatencyBridge>) -> BenchJsonReport {
+        report::build_bench_json_report(self, latency_bridge)
+    }
+
+    /// Render a Markdown report for this benchmark measurement and optional latency-bridge gate.
+    pub fn format_markdown(&self, latency_bridge: Option<&BenchLatencyBridge>) -> String {
+        report::format_bench_markdown(self, latency_bridge)
+    }
 }
 
 /// Summary metrics for one completed and replay-verified match.
@@ -490,6 +560,25 @@ pub enum SmokeError {
     Tier1GateFailed {
         failures: Vec<String>,
     },
+    InvalidMatchupConfig {
+        reason: String,
+    },
+    MirrorDraftMismatch {
+        seed: u64,
+        faction: TargetFaction,
+        game_a_generals: [GeneralId; SEAT_COUNT as usize],
+        game_b_generals: [GeneralId; SEAT_COUNT as usize],
+    },
+    Tier2GateFailed {
+        mode: Tier2GateMode,
+        failures: Vec<String>,
+    },
+    BenchLatencyBridgeFailed {
+        budget_ms: u64,
+        min_sims: u32,
+        projected_sims: f64,
+        sims_per_sec: f64,
+    },
 }
 
 impl fmt::Display for SmokeError {
@@ -607,6 +696,36 @@ impl fmt::Display for SmokeError {
             Self::Tier1GateFailed { failures } => {
                 write!(f, "M5 Tier 1 gate failed: {}", failures.join("; "))
             }
+            Self::InvalidMatchupConfig { reason } => {
+                write!(f, "invalid matchup configuration: {reason}")
+            }
+            Self::MirrorDraftMismatch {
+                seed,
+                faction,
+                game_a_generals,
+                game_b_generals,
+            } => write!(
+                f,
+                "seed={seed} faction={}: mirror draft mismatch (A=[{}] vs B=[{}])",
+                faction.label(),
+                matchup::format_generals_short(game_a_generals),
+                matchup::format_generals_short(game_b_generals),
+            ),
+            Self::Tier2GateFailed { mode, failures } => write!(
+                f,
+                "M5 Tier 2 gate ({}) failed: {}",
+                mode.label(),
+                failures.join("; ")
+            ),
+            Self::BenchLatencyBridgeFailed {
+                budget_ms,
+                min_sims,
+                projected_sims,
+                sims_per_sec,
+            } => write!(
+                f,
+                "online latency-bridge assertion failed: measured {sims_per_sec:.1} sims/sec projects {projected_sims:.1} sims in {budget_ms} ms (required >= {min_sims})"
+            ),
         }
     }
 }
@@ -656,6 +775,243 @@ pub fn run_single_game_with_options(
     })
 }
 
+/// Run a single complete 8-player 32-general Junzheng match where each `Seat` uses its own
+/// independent AI policy (`Heuristic`, `NoBeliefSearch`, or `Ismcts`), simulation budget, and
+/// optional `EvalWeights`.
+///
+/// Preserves strict zero-cheating isolation across mixed seats: each `AiSeat` observes only its
+/// own `ViewerScope::Seat(seat)` emit-time `ViewEvent`s, `PlayerView`, and opaque
+/// `SeatDeterminizer`, while enforcing per-step invariants, `verify_zero_leakage_with_events`,
+/// `validate_action`, and 100% bit-exact JSON `Replay` round-trip verification.
+pub fn run_mixed_game_detailed(options: &MixedGameOptions) -> Result<GameSummary, SmokeError> {
+    let mut seat_ai_cfgs: [(AiPreset, AiEngineMode, u32); SEAT_COUNT as usize] =
+        [(AiPreset::Standard, AiEngineMode::FullSearch, 0); SEAT_COUNT as usize];
+    for s in 0..usize::from(SEAT_COUNT) {
+        let Some((preset, engine_mode)) = options.seat_configs[s].policy.ai_config() else {
+            return Err(SmokeError::InvalidMatchupConfig {
+                reason: format!(
+                    "seat {s} uses {:?}; mixed-seat AI matches require Heuristic, NoBeliefSearch, or Ismcts",
+                    options.seat_configs[s].policy
+                ),
+            });
+        };
+        let sims = options.seat_configs[s]
+            .sims_override
+            .unwrap_or_else(|| preset.default_simulations());
+        seat_ai_cfgs[s] = (preset, engine_mode, sims);
+    }
+
+    let seed = options.seed;
+    let turn_limit = options.turn_limit.unwrap_or(TURN_LIMIT);
+    if turn_limit == 0 {
+        return Err(SmokeError::InvalidTurnLimit { turn_limit });
+    }
+    let config = MatchConfig {
+        seat_count: SEAT_COUNT,
+        turn_limit,
+    };
+    let mut state = GameState::new_match(config, seed);
+    if state.general_skills_enabled_mask != 0xFF {
+        return Err(SmokeError::GeneralSkillsDisabled {
+            seed,
+            mask: state.general_skills_enabled_mask,
+        });
+    }
+    state
+        .verify_invariants()
+        .map_err(|error| SmokeError::InvariantViolation {
+            seed,
+            step: 0,
+            error,
+        })?;
+    verify_zero_leakage(&state).map_err(|error| SmokeError::LeakageViolation {
+        seed,
+        step: 0,
+        error,
+    })?;
+
+    let mut recorder = ReplayRecorder::new(config, seed, options.checkpoint_interval);
+    let mut action_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x9E37_79B9_7F4A_7C15);
+    let mut rec_sink = RecordingSink::new();
+    let mut ai_seats: [AiSeat; SEAT_COUNT as usize] = core::array::from_fn(|s| {
+        let (preset, engine_mode, _) = seat_ai_cfgs[s];
+        let seat_ai = match options.seat_configs[s].weights.as_ref() {
+            Some(w) => AiSeat::with_weights(Seat(s as u8), preset, w.clone()),
+            None => AiSeat::new(Seat(s as u8), preset),
+        };
+        seat_ai
+            .with_engine_mode(engine_mode)
+            .with_worker_threads(options.worker_threads)
+    });
+    let mut round2_belief: Option<Round2MatchBeliefSample> = None;
+    let mut step = 0usize;
+
+    let result = loop {
+        match step_until_decision(&mut state, &mut rec_sink) {
+            StepOutcome::NeedDecision(prompt) => {
+                if step >= options.max_actions {
+                    return Err(SmokeError::ActionLimitExceeded {
+                        seed,
+                        max_actions: options.max_actions,
+                    });
+                }
+
+                state
+                    .verify_invariants()
+                    .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
+                audit_and_observe_events(
+                    &state,
+                    &mut rec_sink,
+                    &mut ai_seats,
+                    Some(&mut round2_belief),
+                    seed,
+                    step,
+                )?;
+
+                let seat_idx = prompt.seat.index();
+                let view = project_view(&state, ViewerScope::Seat(prompt.seat));
+                let determinizer = SeatDeterminizer::from_state(&state, prompt.seat);
+                let sims = seat_ai_cfgs[seat_idx].2;
+                let budget = SearchBudget::FixedSimulations(sims);
+                let step_seed = action_rng.next_u64();
+                let action =
+                    ai_seats[seat_idx].decide(&view, Some(determinizer), budget, step_seed);
+
+                validate_action(&state, &prompt, &action).map_err(|error| {
+                    SmokeError::ValidationRejected {
+                        seed,
+                        step,
+                        action: Box::new(action.clone()),
+                        error,
+                    }
+                })?;
+
+                apply_action(&mut state, action.clone(), &mut rec_sink).map_err(|error| {
+                    SmokeError::ActionRejected {
+                        seed,
+                        step,
+                        action: Box::new(action.clone()),
+                        error,
+                    }
+                })?;
+
+                step += 1;
+                state
+                    .verify_invariants()
+                    .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
+                audit_and_observe_events(
+                    &state,
+                    &mut rec_sink,
+                    &mut ai_seats,
+                    Some(&mut round2_belief),
+                    seed,
+                    step,
+                )?;
+                recorder.record_action(&prompt, &action, &state);
+            }
+            StepOutcome::Finished(result) => {
+                state
+                    .verify_invariants()
+                    .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
+                audit_and_observe_events(
+                    &state,
+                    &mut rec_sink,
+                    &mut ai_seats,
+                    Some(&mut round2_belief),
+                    seed,
+                    step,
+                )?;
+                break result;
+            }
+        }
+    };
+
+    finalize_game_summary(
+        &state,
+        recorder,
+        seed,
+        step,
+        result,
+        round2_belief,
+        options
+            .save_draws_dir
+            .as_deref()
+            .map(|dir| (dir, options.draw_replay_tag.as_deref())),
+    )
+}
+
+fn finalize_game_summary(
+    state: &GameState,
+    recorder: ReplayRecorder,
+    seed: u64,
+    step: usize,
+    result: MatchResult,
+    round2_belief: Option<Round2MatchBeliefSample>,
+    draw_save: Option<(&Path, Option<&str>)>,
+) -> Result<GameSummary, SmokeError> {
+    let final_state_hash = state.state_hash();
+    let turns = state.turn_count;
+    let generals = core::array::from_fn(|s| state.players[s].general);
+    let roles = core::array::from_fn(|s| state.players[s].role);
+    let replay = recorder.finish(state, result);
+
+    let json = replay
+        .to_json()
+        .map_err(|error| SmokeError::ReplaySerializeFailed { seed, error })?;
+    let replay_bytes = json.len();
+    let decoded = Replay::from_json(&json)
+        .map_err(|error| SmokeError::ReplayDeserializeFailed { seed, error })?;
+    let trace = decoded
+        .verify_and_replay()
+        .map_err(|error| SmokeError::ReplayVerifyFailed { seed, error })?;
+
+    if trace.final_state_hash != final_state_hash {
+        return Err(SmokeError::ReplayHashMismatch {
+            seed,
+            expected: final_state_hash,
+            actual: trace.final_state_hash,
+        });
+    }
+
+    let saved_draw_replay = if result == MatchResult::DrawByTurnLimit {
+        if let Some((dir, draw_replay_tag)) = draw_save {
+            std::fs::create_dir_all(dir).map_err(|err| SmokeError::DrawReplayWriteFailed {
+                seed,
+                path: dir.to_path_buf(),
+                reason: err.to_string(),
+            })?;
+            let filename = match draw_replay_tag {
+                Some(tag) if !tag.is_empty() => format!("draw_seed_{seed}_{tag}.json"),
+                _ => format!("draw_seed_{seed}.json"),
+            };
+            let path = dir.join(filename);
+            std::fs::write(&path, &json).map_err(|err| SmokeError::DrawReplayWriteFailed {
+                seed,
+                path: path.clone(),
+                reason: err.to_string(),
+            })?;
+            Some(path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(GameSummary {
+        seed,
+        result,
+        turns,
+        actions: step,
+        final_state_hash,
+        replay_bytes,
+        generals,
+        roles,
+        round2_belief,
+        saved_draw_replay,
+    })
+}
+
 /// Run a single complete 8-player 32-general Junzheng match with full M5 options (runtime
 /// `EvalWeights` override, Round-2-end belief snapshot capture, and optional `DrawByTurnLimit`
 /// `Replay` JSON archival).
@@ -676,6 +1032,24 @@ pub fn run_single_game_with_options(
 /// Upon completion, serializes the recorded `Replay` to JSON, deserializes it back, and runs
 /// `Replay::verify_and_replay()` to confirm bit-exact `state_hash` and checkpoint reproduction.
 pub fn run_single_game_detailed(options: &SingleGameOptions) -> Result<GameSummary, SmokeError> {
+    if options.policy.ai_config().is_some() {
+        let seat_cfg = SeatAgentConfig {
+            policy: options.policy,
+            sims_override: options.sims_override,
+            weights: options.weights.clone(),
+        };
+        return run_mixed_game_detailed(&MixedGameOptions {
+            seed: options.seed,
+            seat_configs: core::array::from_fn(|_| seat_cfg.clone()),
+            checkpoint_interval: options.checkpoint_interval,
+            max_actions: options.max_actions,
+            worker_threads: options.worker_threads,
+            save_draws_dir: options.save_draws_dir.clone(),
+            draw_replay_tag: None,
+            turn_limit: options.turn_limit,
+        });
+    }
+
     let seed = options.seed;
     let turn_limit = options.turn_limit.unwrap_or(TURN_LIMIT);
     if turn_limit == 0 {
@@ -708,200 +1082,92 @@ pub fn run_single_game_detailed(options: &SingleGameOptions) -> Result<GameSumma
     let mut recorder = ReplayRecorder::new(config, seed, options.checkpoint_interval);
     let mut action_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x9E37_79B9_7F4A_7C15);
     let mut noop_sink = NoopSink;
-    let mut rec_sink = RecordingSink::new();
-    let ai_cfg = options.policy.ai_config();
-    let mut ai_seats: Option<[AiSeat; SEAT_COUNT as usize]> =
-        ai_cfg.map(|(preset, engine_mode)| {
-            core::array::from_fn(|s| {
-                let seat_ai = match options.weights.as_ref() {
-                    Some(w) => AiSeat::with_weights(Seat(s as u8), preset, w.clone()),
-                    None => AiSeat::new(Seat(s as u8), preset),
-                };
-                seat_ai
-                    .with_engine_mode(engine_mode)
-                    .with_worker_threads(options.worker_threads)
-            })
-        });
-    let mut round2_belief: Option<Round2MatchBeliefSample> = None;
     let mut legal = Vec::with_capacity(64);
     let mut step = 0usize;
 
-    let result =
-        loop {
-            let outcome = if ai_cfg.is_some() {
-                step_until_decision(&mut state, &mut rec_sink)
-            } else {
-                step_until_decision(&mut state, &mut noop_sink)
-            };
-            match outcome {
-                StepOutcome::NeedDecision(prompt) => {
-                    if step >= options.max_actions {
-                        return Err(SmokeError::ActionLimitExceeded {
-                            seed,
-                            max_actions: options.max_actions,
-                        });
-                    }
+    let result = loop {
+        match step_until_decision(&mut state, &mut noop_sink) {
+            StepOutcome::NeedDecision(prompt) => {
+                if step >= options.max_actions {
+                    return Err(SmokeError::ActionLimitExceeded {
+                        seed,
+                        max_actions: options.max_actions,
+                    });
+                }
 
-                    // Verify invariants & zero-leakage while the active Prompt is live.
-                    state
-                        .verify_invariants()
-                        .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
-                    if let Some(seats) = ai_seats.as_mut() {
-                        audit_and_observe_events(
-                            &state,
-                            &mut rec_sink,
-                            seats,
-                            Some(&mut round2_belief),
-                            seed,
-                            step,
-                        )?;
-                    } else {
-                        verify_zero_leakage(&state)
-                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
-                    }
+                // Verify invariants & zero-leakage while the active Prompt is live.
+                state
+                    .verify_invariants()
+                    .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
+                verify_zero_leakage(&state).map_err(|error| SmokeError::LeakageViolation {
+                    seed,
+                    step,
+                    error,
+                })?;
 
-                    let action = if let Some((preset, _)) = ai_cfg {
-                        let view = project_view(&state, ViewerScope::Seat(prompt.seat));
-                        let determinizer = SeatDeterminizer::from_state(&state, prompt.seat);
-                        let sims = options
-                            .sims_override
-                            .unwrap_or_else(|| preset.default_simulations());
-                        let budget = SearchBudget::FixedSimulations(sims);
-                        let step_seed = action_rng.next_u64();
-                        ai_seats.as_mut().expect("ai_seats initialized")[prompt.seat.index()]
-                            .decide(&view, Some(determinizer), budget, step_seed)
-                    } else {
-                        legal_actions(&state, &prompt, &mut legal);
-                        if legal.is_empty() {
-                            return Err(SmokeError::EmptyLegalActions {
-                                seed,
-                                step,
-                                prompt: Box::new(prompt),
-                            });
-                        }
-                        let idx = (action_rng.next_u64() as usize) % legal.len();
-                        legal[idx].clone()
-                    };
+                legal_actions(&state, &prompt, &mut legal);
+                if legal.is_empty() {
+                    return Err(SmokeError::EmptyLegalActions {
+                        seed,
+                        step,
+                        prompt: Box::new(prompt),
+                    });
+                }
+                let idx = (action_rng.next_u64() as usize) % legal.len();
+                let action = legal[idx].clone();
 
-                    validate_action(&state, &prompt, &action).map_err(|error| {
-                        SmokeError::ValidationRejected {
-                            seed,
-                            step,
-                            action: Box::new(action.clone()),
-                            error,
-                        }
-                    })?;
-
-                    let apply_res = if ai_cfg.is_some() {
-                        apply_action(&mut state, action.clone(), &mut rec_sink)
-                    } else {
-                        apply_action(&mut state, action.clone(), &mut noop_sink)
-                    };
-                    apply_res.map_err(|error| SmokeError::ActionRejected {
+                validate_action(&state, &prompt, &action).map_err(|error| {
+                    SmokeError::ValidationRejected {
                         seed,
                         step,
                         action: Box::new(action.clone()),
                         error,
-                    })?;
+                    }
+                })?;
 
-                    step += 1;
-                    state
-                        .verify_invariants()
-                        .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
-                    if let Some(seats) = ai_seats.as_mut() {
-                        audit_and_observe_events(
-                            &state,
-                            &mut rec_sink,
-                            seats,
-                            Some(&mut round2_belief),
-                            seed,
-                            step,
-                        )?;
-                    } else {
-                        verify_zero_leakage(&state)
-                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
+                apply_action(&mut state, action.clone(), &mut noop_sink).map_err(|error| {
+                    SmokeError::ActionRejected {
+                        seed,
+                        step,
+                        action: Box::new(action.clone()),
+                        error,
                     }
-                    recorder.record_action(&prompt, &action, &state);
-                }
-                StepOutcome::Finished(result) => {
-                    state
-                        .verify_invariants()
-                        .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
-                    if let Some(seats) = ai_seats.as_mut() {
-                        audit_and_observe_events(
-                            &state,
-                            &mut rec_sink,
-                            seats,
-                            Some(&mut round2_belief),
-                            seed,
-                            step,
-                        )?;
-                    } else {
-                        verify_zero_leakage(&state)
-                            .map_err(|error| SmokeError::LeakageViolation { seed, step, error })?;
-                    }
-                    break result;
-                }
+                })?;
+
+                step += 1;
+                state
+                    .verify_invariants()
+                    .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
+                verify_zero_leakage(&state).map_err(|error| SmokeError::LeakageViolation {
+                    seed,
+                    step,
+                    error,
+                })?;
+                recorder.record_action(&prompt, &action, &state);
             }
-        };
-
-    let final_state_hash = state.state_hash();
-    let turns = state.turn_count;
-    let generals = core::array::from_fn(|s| state.players[s].general);
-    let roles = core::array::from_fn(|s| state.players[s].role);
-    let replay = recorder.finish(&state, result);
-
-    let json = replay
-        .to_json()
-        .map_err(|error| SmokeError::ReplaySerializeFailed { seed, error })?;
-    let replay_bytes = json.len();
-    let decoded = Replay::from_json(&json)
-        .map_err(|error| SmokeError::ReplayDeserializeFailed { seed, error })?;
-    let trace = decoded
-        .verify_and_replay()
-        .map_err(|error| SmokeError::ReplayVerifyFailed { seed, error })?;
-
-    if trace.final_state_hash != final_state_hash {
-        return Err(SmokeError::ReplayHashMismatch {
-            seed,
-            expected: final_state_hash,
-            actual: trace.final_state_hash,
-        });
-    }
-
-    let saved_draw_replay = if result == MatchResult::DrawByTurnLimit {
-        if let Some(dir) = options.save_draws_dir.as_deref() {
-            std::fs::create_dir_all(dir).map_err(|err| SmokeError::DrawReplayWriteFailed {
-                seed,
-                path: dir.to_path_buf(),
-                reason: err.to_string(),
-            })?;
-            let path = dir.join(format!("draw_seed_{seed}.json"));
-            std::fs::write(&path, &json).map_err(|err| SmokeError::DrawReplayWriteFailed {
-                seed,
-                path: path.clone(),
-                reason: err.to_string(),
-            })?;
-            Some(path)
-        } else {
-            None
+            StepOutcome::Finished(result) => {
+                state
+                    .verify_invariants()
+                    .map_err(|error| SmokeError::InvariantViolation { seed, step, error })?;
+                verify_zero_leakage(&state).map_err(|error| SmokeError::LeakageViolation {
+                    seed,
+                    step,
+                    error,
+                })?;
+                break result;
+            }
         }
-    } else {
-        None
     };
 
-    Ok(GameSummary {
+    finalize_game_summary(
+        &state,
+        recorder,
         seed,
+        step,
         result,
-        turns,
-        actions: step,
-        final_state_hash,
-        replay_bytes,
-        generals,
-        roles,
-        round2_belief,
-        saved_draw_replay,
-    })
+        None,
+        options.save_draws_dir.as_deref().map(|dir| (dir, None)),
+    )
 }
 
 /// Deterministically advance an 8-player match via `HeuristicOnly` until a rich mid-game
