@@ -36,6 +36,8 @@ pub struct ServerConfig {
     pub fixed_seed: Option<u64>,
     /// Optional override for AI minimum step pacing delay in milliseconds (e.g. `Some(0)` in tests/E2E).
     pub ai_min_step_delay_override_ms: Option<u32>,
+    /// Optional override for AI maximum think cap in milliseconds (e.g. `Some(10)` in fast debug E2E).
+    pub ai_max_think_override_ms: Option<u32>,
     /// Optional sub-second human turn timeout override for fast automated tests.
     pub human_turn_timeout_override: Option<Duration>,
     /// Bounded LRU capacity for cached decoded replays (defaults to 8).
@@ -50,6 +52,7 @@ impl Default for ServerConfig {
             admin_passcode: None,
             fixed_seed: None,
             ai_min_step_delay_override_ms: None,
+            ai_max_think_override_ms: None,
             human_turn_timeout_override: None,
             replay_cache_capacity: DEFAULT_REPLAY_CACHE_CAPACITY,
         }
@@ -69,11 +72,14 @@ pub fn build_router(config: ServerConfig) -> Router {
         .unwrap_or_else(generate_admin_passcode);
     let replays = ReplayStore::new(config.replays_dir.clone(), config.replay_cache_capacity);
     let hub = RoomHub::new(
-        passcode,
         config.replays_dir,
-        config.fixed_seed,
-        config.ai_min_step_delay_override_ms,
-        config.human_turn_timeout_override,
+        crate::room_core::RoomCoreConfig {
+            admin_passcode: passcode,
+            fixed_seed: config.fixed_seed,
+            ai_min_step_delay_override_ms: config.ai_min_step_delay_override_ms,
+            ai_max_think_override_ms: config.ai_max_think_override_ms,
+            human_turn_timeout_override: config.human_turn_timeout_override,
+        },
     );
     let state = AppState {
         web_dir: config.web_dir,

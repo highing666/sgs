@@ -33,6 +33,10 @@ struct Cli {
     /// Optional override for AI minimum step pacing delay in milliseconds (testing/E2E).
     #[arg(long)]
     ai_min_step_delay_ms: Option<u32>,
+
+    /// Optional override for AI maximum think budget in milliseconds (testing/E2E).
+    #[arg(long)]
+    ai_max_think_ms: Option<u32>,
 }
 
 #[tokio::main]
@@ -74,6 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         admin_passcode: Some(admin_passcode),
         fixed_seed: cli.fixed_seed,
         ai_min_step_delay_override_ms: cli.ai_min_step_delay_ms,
+        ai_max_think_override_ms: cli.ai_max_think_ms,
         ..Default::default()
     });
 

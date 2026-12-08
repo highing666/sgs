@@ -173,6 +173,7 @@ test.describe("M3-3 Full Match Lifecycle, Parallel Draft, Reconnect, Governance 
     server = await startSgsServer({
       fixedSeed: 20260707,
       aiMinStepDelayMs: 0,
+      aiMaxThinkMs: 10,
     });
   });
 

@@ -377,6 +377,7 @@ pub enum RespondReason {
     Dying,
     Hujia,
     Jijiang,
+    Songwei,
 }
 
 /// `Virtual Card` conversion skill available inside `PromptKind::RespondCard`.

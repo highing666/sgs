@@ -1220,6 +1220,8 @@ fn t3_16_seat_determinizer_is_copy_send_sync_redacted_and_preserves_view_and_inv
  {
     fn assert_copy_send_sync<T: Copy + Send + Sync>() {}
     assert_copy_send_sync::<sgs_core::SeatDeterminizer>();
+    assert_copy_send_sync::<sgs_core::SimWorld>();
+    assert_copy_send_sync::<sgs_core::SimPlayerView>();
 
     let mut runner = ScenarioBuilder::new(2216)
         .seat_role(Seat(0), Role::Lord)
@@ -1296,9 +1298,24 @@ fn t3_16_seat_determinizer_is_copy_send_sync_redacted_and_preserves_view_and_inv
             );
         }
 
-        let sampled = det.sample(sampled_roles, &HandNegEvidence::default(), &mut rng);
+        let mut sampled: sgs_core::SimWorld =
+            det.sample(sampled_roles, &HandNegEvidence::default(), &mut rng);
+
+        // Redacted Debug on SimWorld MUST NEVER expose underlying truth/raw internals.
+        let world_debug = format!("{sampled:?}");
+        assert!(
+            world_debug.contains("SimWorld"),
+            "Debug should identify SimWorld: {world_debug}"
+        );
+        for forbidden in ["zones", "players", "draw_pile", "rng", "stack", "seed"] {
+            assert!(
+                !world_debug.contains(forbidden),
+                "SimWorld Debug leaked internal field `{forbidden}`: {world_debug}"
+            );
+        }
+
         assert_eq!(
-            project_view(&sampled, ViewerScope::Seat(viewer)),
+            sampled.project_view(ViewerScope::Seat(viewer)),
             project_view(&truth, ViewerScope::Seat(viewer)),
             "PlayerView diverged after SeatDeterminizer::sample for {viewer:?}"
         );
@@ -1307,10 +1324,48 @@ fn t3_16_seat_determinizer_is_copy_send_sync_redacted_and_preserves_view_and_inv
             "invariants violated for {viewer:?}"
         );
         assert!(
-            verify_zero_leakage(&sampled).is_ok(),
+            sampled.verify_zero_leakage().is_ok(),
             "zero-leakage violated for {viewer:?}"
         );
-        assert_ne!(sampled.rng, truth.rng);
-        assert_ne!(sampled.zones.draw_pile(), truth.zones.draw_pile());
+        assert_ne!(sampled.state_hash(), truth.state_hash());
+
+        // Read-only SimWorld accessors match sampled world state.
+        assert_eq!(sampled.status(), truth.status);
+        assert_eq!(sampled.result(), truth.result);
+        assert_eq!(sampled.round(), truth.round);
+        assert_eq!(sampled.turn_count(), truth.turn_count);
+        assert_eq!(sampled.active_turn_seat(), truth.active_turn_seat);
+        assert_eq!(sampled.active_phase(), truth.active_phase);
+        assert_eq!(sampled.alive_count(), 7);
+        assert_eq!(sampled.draw_pile_len(), truth.zones.draw_pile().len());
+        assert_eq!(sampled.discard_pile_len(), truth.zones.discard_pile().len());
+
+        let lord_view: sgs_core::SimPlayerView = sampled.player(Seat(0));
+        assert_eq!(lord_view.seat, Seat(0));
+        assert_eq!(lord_view.role, Role::Lord);
+        assert!(lord_view.alive);
+        assert_eq!(
+            sampled.equip(Seat(0), sgs_core::EquipSlot::Armor),
+            truth.zones.equip(Seat(0), sgs_core::EquipSlot::Armor)
+        );
+        assert_eq!(sampled.judge_zone(Seat(2)).len(), 1);
+        assert_eq!(sampled.distance(Seat(0), Seat(1)), Some(1));
+        assert_eq!(sampled.attack_range(Seat(0)), 1);
+        assert!(sampled.in_attack_range(Seat(0), Seat(1)));
+        assert_eq!(sampled.player(Seat(3)).role, Role::Rebel);
+        assert!(!sampled.player(Seat(3)).alive);
+
+        // Validate and step a legal action through SimWorld's NoopSink rollout seam.
+        let prompt = sampled.current_prompt().expect("active PlayPhase prompt");
+        assert!(
+            sampled
+                .validate_action(&prompt, &Action::EndPlayPhase)
+                .is_ok()
+        );
+        sampled
+            .apply_action(Action::EndPlayPhase)
+            .expect("EndPlayPhase applies cleanly on SimWorld");
+        let _ = sampled.step_until_decision();
+        assert!(sampled.verify_invariants().is_ok());
     }
 }

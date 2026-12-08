@@ -12,6 +12,7 @@ test.describe("M3-5 Replay Player Full-Stack E2E", () => {
     server = await startSgsServer({
       fixedSeed: 20260711,
       aiMinStepDelayMs: 0,
+      aiMaxThinkMs: 10,
     });
   });
 

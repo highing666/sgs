@@ -469,9 +469,11 @@ pub(crate) fn step_death<S: EventSink>(state: &mut GameState, sink: &mut S) {
             p.chained = false;
             p.turned_over = false;
             p.drunk = false;
+            let role = p.role;
             sink.emit(GameEvent::PlayerDied {
                 seat: dead_seat,
                 killer,
+                role,
             });
 
             // Strict win check BEFORE any death hooks, discards, or rewards/penalties!

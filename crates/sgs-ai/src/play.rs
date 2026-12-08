@@ -6,8 +6,10 @@ use sgs_core::{
     RangeBypassRule, SEAT_COUNT, Seat, SkillId, Suit, UsableSkillHint, card_def,
 };
 
-use crate::candidates::trim_top_k_candidates;
-use crate::eval::{EvalContext, equip_quality, seat_has_active_skill, seat_view};
+use crate::candidates::{
+    CandidateBreadth, canonicalize_cards, generate_spear_color_pairs, trim_top_k_candidates,
+};
+use crate::eval::{EvalContext, equip_cards, equip_quality, seat_has_active_skill, seat_view};
 
 /// Push a deduplicated candidate `Action` into `out`.
 #[inline]
@@ -23,21 +25,22 @@ pub(crate) fn generate_play_phase_candidates(
     view: &PlayerView,
     playable_cards: &[PlayableCardHint],
     usable_skills: &[UsableSkillHint],
-    max_candidates: usize,
+    breadth: CandidateBreadth,
 ) -> Vec<Action> {
     let Some(me) = ctx.me() else {
         return vec![Action::EndPlayPhase];
     };
+    let max_candidates = breadth.max_candidates();
     let mut out = Vec::with_capacity(playable_cards.len() + usable_skills.len() + 2);
 
     // 1. Physical playable cards (guaranteed legal by server `PlayableCardHint`).
     for hint in playable_cards {
-        collect_card_candidates(ctx, view, me, hint, &mut out);
+        collect_card_candidates(ctx, view, me, hint, breadth, &mut out);
     }
 
     // 2. Active & conversion skills from server `UsableSkillHint`.
     for skill in usable_skills {
-        collect_skill_candidates(ctx, view, skill, &mut out);
+        collect_skill_candidates(ctx, view, skill, breadth, &mut out);
     }
 
     // Always include `EndPlayPhase` so `PolicyPrior` can choose to stop playing.
@@ -53,6 +56,7 @@ fn collect_card_candidates(
     view: &PlayerView,
     me: Seat,
     hint: &PlayableCardHint,
+    breadth: CandidateBreadth,
     out: &mut Vec<Action>,
 ) {
     let def = card_def(hint.card_id);
@@ -207,32 +211,20 @@ fn collect_card_candidates(
             }
         }
         CardKind::IronChain => {
-            let chain_candidates = rank_iron_chain_targets(ctx, view, &hint.valid_targets);
-            let max_t = usize::from(hint.max_targets);
-            if ctx.has_elemental_damage() && chain_candidates.len() >= 2 && max_t >= 2 {
-                push_unique(
-                    out,
-                    Action::UseCard {
-                        cards: vec![hint.card_id],
-                        targets: vec![chain_candidates[0].1, chain_candidates[1].1],
-                        as_card: None,
-                        recast: false,
-                        skill_id: None,
-                    },
-                );
-            }
-            if hint.can_recast {
-                push_unique(
-                    out,
-                    Action::UseCard {
-                        cards: vec![hint.card_id],
-                        targets: Vec::new(),
-                        as_card: None,
-                        recast: true,
-                        skill_id: None,
-                    },
-                );
-            }
+            collect_iron_chain_candidates(
+                ctx,
+                view,
+                IronChainParams {
+                    card_id: hint.card_id,
+                    valid_targets: &hint.valid_targets,
+                    max_targets: usize::from(hint.max_targets),
+                    can_recast: hint.can_recast,
+                    as_card: None,
+                    skill_id: None,
+                    breadth,
+                },
+                out,
+            );
         }
         CardKind::Collateral => {
             if let Some((_, armed, victim)) = best_collateral_pair(ctx, &hint.secondary_targets) {
@@ -268,6 +260,7 @@ fn collect_skill_candidates(
     ctx: &EvalContext,
     view: &PlayerView,
     skill: &UsableSkillHint,
+    breadth: CandidateBreadth,
     out: &mut Vec<Action>,
 ) {
     let Some(me) = ctx.me() else {
@@ -277,39 +270,7 @@ fn collect_skill_candidates(
 
     match skill.skill_id {
         SkillId::Zhiheng => {
-            let ranked: Vec<(i32, CardView)> = ctx
-                .sorted_hand_asc()
-                .iter()
-                .copied()
-                .filter(|&(_, c)| skill.eligible_cards.contains(&c.id))
-                .collect();
-            let low: Vec<CardId> = ranked
-                .iter()
-                .filter(|&&(v, _)| v < 68)
-                .map(|&(_, c)| c.id)
-                .collect();
-            let chosen = if !low.is_empty() {
-                low
-            } else if ranked.len() <= 2 && !ranked.is_empty() {
-                if ranked.iter().all(|&(_, c)| c.kind != CardKind::Peach) {
-                    ranked.iter().map(|&(_, c)| c.id).collect()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-            if !chosen.is_empty() {
-                push_unique(
-                    out,
-                    Action::UseActiveSkill {
-                        skill_id: SkillId::Zhiheng,
-                        cards: chosen,
-                        targets: Vec::new(),
-                        option: None,
-                    },
-                );
-            }
+            collect_zhiheng_candidates(ctx, view, my_sv, skill, breadth, out);
         }
         SkillId::Kurou => {
             let ranked = ctx.rank_eligible_cards(view, &skill.eligible_cards, 25);
@@ -346,65 +307,10 @@ fn collect_skill_candidates(
             }
         }
         SkillId::Jieyin => {
-            let ranked = ctx.rank_eligible_cards(view, &skill.eligible_cards, 25);
-            if ranked.len() >= 2 {
-                let target = skill
-                    .valid_targets
-                    .iter()
-                    .copied()
-                    .filter(|&s| ctx.hostility(s) <= 0 || my_sv.hp < my_sv.max_hp)
-                    .min_by_key(|&s| (ctx.hostility(s), seat_view(view, s).hp));
-                if let Some(t) = target {
-                    push_unique(
-                        out,
-                        Action::UseActiveSkill {
-                            skill_id: SkillId::Jieyin,
-                            cards: vec![ranked[0].1.id, ranked[1].1.id],
-                            targets: vec![t],
-                            option: None,
-                        },
-                    );
-                }
-            }
+            collect_jieyin_candidates(ctx, view, my_sv, skill, breadth, out);
         }
         SkillId::Lijian => {
-            let ranked = ctx.rank_eligible_cards(view, &skill.eligible_cards, 25);
-            if let Some(&(_, cost)) = ranked.first() {
-                let slot2 = if skill.secondary_valid_targets.is_empty() {
-                    &skill.valid_targets
-                } else {
-                    &skill.secondary_valid_targets
-                };
-                let mut best_pair: Option<(i32, Seat, Seat)> = None;
-                for &t1 in &skill.valid_targets {
-                    let h1 = ctx.hostility(t1);
-                    for &t2 in slot2 {
-                        if t1 == t2 {
-                            continue;
-                        }
-                        let h2 = ctx.hostility(t2);
-                        if h1 > 0 && h2 > -20 {
-                            let sc = h1 * 2 + h2;
-                            if best_pair.is_none_or(|b| sc > b.0) {
-                                best_pair = Some((sc, t1, t2));
-                            }
-                        }
-                    }
-                }
-                if let Some((sc, t1, t2)) = best_pair
-                    && sc > 40
-                {
-                    push_unique(
-                        out,
-                        Action::UseActiveSkill {
-                            skill_id: SkillId::Lijian,
-                            cards: vec![cost.id],
-                            targets: vec![t1, t2],
-                            option: None,
-                        },
-                    );
-                }
-            }
+            collect_lijian_candidates(ctx, view, my_sv, skill, breadth, out);
         }
         SkillId::Fanjian => {
             let ranked = ctx.rank_eligible_cards(view, &skill.eligible_cards, 25);
@@ -465,74 +371,10 @@ fn collect_skill_candidates(
             }
         }
         SkillId::Dimeng => {
-            let pool = ctx.rank_eligible_cards(view, &skill.eligible_cards, 15);
-            let mut best_swap: Option<(i32, Seat, Seat, usize)> = None;
-            let targets = &skill.valid_targets;
-            for i in 0..targets.len() {
-                for j in (i + 1)..targets.len() {
-                    let a = targets[i];
-                    let b = targets[j];
-                    let ha = usize::from(seat_view(view, a).hand_count);
-                    let hb = usize::from(seat_view(view, b).hand_count);
-                    if ha + hb == 0 {
-                        continue;
-                    }
-                    let diff = ha.abs_diff(hb);
-                    if diff > pool.len() || diff > 3 {
-                        continue;
-                    }
-                    let host_a = ctx.hostility(a);
-                    let host_b = ctx.hostility(b);
-                    let net_gain = if ha > hb && host_a > 20 && host_b <= -20 {
-                        (ha - hb) as i32 * 25 - (diff as i32) * 14
-                    } else if hb > ha && host_b > 20 && host_a <= -20 {
-                        (hb - ha) as i32 * 25 - (diff as i32) * 14
-                    } else {
-                        0
-                    };
-                    if net_gain > 10 && best_swap.is_none_or(|cur| net_gain > cur.0) {
-                        best_swap = Some((net_gain, a, b, diff));
-                    }
-                }
-            }
-            if let Some((_, a, b, diff)) = best_swap {
-                let discard_cards: Vec<CardId> =
-                    pool.iter().take(diff).map(|&(_, c)| c.id).collect();
-                push_unique(
-                    out,
-                    Action::UseActiveSkill {
-                        skill_id: SkillId::Dimeng,
-                        cards: discard_cards,
-                        targets: vec![a, b],
-                        option: None,
-                    },
-                );
-            }
+            collect_dimeng_candidates(ctx, view, my_sv, skill, breadth, out);
         }
         SkillId::Rende => {
-            let ranked = ctx.rank_eligible_cards(view, &skill.eligible_cards, 25);
-            if ranked.len() >= 2 {
-                let target = skill
-                    .valid_targets
-                    .iter()
-                    .copied()
-                    .filter(|&s| ctx.hostility(s) <= 0 || my_sv.hp <= 1)
-                    .min_by_key(|&s| (ctx.hostility(s), seat_view(view, s).hand_count));
-                if let Some(t) = target {
-                    let give_count = (ranked.len() - 1).max(2).min(ranked.len());
-                    let cards: Vec<CardId> =
-                        ranked.iter().take(give_count).map(|&(_, c)| c.id).collect();
-                    push_unique(
-                        out,
-                        Action::UseActiveSkill {
-                            skill_id: SkillId::Rende,
-                            cards,
-                            targets: vec![t],
-                            option: None,
-                        },
-                    );
-                }
-            }
+            collect_rende_candidates(ctx, view, my_sv, skill, breadth, out);
         }
         SkillId::Jijiang => {
             let targets = effective_skill_targets(skill, &[]);
@@ -664,52 +506,7 @@ fn collect_skill_candidates(
             }
         }
         SkillId::Spear => {
-            let low: Vec<(i32, CardView)> = ctx
-                .rank_eligible_cards(view, &skill.eligible_cards, 30)
-                .into_iter()
-                .filter(|&(_, c)| !matches!(c.kind, CardKind::Peach | CardKind::Nullification))
-                .collect();
-            if low.len() >= 2 {
-                let mut pair_candidates: Vec<(CardView, CardView, i32)> =
-                    vec![(low[0].1, low[1].1, low[0].0 + low[1].0)];
-                if skill.range_bypass == RangeBypassRule::AllCardsRed {
-                    let reds: Vec<(i32, CardView)> = low
-                        .iter()
-                        .copied()
-                        .filter(|&(_, c)| c.color == CardColor::Red)
-                        .collect();
-                    if reds.len() >= 2 {
-                        pair_candidates.push((reds[0].1, reds[1].1, reds[0].0 + reds[1].0));
-                    }
-                }
-                for (c0, c1, cost_sum) in pair_candidates {
-                    let targets = effective_skill_targets(skill, &[c0.id, c1.id]);
-                    let vcolor = match (c0.color, c1.color) {
-                        (CardColor::Red, CardColor::Red) => CardColor::Red,
-                        (CardColor::Black, CardColor::Black) => CardColor::Black,
-                        _ => CardColor::Colorless,
-                    };
-                    let worth_spending = cost_sum < 95
-                        || view.my_hand.len() > usize::from(my_sv.max_hand_size).max(1);
-                    if worth_spending
-                        && let Some(target) = best_hostile_in(ctx, &targets, |s| {
-                            slash_target_score(ctx, view, me, CardKind::Slash, vcolor, s) > 0
-                        })
-                    {
-                        push_unique(
-                            out,
-                            Action::UseCard {
-                                cards: vec![c0.id, c1.id],
-                                targets: vec![target],
-                                as_card: skill.output_kind,
-                                recast: false,
-                                skill_id: Some(SkillId::Spear),
-                            },
-                        );
-                        break;
-                    }
-                }
-            }
+            collect_spear_candidates(ctx, view, me, my_sv, skill, breadth, out);
         }
         SkillId::Qixi => {
             let ranked = ctx.rank_eligible_cards(view, &skill.eligible_cards, 20);
@@ -754,46 +551,29 @@ fn collect_skill_candidates(
         }
         SkillId::Lianhuan => {
             let clubs = ctx.rank_eligible_cards(view, &skill.eligible_cards, 25);
-            if let Some(&(val, card)) = clubs.first() {
-                let chain_candidates = rank_iron_chain_targets(ctx, view, &skill.valid_targets);
-                let max_t = usize::from(skill.max_targets);
-                if val < 72
-                    && ctx.has_elemental_damage()
-                    && chain_candidates.len() >= 2
-                    && max_t >= 2
+            if let Some(&(_, card)) = clubs.first() {
+                collect_iron_chain_candidates(
+                    ctx,
+                    view,
+                    IronChainParams {
+                        card_id: card.id,
+                        valid_targets: &skill.valid_targets,
+                        max_targets: usize::from(skill.max_targets),
+                        can_recast: skill.can_recast,
+                        as_card: skill.output_kind,
+                        skill_id: Some(SkillId::Lianhuan),
+                        breadth,
+                    },
+                    out,
+                );
+                if !breadth.is_tree()
+                    && skill.can_recast
+                    && let Some(&(_, card2)) = clubs.get(1)
                 {
                     push_unique(
                         out,
                         Action::UseCard {
-                            cards: vec![card.id],
-                            targets: vec![chain_candidates[0].1, chain_candidates[1].1],
-                            as_card: skill.output_kind,
-                            recast: false,
-                            skill_id: Some(SkillId::Lianhuan),
-                        },
-                    );
-                } else if val < 72
-                    && max_t >= 1
-                    && let Some(&(_, ally)) = chain_candidates
-                        .iter()
-                        .find(|&&(_, s)| seat_view(view, s).chained && ctx.hostility(s) <= -40)
-                {
-                    push_unique(
-                        out,
-                        Action::UseCard {
-                            cards: vec![card.id],
-                            targets: vec![ally],
-                            as_card: skill.output_kind,
-                            recast: false,
-                            skill_id: Some(SkillId::Lianhuan),
-                        },
-                    );
-                }
-                if skill.can_recast && val < 60 {
-                    push_unique(
-                        out,
-                        Action::UseCard {
-                            cards: vec![card.id],
+                            cards: vec![card2.id],
                             targets: Vec::new(),
                             as_card: skill.output_kind,
                             recast: true,
@@ -804,36 +584,7 @@ fn collect_skill_candidates(
             }
         }
         SkillId::Luanji => {
-            let mut by_suit: [Vec<(i32, CardView)>; 4] = Default::default();
-            for (v, c) in ctx.rank_eligible_cards(view, &skill.eligible_cards, 25) {
-                if c.kind == CardKind::Peach {
-                    continue;
-                }
-                by_suit[c.suit as usize].push((v, c));
-            }
-            for bucket in &mut by_suit {
-                if bucket.len() < 2 {
-                    continue;
-                }
-                bucket.sort_by_key(|&(v, c)| (v, c.id.0));
-                if bucket[0].0 + bucket[1].0 > 130 {
-                    continue;
-                }
-                let color = bucket[0].1.color;
-                if luanji_net_score(ctx, view, me, color) > 25 {
-                    push_unique(
-                        out,
-                        Action::UseCard {
-                            cards: vec![bucket[0].1.id, bucket[1].1.id],
-                            targets: Vec::new(),
-                            as_card: skill.output_kind,
-                            recast: false,
-                            skill_id: Some(SkillId::Luanji),
-                        },
-                    );
-                    break;
-                }
-            }
+            collect_luanji_candidates(ctx, view, me, skill, breadth, out);
         }
         _ => {}
     }
@@ -1015,18 +766,7 @@ pub(crate) fn score_play_phase_action(
                     60 + (sc / 6).min(32)
                 }
                 CardKind::IronChain => {
-                    if *recast {
-                        68
-                    } else if ctx.has_elemental_damage() && targets.len() >= 2 {
-                        72
-                    } else if targets
-                        .iter()
-                        .any(|&t| seat_view(view, t).chained && ctx.hostility(t) <= -40)
-                    {
-                        70
-                    } else {
-                        -10
-                    }
+                    score_iron_chain_action(ctx, view, targets, *recast, 0, false)
                 }
                 CardKind::Collateral => {
                     if targets.len() < 2 {
@@ -1057,35 +797,27 @@ pub(crate) fn score_play_phase_action(
         } => match skill_id {
             SkillId::Wusheng => 50,
             SkillId::Longdan => 48,
-            SkillId::Spear => 44,
+            SkillId::Spear => score_spear_action(ctx, view, me, my_sv, cards, targets),
             SkillId::Qixi => 66,
             SkillId::Huoji => 58,
             SkillId::Lianhuan => {
-                if *recast {
-                    64
-                } else if targets.len() >= 2 && ctx.has_elemental_damage() {
-                    70
-                } else if targets
-                    .iter()
-                    .any(|&t| seat_view(view, t).chained && ctx.hostility(t) <= -40)
-                {
-                    69
-                } else if !cards.is_empty() {
-                    -10
+                if let Some(&cid) = cards.first() {
+                    let cost = ctx.card_id_keep_value(cid);
+                    score_iron_chain_action(ctx, view, targets, *recast, cost, true)
                 } else {
                     -50
                 }
             }
-            SkillId::Luanji => 62,
+            SkillId::Luanji => score_luanji_action(ctx, view, me, cards),
             _ => -10,
         },
         Action::UseActiveSkill {
             skill_id,
+            cards,
             targets,
             option,
-            ..
         } => match skill_id {
-            SkillId::Zhiheng => 86,
+            SkillId::Zhiheng => score_zhiheng_action(ctx, view, my_sv, cards),
             SkillId::Kurou => {
                 let safe_hp = my_sv.hp >= 3
                     || (my_sv.hp == 2
@@ -1094,17 +826,8 @@ pub(crate) fn score_play_phase_action(
                 if safe_hp { 88 } else { -20 }
             }
             SkillId::Qingnang => 95,
-            SkillId::Jieyin => {
-                if targets
-                    .first()
-                    .is_some_and(|&t| ctx.hostility(t) <= -20 || my_sv.hp <= 2)
-                {
-                    84
-                } else {
-                    -10
-                }
-            }
-            SkillId::Lijian => 80,
+            SkillId::Jieyin => score_jieyin_action(ctx, view, my_sv, cards, targets),
+            SkillId::Lijian => score_lijian_action(ctx, view, my_sv, cards, targets),
             SkillId::Fanjian => 72,
             SkillId::Yijue => 76,
             SkillId::Quhu => {
@@ -1121,14 +844,8 @@ pub(crate) fn score_play_phase_action(
                     -10
                 }
             }
-            SkillId::Dimeng => 85,
-            SkillId::Rende => {
-                if my_sv.hp < my_sv.max_hp {
-                    24
-                } else {
-                    -10
-                }
-            }
+            SkillId::Dimeng => score_dimeng_action(ctx, view, my_sv, cards, targets),
+            SkillId::Rende => score_rende_action(ctx, view, my_sv, cards, targets),
             SkillId::Jijiang => 52,
             SkillId::Guose => match option {
                 Some(1) => 84,
@@ -1368,30 +1085,6 @@ fn fire_attack_target_score(
     sc
 }
 
-fn rank_iron_chain_targets(
-    ctx: &EvalContext,
-    view: &PlayerView,
-    valid_targets: &[Seat],
-) -> Vec<(i32, Seat)> {
-    let mut chain_candidates: Vec<(i32, Seat)> = valid_targets
-        .iter()
-        .copied()
-        .filter_map(|t| {
-            let tv = seat_view(view, t);
-            let h = ctx.hostility(t);
-            if !tv.chained && h >= 40 && ctx.has_elemental_damage() {
-                Some((h, t))
-            } else if tv.chained && h <= -40 {
-                Some((-h + 20, t))
-            } else {
-                None
-            }
-        })
-        .collect();
-    chain_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
-    chain_candidates
-}
-
 fn best_collateral_pair(
     ctx: &EvalContext,
     secondary_targets: &[sgs_core::CollateralTargetHint],
@@ -1473,4 +1166,1272 @@ fn luanji_net_score(ctx: &EvalContext, view: &PlayerView, me: Seat, color: CardC
         net += if h > 0 { h / 4 } else { h / 3 };
     }
     net
+}
+
+/// Effective discard cost of a card in `Hand` or `Equipment Zone`, accounting for wounded
+/// `SilverLion` heal bonus and `Xiaoji` equipment draw synergy.
+fn effective_discard_cost(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    card: CardView,
+) -> i32 {
+    if view.my_hand.iter().any(|hc| hc.id == card.id) {
+        ctx.card_keep_value(card)
+    } else {
+        let mut cost = equip_quality(card.kind) + 18;
+        if card.kind == CardKind::SilverLion && my_sv.hp < my_sv.max_hp {
+            cost -= 85;
+        } else if seat_has_active_skill(my_sv, SkillId::Xiaoji) {
+            cost -= 50;
+        }
+        cost
+    }
+}
+
+/// Core Window 1: 界孙权【制衡】 depth-aware Top-K anchor generator.
+fn collect_zhiheng_candidates(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    skill: &UsableSkillHint,
+    breadth: CandidateBreadth,
+    out: &mut Vec<Action>,
+) {
+    let min_c = usize::from(skill.min_cards.max(1));
+    let max_c = usize::from(skill.max_cards).min(skill.eligible_cards.len());
+    if max_c < min_c {
+        return;
+    }
+
+    let cap = breadth.window_cap(14);
+    let hand_ranked: Vec<(i32, CardView)> = ctx
+        .sorted_hand_asc()
+        .iter()
+        .copied()
+        .filter(|&(_, c)| skill.eligible_cards.contains(&c.id))
+        .collect();
+    let mut equip_ranked: Vec<(i32, CardView)> = equip_cards(my_sv)
+        .into_iter()
+        .map(|(_, c)| c)
+        .filter(|c| skill.eligible_cards.contains(&c.id))
+        .map(|c| (effective_discard_cost(ctx, view, my_sv, c), c))
+        .collect();
+    equip_ranked.sort_by_key(|&(v, c)| (v, c.id.0));
+
+    let mut local: Vec<Action> = Vec::new();
+    let push_zhiheng = |local: &mut Vec<Action>, raw: Vec<CardId>| {
+        let cards = canonicalize_cards(raw);
+        if cards.len() >= min_c && cards.len() <= max_c {
+            push_unique(
+                local,
+                Action::UseActiveSkill {
+                    skill_id: SkillId::Zhiheng,
+                    cards,
+                    targets: Vec::new(),
+                    option: None,
+                },
+            );
+        }
+    };
+
+    // 1. Graduated weakest 1..=m discard tiers from hand (also includes full-hand swap for +1 draw).
+    for k in 1..=hand_ranked.len() {
+        push_zhiheng(
+            &mut local,
+            hand_ranked.iter().take(k).map(|&(_, c)| c.id).collect(),
+        );
+    }
+
+    // 2. Keep core (`Peach` / `Nullification`) and swap rest of hand.
+    let non_core_hand: Vec<CardId> = hand_ranked
+        .iter()
+        .filter(|&&(_, c)| !matches!(c.kind, CardKind::Peach | CardKind::Nullification))
+        .map(|&(_, c)| c.id)
+        .collect();
+    push_zhiheng(&mut local, non_core_hand.clone());
+
+    // 3. Keep core (`Peach` / `Nullification` / `Jink`) and swap rest of hand.
+    let non_def_hand: Vec<CardId> = hand_ranked
+        .iter()
+        .filter(|&&(_, c)| {
+            !matches!(
+                c.kind,
+                CardKind::Peach | CardKind::Nullification | CardKind::Jink
+            )
+        })
+        .map(|&(_, c)| c.id)
+        .collect();
+    push_zhiheng(&mut local, non_def_hand.clone());
+
+    // 4. Empty-hand full swap + replaceable equips (e.g. wounded SilverLion, cheap weapon/horse).
+    let all_hand_ids: Vec<CardId> = hand_ranked.iter().map(|&(_, c)| c.id).collect();
+    if !equip_ranked.is_empty() {
+        // Wounded SilverLion or cheapest equip alone
+        push_zhiheng(&mut local, vec![equip_ranked[0].1.id]);
+
+        // Keep core hand + cheapest equip
+        if !non_core_hand.is_empty() {
+            let mut combo = non_core_hand.clone();
+            combo.push(equip_ranked[0].1.id);
+            push_zhiheng(&mut local, combo);
+        }
+        if !non_def_hand.is_empty() {
+            let mut combo = non_def_hand.clone();
+            combo.push(equip_ranked[0].1.id);
+            push_zhiheng(&mut local, combo);
+        }
+
+        // Full hand (+1 draw!) + cheapest equip
+        if !all_hand_ids.is_empty() {
+            let mut combo = all_hand_ids.clone();
+            combo.push(equip_ranked[0].1.id);
+            push_zhiheng(&mut local, combo);
+        }
+
+        // Weakest hand cards + all replaceable equips (cost <= 62)
+        let cheap_equips: Vec<CardId> = equip_ranked
+            .iter()
+            .filter(|&&(v, _)| v <= 62)
+            .map(|&(_, c)| c.id)
+            .collect();
+        if !cheap_equips.is_empty() {
+            let mut combo = non_core_hand.clone();
+            combo.extend_from_slice(&cheap_equips);
+            push_zhiheng(&mut local, combo);
+
+            if !all_hand_ids.is_empty() {
+                let mut full_plus = all_hand_ids.clone();
+                full_plus.extend_from_slice(&cheap_equips);
+                push_zhiheng(&mut local, full_plus);
+            }
+        }
+
+        // Full swap: all eligible hand + all eligible equips
+        let mut all_eligible = all_hand_ids.clone();
+        all_eligible.extend(equip_ranked.iter().map(|&(_, c)| c.id));
+        push_zhiheng(&mut local, all_eligible);
+    }
+
+    // 5. Boundary swap variations on hand tiers to ensure rich diversity up to `cap`.
+    if hand_ranked.len() >= 3 && local.len() < cap {
+        for pivot in 1..hand_ranked.len().saturating_sub(1) {
+            let mut variant: Vec<CardId> =
+                hand_ranked.iter().take(pivot).map(|&(_, c)| c.id).collect();
+            variant.push(hand_ranked[pivot + 1].1.id);
+            push_zhiheng(&mut local, variant);
+            if local.len() >= cap + 4 {
+                break;
+            }
+        }
+    }
+
+    let trimmed = trim_top_k_candidates(local, cap, None, |a| match a {
+        Action::UseActiveSkill { cards, .. } => score_zhiheng_action(ctx, view, my_sv, cards),
+        _ => -500,
+    });
+    for act in trimmed {
+        push_unique(out, act);
+    }
+}
+
+fn score_zhiheng_action(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    cards: &[CardId],
+) -> i32 {
+    if cards.is_empty() {
+        return -50;
+    }
+    let mut total_cost = 0i32;
+    let mut discarded_hand = 0usize;
+    for &id in cards {
+        let c = CardView::from_card_id(id);
+        if view.my_hand.iter().any(|hc| hc.id == id) {
+            discarded_hand += 1;
+        }
+        total_cost += effective_discard_cost(ctx, view, my_sv, c);
+    }
+    let empty_hand_bonus = !view.my_hand.is_empty() && discarded_hand == view.my_hand.len();
+    let expected_draw = cards.len() as i32 + i32::from(empty_hand_bonus);
+    let expected_gain = expected_draw * 60 + if empty_hand_bonus { 18 } else { 0 };
+    let net = expected_gain - total_cost;
+    if net >= -10 {
+        (78 + net / 4).clamp(40, 118)
+    } else {
+        (net / 3).max(-60)
+    }
+}
+
+/// Core Window 4: 界刘备【仁德】 depth-aware Top-12 anchor generator.
+fn collect_rende_candidates(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    skill: &UsableSkillHint,
+    breadth: CandidateBreadth,
+    out: &mut Vec<Action>,
+) {
+    let min_c = usize::from(skill.min_cards.max(1));
+    let max_c = usize::from(skill.max_cards).min(skill.eligible_cards.len());
+    if max_c < min_c || skill.valid_targets.is_empty() {
+        return;
+    }
+
+    let cap = breadth.window_cap(12);
+    let ranked = ctx.rank_eligible_cards(view, &skill.eligible_cards, 25);
+    if ranked.len() < min_c {
+        return;
+    }
+
+    // Select top 2-3 high-confidence allies (preferring lowest hostility, burst/low-hand allies).
+    let mut candidate_targets: Vec<Seat> = skill.valid_targets.clone();
+    candidate_targets.sort_by_key(|&s| {
+        let sv = seat_view(view, s);
+        let burst_bonus: i32 = if seat_has_active_skill(sv, SkillId::Paoxiao)
+            || seat_has_active_skill(sv, SkillId::Wushuang)
+            || seat_has_active_skill(sv, SkillId::Jizhi)
+            || seat_has_active_skill(sv, SkillId::Zhiheng)
+        {
+            -8
+        } else {
+            0
+        };
+        (ctx.hostility(s) + burst_bonus, sv.hand_count, sv.hp, s.0)
+    });
+    let target_limit = if breadth.is_tree() { 2 } else { 3 };
+    let selected_targets: Vec<Seat> = candidate_targets.into_iter().take(target_limit).collect();
+
+    let overflow = ranked
+        .len()
+        .saturating_sub(usize::from(my_sv.max_hand_size));
+    let non_core: Vec<CardId> = ranked
+        .iter()
+        .filter(|&&(_, c)| {
+            !matches!(
+                c.kind,
+                CardKind::Peach | CardKind::Nullification | CardKind::Jink
+            )
+        })
+        .map(|&(_, c)| c.id)
+        .collect();
+    let all_ids: Vec<CardId> = ranked.iter().map(|&(_, c)| c.id).collect();
+
+    let mut local: Vec<Action> = Vec::new();
+    let push_rende = |local: &mut Vec<Action>, raw: Vec<CardId>, target: Seat| {
+        let cards = canonicalize_cards(raw);
+        if cards.len() >= min_c && cards.len() <= max_c {
+            push_unique(
+                local,
+                Action::UseActiveSkill {
+                    skill_id: SkillId::Rende,
+                    cards,
+                    targets: vec![target],
+                    option: None,
+                },
+            );
+        }
+    };
+
+    for (t_idx, &target) in selected_targets.iter().enumerate() {
+        let tv = seat_view(view, target);
+
+        // 1. Exact 2 low-keep cards -> triggers Virtual Card basic use cleanly.
+        if ranked.len() >= 2 {
+            push_rende(&mut local, vec![ranked[0].1.id, ranked[1].1.id], target);
+        }
+
+        // 2. Synergy 2-card gift (e.g. Slash to burst ally, Jink to Leiji ally, Peach to 1-HP ally).
+        let synergy_card = if seat_has_active_skill(tv, SkillId::Paoxiao)
+            || seat_has_active_skill(tv, SkillId::Wushuang)
+        {
+            ranked
+                .iter()
+                .find(|&&(_, c)| c.kind.is_slash())
+                .map(|&(_, c)| c.id)
+        } else if seat_has_active_skill(tv, SkillId::Leiji) {
+            ranked
+                .iter()
+                .find(|&&(_, c)| c.kind == CardKind::Jink)
+                .map(|&(_, c)| c.id)
+        } else if tv.hp <= 1 && ctx.hostility(target) <= -30 {
+            ranked
+                .iter()
+                .find(|&&(_, c)| c.kind == CardKind::Peach)
+                .map(|&(_, c)| c.id)
+        } else {
+            None
+        };
+        if let Some(syn_id) = synergy_card {
+            push_rende(&mut local, vec![syn_id], target);
+            if let Some(&(_, other)) = ranked.iter().find(|&&(_, c)| c.id != syn_id) {
+                push_rende(&mut local, vec![syn_id, other.id], target);
+            }
+        }
+
+        // 3. Single-card low-keep gift (allows 1+1 split across 2 allies or incremental Rende).
+        push_rende(&mut local, vec![ranked[0].1.id], target);
+
+        // 4. Overflow hand gift (shedding cards above max_hand_size).
+        if overflow >= 1 && overflow <= ranked.len() {
+            push_rende(
+                &mut local,
+                ranked.iter().take(overflow).map(|&(_, c)| c.id).collect(),
+                target,
+            );
+            let overflow_trigger = overflow.max(2).min(ranked.len());
+            push_rende(
+                &mut local,
+                ranked
+                    .iter()
+                    .take(overflow_trigger)
+                    .map(|&(_, c)| c.id)
+                    .collect(),
+                target,
+            );
+        }
+
+        // 5. Defensive keep-core gift (keep Peach/Nullification/Jink, give rest).
+        if !non_core.is_empty() {
+            push_rende(&mut local, non_core.clone(), target);
+        }
+
+        // 6. Full-hand distribution (especially for primary ally or when emptying hand).
+        if t_idx == 0 || ctx.hostility(target) <= -30 {
+            push_rende(&mut local, all_ids.clone(), target);
+        }
+
+        // 7. Alternative 2-card pair `(0, 2)` for primary ally.
+        if t_idx == 0 && ranked.len() >= 3 {
+            push_rende(&mut local, vec![ranked[0].1.id, ranked[2].1.id], target);
+        }
+    }
+
+    let trimmed = trim_top_k_candidates(local, cap, None, |a| match a {
+        Action::UseActiveSkill { cards, targets, .. } => {
+            score_rende_action(ctx, view, my_sv, cards, targets)
+        }
+        _ => -500,
+    });
+    for act in trimmed {
+        push_unique(out, act);
+    }
+}
+
+fn score_rende_action(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    cards: &[CardId],
+    targets: &[Seat],
+) -> i32 {
+    let Some(&target) = targets.first() else {
+        return -50;
+    };
+    if cards.is_empty() {
+        return -50;
+    }
+    let h = ctx.hostility(target);
+    let cost_sum: i32 = cards.iter().map(|&id| ctx.card_id_keep_value(id)).sum();
+    let avg_cost = cost_sum / (cards.len() as i32);
+    let triggers_virtual = cards.len() >= 2;
+    let wounded = my_sv.hp < my_sv.max_hp;
+    let overflow = view
+        .my_hand
+        .len()
+        .saturating_sub(usize::from(my_sv.max_hand_size));
+    let overflow_relief = cards.len().min(overflow) as i32 * 18;
+    let virtual_bonus = if triggers_virtual {
+        if wounded { 42 } else { 22 }
+    } else {
+        0
+    };
+
+    if h <= -30 {
+        let ally_bonus = (-h) / 3;
+        let full_hand_penalty = if cards.len() == view.my_hand.len() && my_sv.hp <= 2 {
+            28
+        } else {
+            0
+        };
+        (24 + ally_bonus + virtual_bonus + overflow_relief - avg_cost / 2 - full_hand_penalty)
+            .clamp(-40, 88)
+    } else if h <= 0 {
+        if wounded && triggers_virtual && avg_cost < 68 {
+            (22 + overflow_relief / 2 - avg_cost / 3).clamp(-30, 50)
+        } else {
+            (-12 - avg_cost / 4 + overflow_relief / 3).min(-2)
+        }
+    } else if my_sv.hp <= 1 && triggers_virtual && avg_cost < 65 {
+        16 - h / 5
+    } else {
+        -45 - h / 3 - avg_cost / 4
+    }
+}
+
+/// Core Window 5a: 鲁肃【缔盟】 depth-aware Top-K anchor generator (top 4-6 pairs x minimal-loss bundles).
+fn collect_dimeng_candidates(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    skill: &UsableSkillHint,
+    breadth: CandidateBreadth,
+    out: &mut Vec<Action>,
+) {
+    let cap = breadth.window_cap(12);
+    let mut pool: Vec<(i32, CardView, bool)> = Vec::with_capacity(skill.eligible_cards.len());
+    let equips = equip_cards(my_sv);
+    for &id in &skill.eligible_cards {
+        if let Some(&hc) = view.my_hand.iter().find(|c| c.id == id) {
+            pool.push((effective_discard_cost(ctx, view, my_sv, hc), hc, true));
+        } else if let Some(&(_, eq)) = equips.iter().find(|(_, c)| c.id == id) {
+            pool.push((effective_discard_cost(ctx, view, my_sv, eq), eq, false));
+        }
+    }
+    pool.sort_by_key(|&(v, c, _)| (v, c.id.0));
+
+    let hand_pool: Vec<(i32, CardView)> = pool
+        .iter()
+        .filter(|&&(_, _, is_hand)| is_hand)
+        .map(|&(v, c, _)| (v, c))
+        .collect();
+    let equip_pool: Vec<(i32, CardView)> = pool
+        .iter()
+        .filter(|&&(_, _, is_hand)| !is_hand)
+        .map(|&(v, c, _)| (v, c))
+        .collect();
+
+    let targets = &skill.valid_targets;
+    let mut ranked_pairs: Vec<(i32, Seat, Seat, usize)> = Vec::new();
+    for i in 0..targets.len() {
+        for j in (i + 1)..targets.len() {
+            let (a, b) = if targets[i].0 < targets[j].0 {
+                (targets[i], targets[j])
+            } else {
+                (targets[j], targets[i])
+            };
+            let ha = usize::from(seat_view(view, a).hand_count);
+            let hb = usize::from(seat_view(view, b).hand_count);
+            if ha + hb == 0 {
+                continue;
+            }
+            let diff = ha.abs_diff(hb);
+            if diff > pool.len() {
+                continue;
+            }
+            let min_cost: i32 = pool.iter().take(diff).map(|&(v, _, _)| v).sum();
+            let sc = dimeng_pair_score(ctx, view, a, b, min_cost);
+            ranked_pairs.push((sc, a, b, diff));
+        }
+    }
+    ranked_pairs.sort_by(|x, y| {
+        y.0.cmp(&x.0)
+            .then_with(|| x.1.0.cmp(&y.1.0))
+            .then_with(|| x.2.0.cmp(&y.2.0))
+    });
+
+    let pair_limit = if breadth.is_tree() { 2 } else { 6 };
+    let mut local: Vec<Action> = Vec::new();
+    let push_dimeng = |local: &mut Vec<Action>, raw: Vec<CardId>, a: Seat, b: Seat| {
+        let cards = canonicalize_cards(raw);
+        let pair = if a.0 < b.0 { vec![a, b] } else { vec![b, a] };
+        push_unique(
+            local,
+            Action::UseActiveSkill {
+                skill_id: SkillId::Dimeng,
+                cards,
+                targets: pair,
+                option: None,
+            },
+        );
+    };
+
+    for (pair_idx, &(sc, a, b, diff)) in ranked_pairs.iter().take(pair_limit).enumerate() {
+        // Keep beneficial pairs and top exploration pairs at root; avoid pure griefing in tree.
+        if breadth.is_tree() && sc <= 0 && pair_idx > 0 {
+            continue;
+        }
+        if sc <= -60 && pair_idx > 0 {
+            continue;
+        }
+
+        if diff == 0 {
+            push_dimeng(&mut local, Vec::new(), a, b);
+            continue;
+        }
+
+        // Bundle 1: minimal-loss bundle across hand + equips.
+        let bundle1: Vec<CardId> = pool.iter().take(diff).map(|&(_, c, _)| c.id).collect();
+        let used_equip = pool.iter().take(diff).any(|&(_, _, is_hand)| !is_hand);
+        push_dimeng(&mut local, bundle1.clone(), a, b);
+
+        // Bundle 2: hand-only vs equip-inclusive vs boundary-swap alternative.
+        if !breadth.is_tree() {
+            if used_equip && hand_pool.len() >= diff {
+                push_dimeng(
+                    &mut local,
+                    hand_pool.iter().take(diff).map(|&(_, c)| c.id).collect(),
+                    a,
+                    b,
+                );
+            } else if !used_equip && !equip_pool.is_empty() {
+                let mut alt: Vec<CardId> = hand_pool
+                    .iter()
+                    .take(diff - 1)
+                    .map(|&(_, c)| c.id)
+                    .collect();
+                alt.push(equip_pool[0].1.id);
+                if alt.len() == diff {
+                    push_dimeng(&mut local, alt, a, b);
+                }
+            }
+            if pool.len() > diff {
+                let mut swap_alt: Vec<CardId> =
+                    pool.iter().take(diff - 1).map(|&(_, c, _)| c.id).collect();
+                swap_alt.push(pool[diff].1.id);
+                push_dimeng(&mut local, swap_alt, a, b);
+            }
+        }
+    }
+
+    let trimmed = trim_top_k_candidates(local, cap, None, |a| match a {
+        Action::UseActiveSkill { cards, targets, .. } => {
+            score_dimeng_action(ctx, view, my_sv, cards, targets)
+        }
+        _ => -500,
+    });
+    for act in trimmed {
+        push_unique(out, act);
+    }
+}
+
+fn dimeng_pair_score(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    a: Seat,
+    b: Seat,
+    discard_cost: i32,
+) -> i32 {
+    let ha = usize::from(seat_view(view, a).hand_count);
+    let hb = usize::from(seat_view(view, b).hand_count);
+    let host_a = ctx.hostility(a);
+    let host_b = ctx.hostility(b);
+    let swing = if ha > hb {
+        ((ha - hb) as i32 * (host_a - host_b)) / 3
+    } else if hb > ha {
+        ((hb - ha) as i32 * (host_b - host_a)) / 3
+    } else {
+        // Equal hand swap: slight negative unless disrupting known ally/enemy structure.
+        -12
+    };
+    swing - discard_cost / 2
+}
+
+fn score_dimeng_action(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    cards: &[CardId],
+    targets: &[Seat],
+) -> i32 {
+    if targets.len() < 2 {
+        return -50;
+    }
+    let discard_cost: i32 = cards
+        .iter()
+        .map(|&id| effective_discard_cost(ctx, view, my_sv, CardView::from_card_id(id)))
+        .sum();
+    let net = dimeng_pair_score(ctx, view, targets[0], targets[1], discard_cost);
+    if net > 0 {
+        (58 + net / 4).clamp(20, 118)
+    } else {
+        (net / 2 - 10).max(-80)
+    }
+}
+
+#[inline]
+fn virtual_pair_color(c0: CardColor, c1: CardColor) -> CardColor {
+    match (c0, c1) {
+        (CardColor::Red, CardColor::Red) => CardColor::Red,
+        (CardColor::Black, CardColor::Black) => CardColor::Black,
+        _ => CardColor::Colorless,
+    }
+}
+
+/// Medium Window 1: 【丈八蛇矛】 (`PlayPhase`) explicit Red+Red, Black+Black, and Colorless pairs.
+fn collect_spear_candidates(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    me: Seat,
+    my_sv: &sgs_core::SeatPublicView,
+    skill: &UsableSkillHint,
+    breadth: CandidateBreadth,
+    out: &mut Vec<Action>,
+) {
+    let all_ranked = ctx.rank_eligible_cards(view, &skill.eligible_cards, 30);
+    if all_ranked.len() < 2 {
+        return;
+    }
+
+    let cap = breadth.window_cap(9);
+    let pairs = generate_spear_color_pairs(&all_ranked, !breadth.is_tree());
+
+    let target_limit = if breadth.is_tree() { 1 } else { 2 };
+    let max_t = usize::from(skill.max_targets.max(1));
+    let mut local: Vec<Action> = Vec::new();
+
+    for (c0, c1) in pairs {
+        let cards = canonicalize_cards(vec![c0.id, c1.id]);
+        let vcolor = virtual_pair_color(c0.color, c1.color);
+        let targets = effective_skill_targets(skill, &cards);
+        let mut scored_targets: Vec<(i32, Seat)> = targets
+            .into_iter()
+            .map(|t| {
+                (
+                    slash_target_score(ctx, view, me, CardKind::Slash, vcolor, t),
+                    t,
+                )
+            })
+            .filter(|&(sc, _)| sc > 0)
+            .collect();
+        scored_targets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+
+        // Single-target Spear candidates (top 1..=2 hostile targets)
+        for &(_, t) in scored_targets.iter().take(target_limit) {
+            push_unique(
+                &mut local,
+                Action::UseCard {
+                    cards: cards.clone(),
+                    targets: vec![t],
+                    as_card: skill.output_kind,
+                    recast: false,
+                    skill_id: Some(SkillId::Spear),
+                },
+            );
+        }
+
+        // Multi-target Spear candidate when `max_targets >= 2` (e.g. Tianyi::Won)
+        if max_t >= 2 && scored_targets.len() >= 2 {
+            let multi: Vec<Seat> = scored_targets.iter().take(max_t).map(|&(_, t)| t).collect();
+            push_unique(
+                &mut local,
+                Action::UseCard {
+                    cards,
+                    targets: multi,
+                    as_card: skill.output_kind,
+                    recast: false,
+                    skill_id: Some(SkillId::Spear),
+                },
+            );
+        }
+    }
+
+    let trimmed = trim_top_k_candidates(local, cap, None, |a| match a {
+        Action::UseCard { cards, targets, .. } => {
+            score_spear_action(ctx, view, me, my_sv, cards, targets)
+        }
+        _ => -500,
+    });
+    for act in trimmed {
+        push_unique(out, act);
+    }
+}
+
+fn score_spear_action(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    me: Seat,
+    my_sv: &sgs_core::SeatPublicView,
+    cards: &[CardId],
+    targets: &[Seat],
+) -> i32 {
+    if cards.len() != 2 || targets.is_empty() {
+        return -50;
+    }
+    let c0 = CardView::from_card_id(cards[0]);
+    let c1 = CardView::from_card_id(cards[1]);
+    let vcolor = virtual_pair_color(c0.color, c1.color);
+    let cost_sum = ctx.card_keep_value(c0) + ctx.card_keep_value(c1);
+
+    let mut target_sum = 0i32;
+    let mut lethal_bonus = 0i32;
+    for &t in targets {
+        let sc = slash_target_score(ctx, view, me, CardKind::Slash, vcolor, t);
+        if sc <= 0 {
+            return -60;
+        }
+        target_sum += sc;
+        if seat_view(view, t).hp <= 1 {
+            lethal_bonus += 35;
+        }
+    }
+
+    let overflow_bonus = if view.my_hand.len() > usize::from(my_sv.max_hand_size).max(1) {
+        48
+    } else {
+        0
+    };
+    let drunk_bonus = if my_sv.drunk { 24 } else { 0 };
+    let core_penalty = if matches!(c0.kind, CardKind::Peach | CardKind::Nullification)
+        || matches!(c1.kind, CardKind::Peach | CardKind::Nullification)
+    {
+        35
+    } else {
+        0
+    };
+
+    let raw = 38 + target_sum / 3 + lethal_bonus + overflow_bonus + drunk_bonus
+        - cost_sum / 2
+        - core_penalty;
+    if cost_sum < 105 || overflow_bonus > 0 || lethal_bonus > 0 || drunk_bonus > 0 {
+        raw.clamp(-40, 108)
+    } else {
+        raw.min(-5)
+    }
+}
+
+/// Medium Window 2: 【乱击】 (`PlayPhase`) Top-K same-suit pairs across all legal suits.
+fn collect_luanji_candidates(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    me: Seat,
+    skill: &UsableSkillHint,
+    breadth: CandidateBreadth,
+    out: &mut Vec<Action>,
+) {
+    let cap = breadth.window_cap(8);
+    let mut by_suit: [Vec<(i32, CardView)>; 4] = Default::default();
+    for (v, c) in ctx.rank_eligible_cards(view, &skill.eligible_cards, 25) {
+        by_suit[c.suit as usize].push((v, c));
+    }
+
+    let mut local: Vec<Action> = Vec::new();
+    for bucket in &mut by_suit {
+        if bucket.len() < 2 {
+            continue;
+        }
+        bucket.sort_by_key(|&(v, c)| (v, c.id.0));
+        let pair_indices: &[(usize, usize)] = if breadth.is_tree() {
+            &[(0, 1)]
+        } else {
+            &[(0, 1), (0, 2), (1, 2)]
+        };
+        for &(i, j) in pair_indices {
+            if j < bucket.len() {
+                let cards = canonicalize_cards(vec![bucket[i].1.id, bucket[j].1.id]);
+                push_unique(
+                    &mut local,
+                    Action::UseCard {
+                        cards,
+                        targets: Vec::new(),
+                        as_card: skill.output_kind,
+                        recast: false,
+                        skill_id: Some(SkillId::Luanji),
+                    },
+                );
+            }
+        }
+    }
+
+    let trimmed = trim_top_k_candidates(local, cap, None, |a| match a {
+        Action::UseCard { cards, .. } => score_luanji_action(ctx, view, me, cards),
+        _ => -500,
+    });
+    for act in trimmed {
+        push_unique(out, act);
+    }
+}
+
+fn score_luanji_action(ctx: &EvalContext, view: &PlayerView, me: Seat, cards: &[CardId]) -> i32 {
+    if cards.len() != 2 {
+        return -50;
+    }
+    let c0 = CardView::from_card_id(cards[0]);
+    let c1 = CardView::from_card_id(cards[1]);
+    if c0.suit != c1.suit {
+        return -100;
+    }
+    let net = luanji_net_score(ctx, view, me, c0.color);
+    let cost_sum = ctx.card_keep_value(c0) + ctx.card_keep_value(c1);
+    let peach_penalty = if c0.kind == CardKind::Peach || c1.kind == CardKind::Peach {
+        45
+    } else {
+        0
+    };
+    if net > 15 && cost_sum <= 165 {
+        (52 + net - cost_sum / 4 - peach_penalty).clamp(-50, 112)
+    } else {
+        (net - cost_sum / 3 - peach_penalty - 20).min(-10)
+    }
+}
+
+/// Medium Window 3: 【结姻】 (`PlayPhase`) Top-K `(target, 2-card discard)` anchors.
+fn collect_jieyin_candidates(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    skill: &UsableSkillHint,
+    breadth: CandidateBreadth,
+    out: &mut Vec<Action>,
+) {
+    let ranked = ctx.rank_eligible_cards(view, &skill.eligible_cards, 25);
+    if ranked.len() < 2 || skill.valid_targets.is_empty() {
+        return;
+    }
+
+    let cap = breadth.window_cap(8);
+    let mut targets: Vec<Seat> = skill
+        .valid_targets
+        .iter()
+        .copied()
+        .filter(|&s| ctx.hostility(s) <= 0 || my_sv.hp < my_sv.max_hp)
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    targets.sort_by_key(|&s| (ctx.hostility(s), seat_view(view, s).hp, s.0));
+    let target_limit = if breadth.is_tree() { 2 } else { 3 };
+
+    let mut pairs: Vec<Vec<CardId>> = Vec::new();
+    let mut push_pair = |a: CardId, b: CardId| {
+        if a == b {
+            return;
+        }
+        let c = canonicalize_cards(vec![a, b]);
+        if !pairs.contains(&c) {
+            pairs.push(c);
+        }
+    };
+    push_pair(ranked[0].1.id, ranked[1].1.id);
+    if !breadth.is_tree() && ranked.len() >= 3 {
+        push_pair(ranked[0].1.id, ranked[2].1.id);
+        push_pair(ranked[1].1.id, ranked[2].1.id);
+        // Defensive-preserving pair avoiding Peach/Jink/Nullification if available.
+        let non_def: Vec<CardId> = ranked
+            .iter()
+            .filter(|&&(_, c)| {
+                !matches!(
+                    c.kind,
+                    CardKind::Peach | CardKind::Jink | CardKind::Nullification
+                )
+            })
+            .map(|&(_, c)| c.id)
+            .collect();
+        if non_def.len() >= 2 {
+            push_pair(non_def[0], non_def[1]);
+        }
+    }
+
+    let mut local: Vec<Action> = Vec::new();
+    for &t in targets.iter().take(target_limit) {
+        for pair in &pairs {
+            push_unique(
+                &mut local,
+                Action::UseActiveSkill {
+                    skill_id: SkillId::Jieyin,
+                    cards: pair.clone(),
+                    targets: vec![t],
+                    option: None,
+                },
+            );
+        }
+    }
+
+    let trimmed = trim_top_k_candidates(local, cap, None, |a| match a {
+        Action::UseActiveSkill { cards, targets, .. } => {
+            score_jieyin_action(ctx, view, my_sv, cards, targets)
+        }
+        _ => -500,
+    });
+    for act in trimmed {
+        push_unique(out, act);
+    }
+}
+
+fn score_jieyin_action(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    cards: &[CardId],
+    targets: &[Seat],
+) -> i32 {
+    if cards.len() != 2 {
+        return -50;
+    }
+    let Some(&target) = targets.first() else {
+        return -50;
+    };
+    let h = ctx.hostility(target);
+    let tv = seat_view(view, target);
+    let self_heal = if my_sv.hp < my_sv.max_hp {
+        if my_sv.hp <= 1 {
+            72
+        } else if my_sv.hp == 2 {
+            48
+        } else {
+            34
+        }
+    } else {
+        0
+    };
+    let target_val = if h <= -20 {
+        (-h) / 2 + if tv.hp <= 1 { 25 } else { 10 }
+    } else if h <= 0 {
+        10
+    } else {
+        -h / 2 - 15
+    };
+    let cost_sum = ctx.card_id_keep_value(cards[0]) + ctx.card_id_keep_value(cards[1]);
+    let net = self_heal + target_val - cost_sum / 3;
+    if h <= -20 || my_sv.hp <= 2 {
+        (42 + net).clamp(-30, 108)
+    } else {
+        (net - 15).min(20)
+    }
+}
+
+/// Medium Window 5: 【离间】 (`PlayPhase`, `ordered_targets == true`) Top-K ordered `(t1, t2)` pairs.
+fn collect_lijian_candidates(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    skill: &UsableSkillHint,
+    breadth: CandidateBreadth,
+    out: &mut Vec<Action>,
+) {
+    let mut ranked_cards: Vec<(i32, CardView, bool)> =
+        Vec::with_capacity(skill.eligible_cards.len());
+    let equips = equip_cards(my_sv);
+    for &id in &skill.eligible_cards {
+        if let Some(&hc) = view.my_hand.iter().find(|c| c.id == id) {
+            ranked_cards.push((effective_discard_cost(ctx, view, my_sv, hc), hc, true));
+        } else if let Some(&(_, eq)) = equips.iter().find(|(_, c)| c.id == id) {
+            ranked_cards.push((effective_discard_cost(ctx, view, my_sv, eq), eq, false));
+        }
+    }
+    ranked_cards.sort_by_key(|&(v, c, _)| (v, c.id.0));
+    if ranked_cards.is_empty() {
+        return;
+    }
+
+    let slot2 = if skill.secondary_valid_targets.is_empty() {
+        &skill.valid_targets
+    } else {
+        &skill.secondary_valid_targets
+    };
+
+    let mut pairs: Vec<(i32, Seat, Seat)> = Vec::new();
+    for &t1 in &skill.valid_targets {
+        for &t2 in slot2 {
+            if t1 == t2 {
+                continue;
+            }
+            let sc = lijian_pair_score(ctx, view, t1, t2);
+            if sc > 20 {
+                pairs.push((sc, t1, t2));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.0.cmp(&b.1.0))
+            .then_with(|| a.2.0.cmp(&b.2.0))
+    });
+    if pairs.is_empty() {
+        return;
+    }
+
+    let cap = breadth.window_cap(10);
+    let pair_limit = if breadth.is_tree() { 2 } else { 6 };
+    let cheapest_id = ranked_cards[0].1.id;
+    let alt_cost_id = ranked_cards
+        .iter()
+        .skip(1)
+        .find(|&&(_, _, is_hand)| is_hand != ranked_cards[0].2)
+        .or_else(|| ranked_cards.get(1))
+        .map(|&(_, c, _)| c.id);
+
+    let mut local: Vec<Action> = Vec::new();
+    for (idx, &(_, t1, t2)) in pairs.iter().take(pair_limit).enumerate() {
+        push_unique(
+            &mut local,
+            Action::UseActiveSkill {
+                skill_id: SkillId::Lijian,
+                cards: vec![cheapest_id],
+                targets: vec![t1, t2],
+                option: None,
+            },
+        );
+        if !breadth.is_tree()
+            && idx < 2
+            && let Some(alt_id) = alt_cost_id
+        {
+            push_unique(
+                &mut local,
+                Action::UseActiveSkill {
+                    skill_id: SkillId::Lijian,
+                    cards: vec![alt_id],
+                    targets: vec![t1, t2],
+                    option: None,
+                },
+            );
+        }
+    }
+
+    let trimmed = trim_top_k_candidates(local, cap, None, |a| match a {
+        Action::UseActiveSkill { cards, targets, .. } => {
+            score_lijian_action(ctx, view, my_sv, cards, targets)
+        }
+        _ => -500,
+    });
+    for act in trimmed {
+        push_unique(out, act);
+    }
+}
+
+fn lijian_pair_score(ctx: &EvalContext, view: &PlayerView, t1: Seat, t2: Seat) -> i32 {
+    let h1 = ctx.hostility(t1);
+    let h2 = ctx.hostility(t2);
+    if h1 <= 0 && h2 <= 0 {
+        return -100;
+    }
+    let sv1 = seat_view(view, t1);
+    let sv2 = seat_view(view, t2);
+    // `t2` uses virtual Duel on `t1`; `t1` must respond Slash first!
+    let mut sc = h1 * 2 + h2;
+    if h1 > 0 {
+        if sv1.hand_count == 0 {
+            sc += 45;
+        } else if sv1.hand_count == 1 {
+            sc += 20;
+        }
+        if sv1.hp <= 1 {
+            sc += 35;
+        }
+        if seat_has_active_skill(sv2, SkillId::Wushuang) {
+            sc += 28;
+        }
+        if sv2.hand_count > sv1.hand_count {
+            sc += i32::from((sv2.hand_count - sv1.hand_count).min(3)) * 10;
+        }
+    }
+    if h2 < -20 && sv2.hp <= 2 && sv1.hand_count >= 2 {
+        sc -= 60;
+    }
+    sc
+}
+
+fn score_lijian_action(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    cards: &[CardId],
+    targets: &[Seat],
+) -> i32 {
+    if cards.len() != 1 || targets.len() != 2 {
+        return -50;
+    }
+    let pair_sc = lijian_pair_score(ctx, view, targets[0], targets[1]);
+    let cost = effective_discard_cost(ctx, view, my_sv, CardView::from_card_id(cards[0]));
+    if pair_sc > 40 {
+        (56 + pair_sc / 6 - cost / 4).clamp(15, 108)
+    } else {
+        (pair_sc / 4 - cost / 3 - 20).min(-10)
+    }
+}
+
+struct IronChainParams<'a> {
+    card_id: CardId,
+    valid_targets: &'a [Seat],
+    max_targets: usize,
+    can_recast: bool,
+    as_card: Option<CardKind>,
+    skill_id: Option<SkillId>,
+    breadth: CandidateBreadth,
+}
+
+/// Medium Window 6: 【铁索连环】 & 【连环】 Top-K (`Recast`, 2-enemy chain, 1-ally unchain, mixed).
+fn collect_iron_chain_candidates(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    params: IronChainParams<'_>,
+    out: &mut Vec<Action>,
+) {
+    let IronChainParams {
+        card_id,
+        valid_targets,
+        max_targets,
+        can_recast,
+        as_card,
+        skill_id,
+        breadth,
+    } = params;
+    let cap = breadth.window_cap(8);
+    let mut unchained_enemies: Vec<(i32, Seat)> = valid_targets
+        .iter()
+        .copied()
+        .filter_map(|t| {
+            let tv = seat_view(view, t);
+            let h = ctx.hostility(t);
+            (!tv.chained && h > 0).then_some((h, t))
+        })
+        .collect();
+    unchained_enemies.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+
+    let mut chained_allies: Vec<(i32, Seat)> = valid_targets
+        .iter()
+        .copied()
+        .filter_map(|t| {
+            let tv = seat_view(view, t);
+            let h = ctx.hostility(t);
+            (tv.chained && h <= -30).then_some((-h, t))
+        })
+        .collect();
+    chained_allies.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+
+    let any_enemy_chained = (0..SEAT_COUNT).any(|s| {
+        let seat = Seat(s);
+        let sv = seat_view(view, seat);
+        sv.alive && sv.chained && ctx.hostility(seat) > 0
+    });
+
+    let mut local: Vec<Action> = Vec::new();
+    let push_ic = |local: &mut Vec<Action>, mut targets: Vec<Seat>, recast: bool| {
+        targets.sort_unstable_by_key(|s| s.0);
+        targets.dedup();
+        push_unique(
+            local,
+            Action::UseCard {
+                cards: vec![card_id],
+                targets,
+                as_card,
+                recast,
+                skill_id,
+            },
+        );
+    };
+
+    // 1. Recast (`GLOSSARY.md`: independent play-phase action, cannot be nullified).
+    if can_recast {
+        push_ic(&mut local, Vec::new(), true);
+    }
+
+    // 2. 1-ally unchain & 2-ally unchain.
+    if max_targets >= 1 {
+        let ally_lim = if breadth.is_tree() { 1 } else { 2 };
+        for &(_, ally) in chained_allies.iter().take(ally_lim) {
+            push_ic(&mut local, vec![ally], false);
+        }
+    }
+    if max_targets >= 2 && chained_allies.len() >= 2 {
+        push_ic(
+            &mut local,
+            vec![chained_allies[0].1, chained_allies[1].1],
+            false,
+        );
+    }
+
+    // 3. Mixed 1-enemy chain + 1-ally unchain pairs.
+    if max_targets >= 2 && !chained_allies.is_empty() && !unchained_enemies.is_empty() {
+        let enemy_lim = if breadth.is_tree() { 1 } else { 2 };
+        for &(_, enemy) in unchained_enemies.iter().take(enemy_lim) {
+            push_ic(&mut local, vec![chained_allies[0].1, enemy], false);
+        }
+    }
+
+    // 4. 2-enemy chain pairs (exposed even without own elemental damage for MCTS exploration).
+    if max_targets >= 2 && unchained_enemies.len() >= 2 {
+        let pool_len = unchained_enemies
+            .len()
+            .min(if breadth.is_tree() { 2 } else { 4 });
+        for i in 0..pool_len {
+            for j in (i + 1)..pool_len {
+                push_ic(
+                    &mut local,
+                    vec![unchained_enemies[i].1, unchained_enemies[j].1],
+                    false,
+                );
+            }
+        }
+    }
+
+    // 5. Single-enemy chain when another enemy is already chained.
+    if max_targets >= 1 && any_enemy_chained && !unchained_enemies.is_empty() {
+        push_ic(&mut local, vec![unchained_enemies[0].1], false);
+    }
+
+    let card_cost = if skill_id.is_some() {
+        ctx.card_id_keep_value(card_id)
+    } else {
+        0
+    };
+    let trimmed = trim_top_k_candidates(local, cap, None, |a| match a {
+        Action::UseCard {
+            targets, recast, ..
+        } => score_iron_chain_action(ctx, view, targets, *recast, card_cost, skill_id.is_some()),
+        _ => -500,
+    });
+    for act in trimmed {
+        push_unique(out, act);
+    }
+}
+
+fn score_iron_chain_action(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    targets: &[Seat],
+    recast: bool,
+    card_cost: i32,
+    is_lianhuan: bool,
+) -> i32 {
+    if recast {
+        if is_lianhuan {
+            return if card_cost < 60 {
+                64
+            } else {
+                32 - card_cost / 2
+            };
+        }
+        return 68;
+    }
+    if targets.is_empty() {
+        return -50;
+    }
+    if is_lianhuan && card_cost >= 72 {
+        return -20;
+    }
+
+    let mut unchained_ally_count = 0i32;
+    let mut chained_enemy_count = 0i32;
+    let mut hostility_sum = 0i32;
+    for &t in targets {
+        let sv = seat_view(view, t);
+        let h = ctx.hostility(t);
+        if sv.chained && h <= -30 {
+            unchained_ally_count += 1;
+            hostility_sum += -h;
+        } else if !sv.chained && h > 0 {
+            chained_enemy_count += 1;
+            hostility_sum += h;
+        } else {
+            hostility_sum -= 45;
+        }
+    }
+
+    let base_lianhuan_offset = if is_lianhuan { -2 } else { 0 };
+    if unchained_ally_count > 0 && chained_enemy_count > 0 {
+        73 + base_lianhuan_offset + (hostility_sum / 40).min(8)
+    } else if unchained_ally_count > 0 {
+        70 + base_lianhuan_offset + unchained_ally_count * 2
+    } else if chained_enemy_count >= 2 && ctx.has_elemental_damage() {
+        72 + base_lianhuan_offset + (hostility_sum / 40).min(8)
+    } else if chained_enemy_count >= 1 && ctx.has_elemental_damage() {
+        66 + base_lianhuan_offset
+    } else if chained_enemy_count >= 2 {
+        // Legal tactical setup for allies, but ranked below Recast (68 / 64) when no own elemental card.
+        22 + (hostility_sum / 50).min(10)
+    } else {
+        -10
+    }
 }

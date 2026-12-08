@@ -18,6 +18,7 @@ export interface RunningSgsServer {
 export interface StartServerOptions {
   fixedSeed?: number;
   aiMinStepDelayMs?: number;
+  aiMaxThinkMs?: number;
 }
 
 export async function startSgsServer(
@@ -58,6 +59,9 @@ export async function startSgsServer(
   }
   if (options.aiMinStepDelayMs !== undefined) {
     args.push("--ai-min-step-delay-ms", String(options.aiMinStepDelayMs));
+  }
+  if (options.aiMaxThinkMs !== undefined) {
+    args.push("--ai-max-think-ms", String(options.aiMaxThinkMs));
   }
 
   const child: ChildProcess = spawn(binaryPath, args, {

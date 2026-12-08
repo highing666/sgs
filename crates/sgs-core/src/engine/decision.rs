@@ -1527,6 +1527,41 @@ impl ActiveDecision {
             kind: self.decision.materialize_kind(state, self.seat),
         }
     }
+
+    /// Build the public `GameEvent::ResponsePassed` when `Action::Pass` is submitted
+    /// on a `RespondCard` or `Lord Skill` response window (zero heap allocations).
+    pub(crate) fn pass_response_event(self, state: &GameState) -> Option<crate::events::GameEvent> {
+        match self.decision {
+            Decision::RespondCard {
+                reason,
+                nullify_ctx,
+                dying_ctx,
+                target_seat,
+                ..
+            } => Some(crate::events::GameEvent::ResponsePassed {
+                seat: self.seat,
+                reason,
+                target_seat: dying_ctx
+                    .map(|d| d.dying_seat)
+                    .or_else(|| nullify_ctx.and_then(|n| n.target_seat))
+                    .or(target_seat),
+                trick_kind: nullify_ctx.map(|n| n.trick_kind),
+            }),
+            Decision::ChooseTriggerSkill { options, .. }
+                if options.iter().any(|&sid| sid == SkillId::Songwei) =>
+            {
+                let target_seat =
+                    skills::find_lord_with_skill(state, SkillId::Songwei).or(Some(Seat::LORD));
+                Some(crate::events::GameEvent::ResponsePassed {
+                    seat: self.seat,
+                    reason: RespondReason::Songwei,
+                    target_seat,
+                    trick_kind: None,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Inspect the active decision without allocating a wire `Prompt`.
@@ -1548,13 +1583,19 @@ pub(crate) fn inspect(state: &GameState) -> Option<ActiveDecision> {
 }
 
 /// Validate `action` against the live awaiting continuation frame with strictly zero
-/// heap allocation on `Ok`, returning a `Copy` `ValidatedPick` proof for `PickZoneCard`.
-pub(crate) fn validate(state: &GameState, action: &Action) -> Result<ValidatedPick, ActionError> {
+/// heap allocation on `Ok`, returning the inspected `Copy` `ActiveDecision` and `ValidatedPick`.
+pub(crate) fn validate(
+    state: &GameState,
+    action: &Action,
+) -> Result<(ActiveDecision, ValidatedPick), ActionError> {
     if state.status == MatchStatus::Finished {
         return Err(ActionError::MatchAlreadyFinished);
     }
     let active = inspect(state).ok_or(ActionError::NoActivePrompt)?;
-    active.decision.validate_action(state, active.seat, action)
+    let pick = active
+        .decision
+        .validate_action(state, active.seat, action)?;
+    Ok((active, pick))
 }
 
 /// Enumerate bounded deterministic legal `Action`s for the active `Decision`.

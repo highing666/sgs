@@ -12,3 +12,6 @@ ts-rs = ["dep:ts-rs", "sgs-core/ts-rs"]
 serde.workspace = true
 sgs-core = { path = "../sgs-core" }
 ts-rs = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

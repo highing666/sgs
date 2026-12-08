@@ -981,3 +981,146 @@ fn skill_action_qiaobian_validated_pick_and_decision_validation_are_zero_alloc()
         "filtered Judge index 0 must resolve via ValidatedPick to SupplyShortage and move it to Seat(0)"
     );
 }
+
+#[test]
+fn sim_world_sample_accessors_and_noop_rollout_are_zero_alloc() {
+    use sgs_core::{
+        GameRng, HandNegEvidence, MatchResult, MatchStatus, SeatDeterminizer, SpecialPileKind,
+        ViewerScope, project_view,
+    };
+
+    let runner = ScenarioBuilder::new(2026_0680)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_dead(Seat(7))
+        .seat_hp(Seat(0), 4, 4)
+        .seat_hp(Seat(1), 1, 4)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::FireSlash)])
+        .seat_equip(Seat(0), CardSpec::kind(CardKind::Chitu))
+        .seat_judge(Seat(1), CardSpec::kind(CardKind::Indulgence), None)
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let mut truth = *runner.state();
+    let slash = find_hand_card(&truth, Seat(0), CardKind::FireSlash);
+    assert!(matches!(
+        step_until_decision(&mut truth, &mut NoopSink),
+        StepOutcome::NeedDecision(_)
+    ));
+
+    let det = SeatDeterminizer::from_state(&truth, Seat(0));
+    let sampled_roles = [
+        Role::Lord,
+        Role::Rebel,
+        Role::Loyalist,
+        Role::Loyalist,
+        Role::Rebel,
+        Role::Rebel,
+        Role::Rebel,
+        Role::Renegade,
+    ];
+    let mut rng = GameRng::from_u64_seed(2026_0681);
+
+    // 1. Sampling SimWorld must perform 0 heap allocations.
+    let (mut world, sample_allocs) =
+        measure_allocs(|| det.sample(sampled_roles, &HandNegEvidence::default(), &mut rng));
+    assert_eq!(
+        sample_allocs, 0,
+        "SeatDeterminizer::sample -> SimWorld must allocate 0 times, observed {sample_allocs}"
+    );
+    assert_eq!(
+        world.project_view(ViewerScope::Seat(Seat(0))),
+        project_view(&truth, ViewerScope::Seat(Seat(0))),
+        "SimWorld must preserve exact PlayerView equality for viewer"
+    );
+    assert!(world.verify_invariants().is_ok());
+
+    // 2. All zero-alloc read accessors on SimWorld must allocate 0 times.
+    let ((p0, p1, dist, in_range, alive_cnt), read_allocs) = measure_allocs(|| {
+        let p0 = world.player(Seat(0));
+        let p1 = world.player(Seat(1));
+        let _h0 = world.hand(Seat(0)).len();
+        let _eq0 = world.equip(Seat(0), EquipSlot::OffensiveHorse);
+        let _j1 = world.judge_zone(Seat(1)).len();
+        let _sp0 = world.special_pile_count(Seat(0), SpecialPileKind::Qianxun);
+        let _pz = world.processing_zone().len();
+        let _ex = world.is_exempt_from_hand_limit(Seat(0), slash);
+        let _ar = world.attack_range(Seat(0));
+        let _st = world.status();
+        let _res = world.result();
+        let _rnd = world.round();
+        let _tc = world.turn_count();
+        let _ats = world.active_turn_seat();
+        let _ap = world.active_phase();
+        let _dp = world.draw_pile_len();
+        let _disc = world.discard_pile_len();
+        (
+            p0,
+            p1,
+            world.distance(Seat(0), Seat(1)),
+            world.in_attack_range(Seat(0), Seat(1)),
+            world.alive_count(),
+        )
+    });
+    assert_eq!(
+        read_allocs, 0,
+        "SimWorld read-only accessors must allocate 0 times, observed {read_allocs}"
+    );
+    assert_eq!(p0.hp, 4);
+    assert_eq!(p1.hp, 1);
+    assert_eq!(dist, Some(1));
+    assert!(in_range);
+    assert_eq!(alive_cnt, 2);
+
+    // 3. Drive lethal FireSlash through SimWorld -> Dying passes -> Death -> Finished;
+    //    both final apply_action(Pass) and step_until_decision() -> Finished must allocate 0 times!
+    world
+        .apply_action(Action::UseCard {
+            cards: vec![slash],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        })
+        .unwrap();
+    loop {
+        match world.step_until_decision() {
+            StepOutcome::NeedDecision(prompt) => {
+                if prompt.seat == Seat(1)
+                    && matches!(
+                        prompt.kind,
+                        PromptKind::RespondCard {
+                            dying_ctx: Some(_),
+                            ..
+                        }
+                    )
+                {
+                    break;
+                }
+                world.apply_action(Action::Pass).unwrap();
+            }
+            StepOutcome::Finished(_) => panic!("finished before final dying pass"),
+        }
+    }
+
+    let (pass_res, pass_allocs) = measure_allocs(|| world.apply_action(Action::Pass));
+    pass_res.unwrap();
+    assert_eq!(
+        pass_allocs, 0,
+        "SimWorld::apply_action(Pass) under NoopSink must allocate 0 times, observed {pass_allocs}"
+    );
+
+    let (outcome, step_allocs) = measure_allocs(|| world.step_until_decision());
+    assert_eq!(outcome, StepOutcome::Finished(MatchResult::LordLoyalistWin));
+    assert_eq!(
+        step_allocs, 0,
+        "SimWorld::step_until_decision() -> Finished must allocate 0 times, observed {step_allocs}"
+    );
+    assert_eq!(world.status(), MatchStatus::Finished);
+    assert_eq!(world.result(), Some(MatchResult::LordLoyalistWin));
+    assert!(world.verify_invariants().is_ok());
+}

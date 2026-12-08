@@ -29,7 +29,7 @@ export function LobbyView({ onUploadReplayClick }: LobbyViewProps) {
     serverSettings?.ai_preset ?? "Standard",
   );
   const [aiMaxThinkMs, setAiMaxThinkMs] = useState<string>(
-    String(serverSettings?.ai_max_think_ms ?? 2000),
+    String(serverSettings?.ai_max_think_ms ?? 2500),
   );
   const [aiMinStepDelayMs, setAiMinStepDelayMs] = useState<string>(
     String(serverSettings?.ai_min_step_delay_ms ?? 500),
@@ -70,7 +70,7 @@ export function LobbyView({ onUploadReplayClick }: LobbyViewProps) {
     e.preventDefault();
     const next: RoomSettings = {
       ai_preset: aiPreset,
-      ai_max_think_ms: Number.parseInt(aiMaxThinkMs, 10) || 2000,
+      ai_max_think_ms: Number.parseInt(aiMaxThinkMs, 10) || 2500,
       ai_min_step_delay_ms: Number.parseInt(aiMinStepDelayMs, 10) || 0,
       human_turn_timeout_secs: timeoutEnabled
         ? Number.parseInt(timeoutSecs, 10) || 45

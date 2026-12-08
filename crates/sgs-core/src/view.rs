@@ -346,6 +346,10 @@ fn project_event_with_policy(
     mut reveal_move: impl FnMut(Zone, Zone) -> bool,
 ) -> ViewEvent {
     match event {
+        GameEvent::GeneralsRevealed { generals, max_hps } => ViewEvent::GeneralsRevealed {
+            generals: *generals,
+            max_hps: *max_hps,
+        },
         GameEvent::RoundStarted { round } => ViewEvent::RoundStarted { round: *round },
         GameEvent::TurnStarted { seat, turn_count } => ViewEvent::TurnStarted {
             seat: *seat,
@@ -432,6 +436,17 @@ fn project_event_with_policy(
             seat: *seat,
             kind: *kind,
             cards: cards.clone(),
+        },
+        GameEvent::ResponsePassed {
+            seat,
+            reason,
+            target_seat,
+            trick_kind,
+        } => ViewEvent::ResponsePassed {
+            seat: *seat,
+            reason: *reason,
+            target_seat: *target_seat,
+            trick_kind: *trick_kind,
         },
         GameEvent::CardRecast { seat, card_id } => ViewEvent::CardRecast {
             seat: *seat,
@@ -542,9 +557,10 @@ fn project_event_with_policy(
                 turned_over: *turned_over,
             }
         }
-        GameEvent::PlayerDied { seat, killer } => ViewEvent::PlayerDied {
+        GameEvent::PlayerDied { seat, killer, role } => ViewEvent::PlayerDied {
             seat: *seat,
             killer: *killer,
+            role: *role,
         },
         GameEvent::CascadeCleanupExecuted { frame_label } => ViewEvent::CascadeCleanupExecuted {
             frame_label: frame_label.clone(),
@@ -598,6 +614,25 @@ fn audit_projected_event(
         viewer_seat.is_some_and(|vs| !is_finished && !state.players[vs.index()].alive);
 
     match event {
+        ViewEvent::GeneralsRevealed { .. } => {
+            for s in 0..SEAT_COUNT {
+                let target = Seat(s);
+                if !visibility::can_see_general(state, scope, target) {
+                    return Err(LeakError::HiddenGeneralLeaked {
+                        viewer: scope,
+                        target,
+                    });
+                }
+            }
+        }
+        ViewEvent::PlayerDied { seat, .. } => {
+            if !visibility::can_see_role(state, scope, *seat) {
+                return Err(LeakError::HiddenRoleLeaked {
+                    viewer: scope,
+                    target: *seat,
+                });
+            }
+        }
         ViewEvent::CardsMoved {
             card_count,
             cards,
@@ -736,6 +771,27 @@ fn synthetic_hidden_event_probes(state: &GameState) -> Vec<GameEvent> {
         actual_zone: Zone::Hand(Seat::LORD),
         reason: MoveReason::Draw,
     });
+    probes.push(GameEvent::ResponsePassed {
+        seat: Seat::LORD,
+        reason: crate::protocol::RespondReason::Nullification,
+        target_seat: Some(Seat::LORD),
+        trick_kind: Some(crate::types::CardKind::ExNihilo),
+    });
+    if state.players.iter().all(|p| p.general_revealed) {
+        probes.push(GameEvent::GeneralsRevealed {
+            generals: core::array::from_fn(|i| state.players[i].general),
+            max_hps: core::array::from_fn(|i| state.players[i].max_hp),
+        });
+    }
+    for p in &state.players {
+        if !p.alive && p.role_revealed {
+            probes.push(GameEvent::PlayerDied {
+                seat: p.seat,
+                killer: None,
+                role: p.role,
+            });
+        }
+    }
     probes
 }
 

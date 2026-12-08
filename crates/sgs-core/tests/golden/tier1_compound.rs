@@ -615,6 +615,7 @@ fn t1_compound_04_lightning_chained_conduction_silver_lion_clamp_and_sourceless_
         GameEvent::PlayerDied {
             seat: Seat(2),
             killer: None,
+            role: Role::Rebel,
         }
     )));
 
