@@ -1,4 +1,4 @@
-.PHONY: gen-ts check-sandbox check-fast test-e2e check-e2e check-deep build-release worktree-setup worktree-add
+.PHONY: gen-ts check-sandbox check-fast test-e2e check-e2e check-deep eval-m5 build-release worktree-setup worktree-add
 
 # Default macOS CommandLineTools paths when running inside a sandbox where
 # /var/db/xcode_select_link is unreadable. No-op on Linux CI or custom toolchains.
@@ -76,6 +76,52 @@ build-release:
 	$(MAKE) gen-ts
 	cd web && npm run typecheck && npm run test && npm run build
 	SGS_REQUIRE_WEB_DIST=1 cargo build --release -p sgs-server
+
+# M5 Holdout Final Acceptance Suite (locked Holdout seeds: Tier 1 + Tier 2 vs HeuristicOnly +
+# Tier 2 vs NoBeliefSearch + Standard 4-thread 2500ms online throughput bridge).
+# Outputs structured JSON & Markdown reports to $(EVAL_M5_DIR) without slowing routine check-deep.
+EVAL_M5_DIR ?= target/eval-m5
+eval-m5:
+	@mkdir -p "$(EVAL_M5_DIR)"
+	cargo build --release -p sgs-sim
+	@status=0; \
+	target/release/sgs-sim smoke \
+		--games 1000 --base-seed 2026900000 --policy ismcts --preset standard --sims 512 \
+		--save-draws "$(EVAL_M5_DIR)/draws-tier1" --tier1-gate \
+		--json-out "$(EVAL_M5_DIR)/tier1-holdout.json" \
+		--markdown-out "$(EVAL_M5_DIR)/tier1-holdout.md" || status=1; \
+	target/release/sgs-sim matchup \
+		--candidate ismcts --baseline heuristic --preset standard --sims 512 \
+		--seed-start 2026910000 --pairs 400 \
+		--save-draws "$(EVAL_M5_DIR)/draws-tier2-heuristic" --tier2-gate heuristic \
+		--json-out "$(EVAL_M5_DIR)/tier2-vs-heuristic.json" \
+		--markdown-out "$(EVAL_M5_DIR)/tier2-vs-heuristic.md" || status=1; \
+	target/release/sgs-sim matchup \
+		--candidate ismcts --baseline no-belief --preset standard --sims 512 \
+		--seed-start 2026920000 --pairs 400 \
+		--save-draws "$(EVAL_M5_DIR)/draws-tier2-no-belief" --tier2-gate no-belief \
+		--json-out "$(EVAL_M5_DIR)/tier2-vs-no-belief.json" \
+		--markdown-out "$(EVAL_M5_DIR)/tier2-vs-no-belief.md" || status=1; \
+	target/release/sgs-sim bench \
+		--seed 2026900000 --policy ismcts --preset standard --sims 4096 --warmup-sims 128 \
+		--threads 4 --budget-ms 2500 --min-sims 512 \
+		--json-out "$(EVAL_M5_DIR)/bench-standard-4t.json" \
+		--markdown-out "$(EVAL_M5_DIR)/bench-standard-4t.md" || status=1; \
+	{ \
+		printf '# SGS M5 Holdout Final Acceptance Report\n\n'; \
+		for f in \
+			"$(EVAL_M5_DIR)/tier1-holdout.md" \
+			"$(EVAL_M5_DIR)/tier2-vs-heuristic.md" \
+			"$(EVAL_M5_DIR)/tier2-vs-no-belief.md" \
+			"$(EVAL_M5_DIR)/bench-standard-4t.md"; do \
+			if [ -f "$$f" ]; then \
+				cat "$$f"; \
+				printf '\n---\n\n'; \
+			fi; \
+		done; \
+	} > "$(EVAL_M5_DIR)/eval-m5-report.md"; \
+	echo "Combined M5 Holdout report written to $(EVAL_M5_DIR)/eval-m5-report.md"; \
+	exit $$status
 
 # Create a shared git worktree under /tmp/sgs-worktrees/<NAME> (writable by all
 # subagent sandboxes) and symlink web/node_modules.
