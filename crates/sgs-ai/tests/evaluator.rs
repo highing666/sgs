@@ -948,3 +948,432 @@ fn mindset_advisor_and_retrial_seal_and_3p_rebel_phase_b_behave_cleanly() {
     let adjusted = advisor.adjust_values(&w_hp4, v_hp4);
     assert!((adjusted.renegade - (v_hp4.renegade + 0.05).clamp(0.0, 1.0)).abs() < 1e-6);
 }
+
+#[test]
+fn renegade_transition_from_4p_phase_a_to_3p_1v1v1_has_no_value_cliff() {
+    let eval = StaticEvaluator::default();
+
+    // 4 players alive: healthy 5-HP Lord + 1-HP Loyalist + 3-HP Rebel + 3-HP Renegade.
+    let w_4p = sample_world(
+        ScenarioBuilder::new(70_310)
+            .seat_role(Seat(0), Role::Lord)
+            .seat_role(Seat(1), Role::Loyalist)
+            .seat_role(Seat(6), Role::Rebel)
+            .seat_role(Seat(7), Role::Renegade)
+            .seat_general(Seat(0), sgs_core::GeneralId(17))
+            .seat_general(Seat(1), sgs_core::GeneralId(11))
+            .seat_general(Seat(6), sgs_core::GeneralId(10))
+            .seat_general(Seat(7), sgs_core::GeneralId(9))
+            .seat_dead(Seat(2))
+            .seat_dead(Seat(3))
+            .seat_dead(Seat(4))
+            .seat_dead(Seat(5))
+            .seat_hp(Seat(0), 5, 5)
+            .seat_hp(Seat(1), 1, 4)
+            .seat_hp(Seat(6), 3, 4)
+            .seat_hp(Seat(7), 3, 4)
+            .seat_hand(Seat(7), &[CardSpec::kind(CardKind::Jink)])
+            .start_at(Seat(7), Phase::Play)
+            .build()
+            .state(),
+        Seat(7),
+        310,
+    );
+
+    // Same board after the 1-HP Loyalist dies, entering 1v1v1 (Lord + Rebel + Renegade) while
+    // Renegade also retains its Peach.
+    let w_3p = sample_world(
+        ScenarioBuilder::new(70_310)
+            .seat_role(Seat(0), Role::Lord)
+            .seat_role(Seat(1), Role::Loyalist)
+            .seat_role(Seat(6), Role::Rebel)
+            .seat_role(Seat(7), Role::Renegade)
+            .seat_general(Seat(0), sgs_core::GeneralId(17))
+            .seat_general(Seat(1), sgs_core::GeneralId(11))
+            .seat_general(Seat(6), sgs_core::GeneralId(10))
+            .seat_general(Seat(7), sgs_core::GeneralId(9))
+            .seat_dead(Seat(1))
+            .seat_dead(Seat(2))
+            .seat_dead(Seat(3))
+            .seat_dead(Seat(4))
+            .seat_dead(Seat(5))
+            .seat_hp(Seat(0), 5, 5)
+            .seat_hp(Seat(6), 3, 4)
+            .seat_hp(Seat(7), 3, 4)
+            .seat_hand(
+                Seat(7),
+                &[
+                    CardSpec::kind(CardKind::Peach),
+                    CardSpec::kind(CardKind::Jink),
+                ],
+            )
+            .start_at(Seat(7), Phase::Play)
+            .build()
+            .state(),
+        Seat(7),
+        310,
+    );
+
+    let v4 = eval.evaluate(&w_4p).renegade;
+    let v3 = eval.evaluate(&w_3p).renegade;
+    assert!(
+        v3 > v4,
+        "Renegade must prefer entering 1v1v1 (keeping Peach) over keeping an enemy Loyalist alive against a 5-HP Lord: v3={v3}, v4={v4}"
+    );
+
+    // In 1v1v1 (Lord + 1 Rebel + Renegade) with equal Lord/Rebel strength, damaging EITHER
+    // opponent must strictly increase Renegade utility (never reward stalling to keep |L - R| == 0).
+    let make_1v1v1 = |lord_hp: i8, rebel_hp: i8| {
+        sample_world(
+            ScenarioBuilder::new(70_313)
+                .seat_role(Seat(0), Role::Lord)
+                .seat_role(Seat(6), Role::Rebel)
+                .seat_role(Seat(7), Role::Renegade)
+                .seat_general(Seat(0), sgs_core::GeneralId(11))
+                .seat_general(Seat(6), sgs_core::GeneralId(11))
+                .seat_general(Seat(7), sgs_core::GeneralId(9))
+                .seat_dead(Seat(1))
+                .seat_dead(Seat(2))
+                .seat_dead(Seat(3))
+                .seat_dead(Seat(4))
+                .seat_dead(Seat(5))
+                .seat_hp(Seat(0), lord_hp, 5)
+                .seat_hp(Seat(6), rebel_hp, 4)
+                .seat_hp(Seat(7), 3, 4)
+                .start_at(Seat(7), Phase::Play)
+                .build()
+                .state(),
+            Seat(7),
+            313,
+        )
+    };
+    let v_eq = eval.evaluate(&make_1v1v1(3, 3)).renegade;
+    let v_hit_reb = eval.evaluate(&make_1v1v1(3, 2)).renegade;
+    let v_hit_lord = eval.evaluate(&make_1v1v1(2, 3)).renegade;
+    assert!(
+        v_hit_reb > v_eq && v_hit_lord > v_eq,
+        "1v1v1 Renegade utility must strictly reward weakening either opponent rather than stalling at |L-R|=0: eq={v_eq}, hit_reb={v_hit_reb}, hit_lord={v_hit_lord}"
+    );
+}
+
+#[test]
+fn renegade_phase_a_balance_recognizes_4_rebels_outnumbering_3_lord_team() {
+    let eval = StaticEvaluator::default();
+
+    // Realistic early-game 4v3 board: 4 alive 3-HP Rebels (each 4 cards) vs 5-HP Lord + 2 3-HP Loyalists
+    // (each 4 cards) + Renegade. Rebels clearly hold a 4-seat vs 3-seat advantage; damaging a Rebel
+    // must improve Phase A balance for Renegade rather than being penalized as "making Rebels weaker".
+    let build_board = |rebel_hp: i8, loyalist_hp: i8| {
+        sample_world(
+            ScenarioBuilder::new(70_311)
+                .seat_role(Seat(0), Role::Lord)
+                .seat_role(Seat(1), Role::Loyalist)
+                .seat_role(Seat(2), Role::Loyalist)
+                .seat_role(Seat(3), Role::Rebel)
+                .seat_role(Seat(4), Role::Rebel)
+                .seat_role(Seat(5), Role::Rebel)
+                .seat_role(Seat(6), Role::Rebel)
+                .seat_role(Seat(7), Role::Renegade)
+                .seat_general(Seat(0), sgs_core::GeneralId(17))
+                .seat_general(Seat(1), sgs_core::GeneralId(11))
+                .seat_general(Seat(2), sgs_core::GeneralId(12))
+                .seat_general(Seat(3), sgs_core::GeneralId(20))
+                .seat_general(Seat(4), sgs_core::GeneralId(24))
+                .seat_general(Seat(5), sgs_core::GeneralId(28))
+                .seat_general(Seat(6), sgs_core::GeneralId(14))
+                .seat_general(Seat(7), sgs_core::GeneralId(9))
+                .seat_hp(Seat(0), 5, 5)
+                .seat_hp(Seat(1), loyalist_hp, 4)
+                .seat_hp(Seat(2), 4, 4)
+                .seat_hp(Seat(3), rebel_hp, 3)
+                .seat_hp(Seat(4), 3, 3)
+                .seat_hp(Seat(5), 3, 3)
+                .seat_hp(Seat(6), 3, 3)
+                .seat_hp(Seat(7), 4, 4)
+                .start_at(Seat(7), Phase::Play)
+                .build()
+                .state(),
+            Seat(7),
+            311,
+        )
+    };
+
+    let v_base = eval.evaluate(&build_board(3, 4)).renegade;
+    let v_hit_rebel = eval.evaluate(&build_board(2, 4)).renegade;
+    let v_hit_loyalist = eval.evaluate(&build_board(3, 3)).renegade;
+    assert!(
+        v_hit_rebel > v_base && v_hit_rebel > v_hit_loyalist,
+        "With 4 full Rebels vs 3 LordTeam, hitting a Rebel must beat hitting a Loyalist for Renegade: base={v_base}, hit_rebel={v_hit_rebel}, hit_loyalist={v_hit_loyalist}"
+    );
+
+    // Even after two Rebels have been chipped to 2 HP (still 4 alive Rebels vs 3 LordTeam!),
+    // Rebels retain a +1 seat action-economy edge, so Renegade must still prefer pressuring a Rebel
+    // over attacking a Loyalist.
+    let build_chipped = |rebel_hp: i8, loyalist_hp: i8| {
+        sample_world(
+            ScenarioBuilder::new(70_312)
+                .seat_role(Seat(0), Role::Lord)
+                .seat_role(Seat(1), Role::Loyalist)
+                .seat_role(Seat(2), Role::Loyalist)
+                .seat_role(Seat(3), Role::Rebel)
+                .seat_role(Seat(4), Role::Rebel)
+                .seat_role(Seat(5), Role::Rebel)
+                .seat_role(Seat(6), Role::Rebel)
+                .seat_role(Seat(7), Role::Renegade)
+                .seat_general(Seat(0), sgs_core::GeneralId(17))
+                .seat_general(Seat(1), sgs_core::GeneralId(11))
+                .seat_general(Seat(2), sgs_core::GeneralId(12))
+                .seat_general(Seat(3), sgs_core::GeneralId(10))
+                .seat_general(Seat(4), sgs_core::GeneralId(9))
+                .seat_general(Seat(5), sgs_core::GeneralId(18))
+                .seat_general(Seat(6), sgs_core::GeneralId(19))
+                .seat_general(Seat(7), sgs_core::GeneralId(20))
+                .seat_hp(Seat(0), 5, 5)
+                .seat_hp(Seat(1), loyalist_hp, 4)
+                .seat_hp(Seat(2), 4, 4)
+                .seat_hp(Seat(3), rebel_hp, 4)
+                .seat_hp(Seat(4), 2, 4)
+                .seat_hp(Seat(5), 3, 4)
+                .seat_hp(Seat(6), 3, 4)
+                .seat_hp(Seat(7), 3, 3)
+                .start_at(Seat(7), Phase::Play)
+                .build()
+                .state(),
+            Seat(7),
+            312,
+        )
+    };
+    let v_chipped_base = eval.evaluate(&build_chipped(2, 4)).renegade;
+    let v_chipped_hit_reb = eval.evaluate(&build_chipped(1, 4)).renegade;
+    let v_chipped_hit_loy = eval.evaluate(&build_chipped(2, 3)).renegade;
+    assert!(
+        v_chipped_hit_reb > v_chipped_base && v_chipped_hit_reb > v_chipped_hit_loy,
+        "With 4 alive Rebels (two at 2 HP) vs 3 LordTeam, Renegade must still prefer pressuring Rebels over Loyalists: base={v_chipped_base}, hit_reb={v_chipped_hit_reb}, hit_loy={v_chipped_hit_loy}"
+    );
+}
+
+#[test]
+fn lord_team_eliminating_last_rebel_while_renegade_lives_has_no_value_cliff() {
+    let eval = StaticEvaluator::default();
+
+    // 1v1v1: Lord (3 HP) + 1-HP empty-hand Rebel + healthy 4-HP Renegade.
+    let w_before_kill = sample_world(
+        ScenarioBuilder::new(70_314)
+            .seat_role(Seat(0), Role::Lord)
+            .seat_role(Seat(6), Role::Rebel)
+            .seat_role(Seat(7), Role::Renegade)
+            .seat_general(Seat(0), sgs_core::GeneralId(17))
+            .seat_general(Seat(6), sgs_core::GeneralId(10))
+            .seat_general(Seat(7), sgs_core::GeneralId(11))
+            .seat_dead(Seat(1))
+            .seat_dead(Seat(2))
+            .seat_dead(Seat(3))
+            .seat_dead(Seat(4))
+            .seat_dead(Seat(5))
+            .seat_hp(Seat(0), 3, 5)
+            .seat_hp(Seat(6), 1, 4)
+            .seat_hp(Seat(7), 4, 4)
+            .start_at(Seat(0), Phase::Play)
+            .build()
+            .state(),
+        Seat(0),
+        314,
+    );
+
+    // Same board after the 1-HP Rebel is eliminated (now 1v1 Lord vs Renegade).
+    let w_after_kill = sample_world(
+        ScenarioBuilder::new(70_314)
+            .seat_role(Seat(0), Role::Lord)
+            .seat_role(Seat(6), Role::Rebel)
+            .seat_role(Seat(7), Role::Renegade)
+            .seat_general(Seat(0), sgs_core::GeneralId(17))
+            .seat_general(Seat(6), sgs_core::GeneralId(10))
+            .seat_general(Seat(7), sgs_core::GeneralId(11))
+            .seat_dead(Seat(1))
+            .seat_dead(Seat(2))
+            .seat_dead(Seat(3))
+            .seat_dead(Seat(4))
+            .seat_dead(Seat(5))
+            .seat_dead(Seat(6))
+            .seat_hp(Seat(0), 3, 5)
+            .seat_hp(Seat(7), 4, 4)
+            .start_at(Seat(0), Phase::Play)
+            .build()
+            .state(),
+        Seat(0),
+        314,
+    );
+
+    let v_before = eval.evaluate(&w_before_kill).lord_team;
+    let v_after = eval.evaluate(&w_after_kill).lord_team;
+    assert!(
+        v_after > v_before,
+        "Eliminating the last 1-HP Rebel while Renegade lives must increase LordTeam utility rather than dropping into a discontinuity cliff: before={v_before}, after={v_after}"
+    );
+}
+
+#[test]
+fn masochism_five_hp_lord_loses_potential_when_damaged_to_four_hp() {
+    let eval = StaticEvaluator::default();
+    let build = |lord_hp: i8| {
+        sample_world(
+            ScenarioBuilder::new(70_315)
+                .seat_role(Seat(0), Role::Lord)
+                .seat_role(Seat(7), Role::Renegade)
+                .seat_general(Seat(0), sgs_core::GeneralId(0)) // jie_caocao (Masochism)
+                .seat_general(Seat(7), sgs_core::GeneralId(4)) // jie_zhenji
+                .seat_dead(Seat(1))
+                .seat_dead(Seat(2))
+                .seat_dead(Seat(3))
+                .seat_dead(Seat(4))
+                .seat_dead(Seat(5))
+                .seat_dead(Seat(6))
+                .seat_hp(Seat(0), lord_hp, 5)
+                .seat_hp(Seat(7), 3, 3)
+                .start_at(Seat(7), Phase::Play)
+                .build()
+                .state(),
+            Seat(7),
+            315,
+        )
+    };
+    let s5 = eval.evaluate_seat_strengths(&build(5))[0];
+    let s4 = eval.evaluate_seat_strengths(&build(4))[0];
+    assert!(
+        s5 - s4 > 1.0,
+        "5-HP masochism Lord damaged to 4 HP must lose > 1.0 static strength (HP + masochism headroom) to avoid 1v1 Jianxiong stall loops: s5={s5}, s4={s4}"
+    );
+}
+
+#[test]
+fn renegade_phase_a_values_equipping_weapon_and_penalizes_self_indulgence() {
+    let eval = StaticEvaluator::default();
+    let make_base = |weapon_equipped: bool, self_indulged: bool| {
+        let mut b = ScenarioBuilder::new(70_316)
+            .seat_role(Seat(0), Role::Lord)
+            .seat_role(Seat(1), Role::Loyalist)
+            .seat_role(Seat(2), Role::Loyalist)
+            .seat_role(Seat(3), Role::Rebel)
+            .seat_role(Seat(4), Role::Rebel)
+            .seat_role(Seat(5), Role::Rebel)
+            .seat_role(Seat(6), Role::Rebel)
+            .seat_role(Seat(7), Role::Renegade)
+            .seat_general(Seat(0), sgs_core::GeneralId(17))
+            .seat_general(Seat(7), sgs_core::GeneralId(11))
+            .seat_hp(Seat(0), 4, 5)
+            .seat_hp(Seat(7), 4, 4)
+            .start_at(Seat(7), Phase::Play);
+        if weapon_equipped {
+            b = b.seat_equip(Seat(7), CardSpec::kind(CardKind::QinggangSword));
+        } else {
+            b = b.seat_hand(Seat(7), &[CardSpec::kind(CardKind::QinggangSword)]);
+        }
+        if self_indulged {
+            b = b.seat_judge(Seat(7), CardSpec::kind(CardKind::Indulgence), None);
+        }
+        sample_world(b.build().state(), Seat(7), 316)
+    };
+    let v_in_hand = eval.evaluate(&make_base(false, false)).renegade;
+    let v_equipped = eval.evaluate(&make_base(true, false)).renegade;
+    let v_indulged = eval.evaluate(&make_base(true, true)).renegade;
+    assert!(
+        v_equipped > v_in_hand,
+        "Phase A Renegade must value equipping a Weapon rather than penalizing it leaving hand: equipped={v_equipped}, in_hand={v_in_hand}"
+    );
+    assert!(
+        v_equipped > v_indulged,
+        "Phase A Renegade must penalize Indulgence in its own Judge Zone: clean={v_equipped}, indulged={v_indulged}"
+    );
+}
+
+#[test]
+fn renegade_phase_b_with_one_loyalist_retains_strong_attack_gradient() {
+    let eval = StaticEvaluator::default();
+    let build = |loy_hp: i8| {
+        sample_world(
+            ScenarioBuilder::new(70_317)
+                .seat_role(Seat(0), Role::Lord)
+                .seat_role(Seat(1), Role::Loyalist)
+                .seat_role(Seat(7), Role::Renegade)
+                .seat_general(Seat(0), sgs_core::GeneralId(17))
+                .seat_general(Seat(1), sgs_core::GeneralId(11))
+                .seat_general(Seat(7), sgs_core::GeneralId(9))
+                .seat_dead(Seat(2))
+                .seat_dead(Seat(3))
+                .seat_dead(Seat(4))
+                .seat_dead(Seat(5))
+                .seat_dead(Seat(6))
+                .seat_hp(Seat(0), 4, 5)
+                .seat_hp(Seat(1), loy_hp, 4)
+                .seat_hp(Seat(7), 3, 4)
+                .seat_hand(
+                    Seat(0),
+                    &[
+                        CardSpec::kind(CardKind::Jink),
+                        CardSpec::kind(CardKind::Slash),
+                        CardSpec::kind(CardKind::Peach),
+                    ],
+                )
+                .seat_hand(
+                    Seat(1),
+                    &[
+                        CardSpec::kind(CardKind::Jink),
+                        CardSpec::kind(CardKind::Slash),
+                        CardSpec::kind(CardKind::Jink),
+                    ],
+                )
+                .seat_hand(
+                    Seat(7),
+                    &[
+                        CardSpec::kind(CardKind::Jink),
+                        CardSpec::kind(CardKind::Slash),
+                    ],
+                )
+                .start_at(Seat(7), Phase::Play)
+                .build()
+                .state(),
+            Seat(7),
+            317,
+        )
+    };
+    let v3 = eval.evaluate(&build(3)).renegade;
+    let v2 = eval.evaluate(&build(2)).renegade;
+    assert!(
+        v2 - v3 > 0.025,
+        "Phase B Lord+Loyalist+Renegade must not saturate sigmoid: damaging Loyalist 3->2 HP should lift Renegade utility by > 0.025 (v3={v3}, v2={v2}, diff={})",
+        v2 - v3
+    );
+}
+
+#[test]
+fn three_player_endgame_rewards_damaging_weaker_opponent_over_hoarding_slash() {
+    let eval = StaticEvaluator::default();
+    let build = |ren_has_slash: bool, rebel_hp: i8| {
+        let mut b = ScenarioBuilder::new(70_318)
+            .seat_role(Seat(0), Role::Lord)
+            .seat_role(Seat(6), Role::Rebel)
+            .seat_role(Seat(7), Role::Renegade)
+            .seat_general(Seat(0), sgs_core::GeneralId(17))
+            .seat_general(Seat(6), sgs_core::GeneralId(10))
+            .seat_general(Seat(7), sgs_core::GeneralId(11))
+            .seat_dead(Seat(1))
+            .seat_dead(Seat(2))
+            .seat_dead(Seat(3))
+            .seat_dead(Seat(4))
+            .seat_dead(Seat(5))
+            .seat_hp(Seat(0), 5, 5) // stronger opponent
+            .seat_hp(Seat(6), rebel_hp, 4) // weaker opponent
+            .seat_hp(Seat(7), 4, 4)
+            .start_at(Seat(7), Phase::Play);
+        if ren_has_slash {
+            b = b.seat_hand(Seat(7), &[CardSpec::kind(CardKind::Slash)]);
+        }
+        sample_world(b.build().state(), Seat(7), 318)
+    };
+    let before = eval.evaluate(&build(true, 4)).renegade;
+    let after = eval.evaluate(&build(false, 3)).renegade;
+    assert!(
+        after > before,
+        "In 1v1v1, spending a Slash to deal 1 HP damage to the weaker opponent must strictly improve Renegade utility to avoid stall loops: before={before}, after={after}"
+    );
+}
