@@ -275,7 +275,8 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
-    use sgs_core::{MatchStatus, PromptKind, Replay};
+    use sgs_ai::{AiEngineMode, ROLE_PERM_COUNT};
+    use sgs_core::{HandNegEvidence, MatchStatus, PromptKind, Replay, Role, ViewEvent};
     use tempfile::TempDir;
     use tokio::time::timeout;
 
@@ -287,6 +288,11 @@ mod tests {
             .await
             .expect("timed out waiting for WsCommand")
             .expect("channel closed unexpectedly")
+    }
+
+    fn is_non_uniform_belief(belief: &[f64; ROLE_PERM_COUNT]) -> bool {
+        let uniform = 1.0 / (ROLE_PERM_COUNT as f64);
+        belief.iter().any(|&p| (p - uniform).abs() > 1e-6)
     }
 
     #[tokio::test]
@@ -308,7 +314,13 @@ mod tests {
             WsCommand::Send(ServerMessage::SessionAssigned { member_id, .. }) => member_id,
             other => panic!("expected SessionAssigned, got {other:?}"),
         };
-        let _ = recv_cmd(&mut rx).await; // Lobby RoomSnapshot
+        match recv_cmd(&mut rx).await {
+            WsCommand::Send(ServerMessage::RoomSnapshot { room }) => {
+                assert_eq!(room.settings, RoomSettings::default());
+                assert_eq!(room.settings.ai_max_think_ms, 2500);
+            }
+            other => panic!("expected Lobby RoomSnapshot, got {other:?}"),
+        }
 
         hub.handle_room_control(
             conn_id,
@@ -369,6 +381,25 @@ mod tests {
             }
         };
 
+        // Verify off-mutex spawn_blocking AI seats ran M4 FullSearch with non-uniform 105-dim beliefs.
+        let mut active_full_search_seats = 0usize;
+        for slot in hub.ai_seats.iter() {
+            let rt = slot.lock().expect("ai seat mutex");
+            if let Some(ai) = &rt.ai {
+                assert_eq!(ai.engine_mode(), AiEngineMode::FullSearch);
+                assert!(ai.observed_events() > 0);
+                assert!(
+                    is_non_uniform_belief(ai.public_belief()),
+                    "M4 FullSearch AiSeat must maintain non-uniform 105-dim Role belief"
+                );
+                active_full_search_seats += 1;
+            }
+        }
+        assert!(
+            active_full_search_seats >= 4,
+            "expected multiple AI seats to execute off-mutex FullSearch decisions"
+        );
+
         let (match_id, result, hash_hex, total_actions) = replay_ready;
         let json = fs::read_to_string(tmp.path().join(format!("{match_id}.json"))).unwrap();
         let replay = Replay::from_json(&json).expect("valid Replay JSON");
@@ -397,7 +428,12 @@ mod tests {
             WsCommand::Send(ServerMessage::SessionAssigned { member_id, .. }) => member_id,
             other => panic!("expected SessionAssigned, got {other:?}"),
         };
-        let _ = recv_cmd(&mut rx).await; // Lobby RoomSnapshot
+        match recv_cmd(&mut rx).await {
+            WsCommand::Send(ServerMessage::RoomSnapshot { room }) => {
+                assert_eq!(room.settings.ai_max_think_ms, 2500);
+            }
+            other => panic!("expected Lobby RoomSnapshot, got {other:?}"),
+        }
 
         hub.handle_room_control(
             conn_id,
@@ -417,12 +453,33 @@ mod tests {
         // run via spawn_blocking stateful AiSeats), then hands over via mid-match SetAiManaged(true).
         hub.handle_room_control(conn_id, true, RoomControl::StartMatch);
         let mut human_seat = None;
+        let mut human_role: Option<Role> = None;
         let mut took_over = false;
+        let mut collected_events: Vec<ViewEvent> = Vec::new();
+        let mut live_observer: Option<AiSeat> = None;
+        let mut non_neutral_snapshot: Option<(usize, HandNegEvidence)> = None;
         let match1_replay = loop {
             match recv_cmd(&mut rx).await {
-                WsCommand::Send(ServerMessage::GameFrame { view, .. }) => {
+                WsCommand::Send(ServerMessage::GameFrame { view, events, .. }) => {
                     if human_seat.is_none() {
                         human_seat = view.viewer_seat;
+                    }
+                    if human_role.is_none() {
+                        human_role = view.my_role;
+                    }
+                    if let Some(seat) = human_seat {
+                        let obs =
+                            live_observer.get_or_insert_with(|| AiSeat::new(seat, AiPreset::Fast));
+                        for ev in &events {
+                            collected_events.push(ev.clone());
+                            obs.observe(ev);
+                            if non_neutral_snapshot.is_none()
+                                && obs.hand_evidence() != &HandNegEvidence::neutral()
+                            {
+                                non_neutral_snapshot =
+                                    Some((collected_events.len(), *obs.hand_evidence()));
+                            }
+                        }
                     }
                     if let Some(prompt) = &view.my_prompt {
                         match &prompt.kind {
@@ -437,6 +494,16 @@ mod tests {
                                 );
                             }
                             _ if !took_over => {
+                                let seat = human_seat.expect("human seat known before Playing");
+                                // Confirm cold-start before mid-match SetAiManaged(true).
+                                {
+                                    let rt =
+                                        hub.ai_seats[seat.index()].lock().expect("ai seat mutex");
+                                    assert!(
+                                        rt.ai.is_none(),
+                                        "human-controlled seat must cold-start on mid-match takeover"
+                                    );
+                                }
                                 took_over = true;
                                 hub.handle_room_control(
                                     conn_id,
@@ -466,9 +533,19 @@ mod tests {
             "human must reach a Playing prompt and trigger mid-match SetAiManaged(true)"
         );
         let human_seat = human_seat.expect("human was assigned a seat");
+        let human_role = human_role.expect("human viewer must know its own Role");
 
-        // Verify the taken-over seat's RoomHub AiSeat actually absorbed match history & ran in gen 1.
-        let gen1_state = {
+        // Verify the taken-over seat's RoomHub AiSeat ran M4 FullSearch, rebuilt exact non-uniform
+        // 105-dim Role belief and HandNegEvidence from the emit-time ViewEvent log with zero amnesia.
+        let (
+            gen1,
+            gen1_preset,
+            gen1_engine_mode,
+            gen1_observed,
+            gen1_belief,
+            gen1_marginals,
+            gen1_evidence,
+        ) = {
             let rt = hub.ai_seats[human_seat.index()]
                 .lock()
                 .expect("ai seat mutex");
@@ -476,12 +553,57 @@ mod tests {
                 .ai
                 .as_ref()
                 .expect("RoomHub must instantiate stateful AiSeat for taken-over seat");
-            (rt.generation, ai.preset(), ai.observed_events())
+            (
+                rt.generation,
+                ai.preset(),
+                ai.engine_mode(),
+                ai.observed_events(),
+                *ai.public_belief(),
+                ai.role_marginals(human_role),
+                *ai.hand_evidence(),
+            )
         };
-        assert_eq!(gen1_state.1, AiPreset::Fast);
+        assert_eq!(gen1_preset, AiPreset::Fast);
+        assert_eq!(gen1_engine_mode, AiEngineMode::FullSearch);
         assert!(
-            gen1_state.2 > 0,
-            "stateful AiSeat must have observed emit-time ViewEvents from history"
+            gen1_observed > 0 && gen1_observed <= collected_events.len(),
+            "stateful AiSeat must have observed emit-time ViewEvents from history (observed={gen1_observed}, total={})",
+            collected_events.len()
+        );
+        assert!(
+            is_non_uniform_belief(&gen1_belief),
+            "cold-start takeover AiSeat must rebuild non-uniform 105-dim Role belief"
+        );
+
+        let mut online_ref = AiSeat::new(human_seat, AiPreset::Fast);
+        for ev in &collected_events[..gen1_observed] {
+            online_ref.observe(ev);
+        }
+        assert_eq!(
+            gen1_belief,
+            *online_ref.public_belief(),
+            "mid-match takeover rebuilt 105-dim Role belief must be bit-identical to online observer"
+        );
+        assert_eq!(
+            gen1_marginals,
+            online_ref.role_marginals(human_role),
+            "mid-match takeover rebuilt Role marginals must be bit-identical to online observer"
+        );
+        assert_eq!(
+            gen1_evidence,
+            *online_ref.hand_evidence(),
+            "mid-match takeover rebuilt HandNegEvidence must be bit-identical to online observer"
+        );
+
+        // Confirm non-neutral HandNegEvidence is tracked from emit-time ViewEvents and survives cold rebuild.
+        let (ev_prefix_len, expected_non_neutral) = non_neutral_snapshot
+            .expect("full 8-player match must produce non-neutral HandNegEvidence from ViewEvents");
+        let mut rebuilt_at_snapshot = AiSeat::new(human_seat, AiPreset::Fast);
+        rebuilt_at_snapshot.rebuild_from_history(&collected_events[..ev_prefix_len]);
+        assert_eq!(
+            *rebuilt_at_snapshot.hand_evidence(),
+            expected_non_neutral,
+            "cold-start rebuild_from_history must reproduce exact non-neutral HandNegEvidence"
         );
 
         let (m1_id, m1_res, m1_hash, m1_actions) = match1_replay;
@@ -546,10 +668,12 @@ mod tests {
         let mut saw_gen2_standard = false;
         for slot in hub.ai_seats.iter() {
             let rt = slot.lock().expect("ai seat mutex");
-            if rt.generation > gen1_state.0
+            if rt.generation > gen1
                 && let Some(ai) = &rt.ai
                 && ai.preset() == AiPreset::Standard
+                && ai.engine_mode() == AiEngineMode::FullSearch
                 && ai.observed_events() > 0
+                && is_non_uniform_belief(ai.public_belief())
             {
                 saw_gen2_standard = true;
             }
