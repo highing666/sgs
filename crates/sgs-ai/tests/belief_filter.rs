@@ -1015,3 +1015,278 @@ fn custom_belief_updater_seam_and_eval_context_hostility_integration() {
     });
     assert_eq!(before, noop_ai.role_marginals(Role::Lord));
 }
+
+#[test]
+fn positive_nullification_and_counter_nullification_update_role_posteriors_with_chain_polarity() {
+    let mut ai = AiSeat::new(Seat::LORD, AiPreset::Standard);
+    // Start Lord's Judge phase with an Indulgence in JudgeZone moving into ProcessingZone.
+    ai.observe(&ViewEvent::TurnStarted {
+        seat: Seat::LORD,
+        turn_count: 1,
+    });
+    ai.observe(&ViewEvent::CardUsed {
+        seat: Seat(3),
+        kind: CardKind::Indulgence,
+        cards: vec![CardId(1)],
+        targets: vec![Seat::LORD],
+    });
+    ai.observe(&ViewEvent::CardsMoved {
+        card_count: 1,
+        cards: Some(vec![CardId(1)]),
+        from: Zone::Hand(Seat(3)),
+        to: Zone::JudgeZone(Seat::LORD),
+        reason: MoveReason::Use,
+    });
+    // Give seats cards so holding probabilities are non-zero.
+    for s in 0..SEAT_COUNT {
+        ai.observe(&ViewEvent::CardsMoved {
+            card_count: 4,
+            cards: None,
+            from: Zone::DrawPile,
+            to: Zone::Hand(Seat(s)),
+            reason: MoveReason::Draw,
+        });
+    }
+
+    ai.observe(&ViewEvent::PhaseStarted {
+        seat: Seat::LORD,
+        phase: Phase::Judge,
+    });
+    ai.observe(&ViewEvent::CardsMoved {
+        card_count: 1,
+        cards: Some(vec![CardId(1)]),
+        from: Zone::JudgeZone(Seat::LORD),
+        to: Zone::ProcessingZone,
+        reason: MoveReason::Judge,
+    });
+
+    let before_first = ai.role_marginals(Role::Lord);
+    let seat2_loy_before = before_first[2][1];
+    let seat4_reb_before = before_first[4][2];
+
+    // 1. Seat(2) uses Nullification to CANCEL Indulgence on Lord (currently_effective = true):
+    //    helps Lord -> Seat(2) Loyalist probability MUST increase!
+    ai.observe(&ViewEvent::CardUsed {
+        seat: Seat(2),
+        kind: CardKind::Nullification,
+        cards: vec![CardId(10)],
+        targets: vec![],
+    });
+    let after_first = ai.role_marginals(Role::Lord);
+    assert!(
+        after_first[2][1] > seat2_loy_before + 0.05,
+        "positive Nullification saving Lord from Indulgence must raise Seat(2) Loyalist prob: before={seat2_loy_before:.4}, after={:.4}",
+        after_first[2][1]
+    );
+
+    // 2. Now Indulgence is ALREADY nullified (currently_effective = false).
+    //    Seat(5) passes counter-nullification: passing means letting Lord STAY saved!
+    //    Seat(5) must NOT lose Loyalist probability (in fact Loyalist prob should increase or hold,
+    //    and Lord passing on their own already-nullified Indulgence must NOT decay Lord's ev.nullify!).
+    let seat5_loy_before_pass = after_first[5][1];
+    let lord_nullify_before = ai.hand_evidence().seats[0].nullify;
+    ai.observe(&ViewEvent::ResponsePassed {
+        seat: Seat::LORD,
+        reason: RespondReason::Nullification,
+        target_seat: Some(Seat::LORD),
+        trick_kind: Some(CardKind::Indulgence),
+    });
+    assert!(
+        (ai.hand_evidence().seats[0].nullify - lord_nullify_before).abs() < 1e-6,
+        "Lord passing counter-nullification on already-nullified Indulgence must NOT decay ev.nullify: before={lord_nullify_before}, after={}",
+        ai.hand_evidence().seats[0].nullify
+    );
+    ai.observe(&ViewEvent::ResponsePassed {
+        seat: Seat(5),
+        reason: RespondReason::Nullification,
+        target_seat: Some(Seat::LORD),
+        trick_kind: Some(CardKind::Indulgence),
+    });
+    let after_counter_pass = ai.role_marginals(Role::Lord);
+    assert!(
+        after_counter_pass[5][1] >= seat5_loy_before_pass,
+        "passing counter-nullification on already-nullified Lord Indulgence must NOT penalize Seat(5) Loyalist prob: before={seat5_loy_before_pass:.4}, after={:.4}",
+        after_counter_pass[5][1]
+    );
+
+    // 3. Seat(4) plays counter-Nullification (currently_effective = false -> re-enables Indulgence on Lord!):
+    //    harms Lord -> Seat(4) Rebel probability MUST increase!
+    ai.observe(&ViewEvent::CardUsed {
+        seat: Seat(4),
+        kind: CardKind::Nullification,
+        cards: vec![CardId(11)],
+        targets: vec![],
+    });
+    let after_counter = ai.role_marginals(Role::Lord);
+    assert!(
+        after_counter[4][2] > seat4_reb_before + 0.05,
+        "counter-Nullification re-enabling Indulgence on Lord must raise Seat(4) Rebel prob: before={seat4_reb_before:.4}, after={:.4}",
+        after_counter[4][2]
+    );
+}
+
+#[test]
+fn positive_card_responded_for_hujia_and_jijiang_raises_loyalist_probability() {
+    // 1. Hujia (Wei Lord Cao Cao requests Jink; Seat(2) responds with Jink)
+    let mut ai_hujia = AiSeat::new(Seat::LORD, AiPreset::Standard);
+    let before_hujia = ai_hujia.role_marginals(Role::Lord)[2][1];
+    ai_hujia.observe(&ViewEvent::SkillTriggered {
+        seat: Seat::LORD,
+        skill_id: SkillId::Hujia,
+        timing: Timing::CardUsing,
+    });
+    ai_hujia.observe(&ViewEvent::CardResponded {
+        seat: Seat(2),
+        kind: CardKind::Jink,
+        cards: vec![CardId(20)],
+    });
+    let after_hujia = ai_hujia.role_marginals(Role::Lord)[2][1];
+    assert!(
+        after_hujia > before_hujia + 0.05,
+        "responding Jink to Lord's Hujia must raise Seat(2) Loyalist prob: before={before_hujia:.4}, after={after_hujia:.4}"
+    );
+
+    // 2. Jijiang (Shu Lord Liu Bei requests Slash; Seat(3) responds with Slash)
+    let mut ai_jijiang = AiSeat::new(Seat::LORD, AiPreset::Standard);
+    let before_jijiang = ai_jijiang.role_marginals(Role::Lord)[3][1];
+    ai_jijiang.observe(&ViewEvent::SkillTriggered {
+        seat: Seat::LORD,
+        skill_id: SkillId::Jijiang,
+        timing: Timing::PhasePlayStart,
+    });
+    ai_jijiang.observe(&ViewEvent::CardResponded {
+        seat: Seat(3),
+        kind: CardKind::Slash,
+        cards: vec![CardId(21)],
+    });
+    let after_jijiang = ai_jijiang.role_marginals(Role::Lord)[3][1];
+    assert!(
+        after_jijiang > before_jijiang + 0.04,
+        "responding Slash to Lord's Jijiang must raise Seat(3) Loyalist prob: before={before_jijiang:.4}, after={after_jijiang:.4}"
+    );
+}
+
+#[test]
+fn snatch_on_lord_judge_zone_raises_loyalist_prob_while_hand_snatch_lowers_it() {
+    // Case A: Seat(1) uses Snatch on Lord who has Indulgence in JudgeZone, and steals the JudgeZone card!
+    let mut ai_help = AiSeat::new(Seat::LORD, AiPreset::Standard);
+    ai_help.observe(&ViewEvent::CardsMoved {
+        card_count: 1,
+        cards: Some(vec![CardId(30)]),
+        from: Zone::DrawPile,
+        to: Zone::JudgeZone(Seat::LORD),
+        reason: MoveReason::Use,
+    });
+    let before_help = ai_help.role_marginals(Role::Lord)[1][1];
+    ai_help.observe(&ViewEvent::CardUsed {
+        seat: Seat(1),
+        kind: CardKind::Snatch,
+        cards: vec![CardId(31)],
+        targets: vec![Seat::LORD],
+    });
+    ai_help.observe(&ViewEvent::CardsMoved {
+        card_count: 1,
+        cards: Some(vec![CardId(30)]),
+        from: Zone::JudgeZone(Seat::LORD),
+        to: Zone::Hand(Seat(1)),
+        reason: MoveReason::Rule,
+    });
+    let after_help = ai_help.role_marginals(Role::Lord)[1][1];
+    assert!(
+        after_help > before_help + 0.05,
+        "Snatch removing Lord's JudgeZone delayed trick must raise Seat(1) Loyalist prob: before={before_help:.4}, after={after_help:.4}"
+    );
+
+    // Case B: Seat(1) uses Snatch on Lord who has Indulgence in JudgeZone, but steals from Lord's Hand instead!
+    let mut ai_harm = AiSeat::new(Seat::LORD, AiPreset::Standard);
+    ai_harm.observe(&ViewEvent::CardsMoved {
+        card_count: 2,
+        cards: None,
+        from: Zone::DrawPile,
+        to: Zone::Hand(Seat::LORD),
+        reason: MoveReason::Draw,
+    });
+    ai_harm.observe(&ViewEvent::CardsMoved {
+        card_count: 1,
+        cards: Some(vec![CardId(30)]),
+        from: Zone::DrawPile,
+        to: Zone::JudgeZone(Seat::LORD),
+        reason: MoveReason::Use,
+    });
+    let before_harm = ai_harm.role_marginals(Role::Lord)[1][1];
+    ai_harm.observe(&ViewEvent::CardUsed {
+        seat: Seat(1),
+        kind: CardKind::Snatch,
+        cards: vec![CardId(31)],
+        targets: vec![Seat::LORD],
+    });
+    ai_harm.observe(&ViewEvent::CardsMoved {
+        card_count: 1,
+        cards: None,
+        from: Zone::Hand(Seat::LORD),
+        to: Zone::Hand(Seat(1)),
+        reason: MoveReason::Rule,
+    });
+    let after_harm = ai_harm.role_marginals(Role::Lord)[1][1];
+    assert!(
+        after_harm < before_harm - 0.02,
+        "Snatch stealing from Lord's Hand despite JudgeZone card must lower Seat(1) Loyalist prob: before={before_harm:.4}, after={after_harm:.4}"
+    );
+}
+
+#[test]
+fn loyalist_inverse_planning_in_phase_b_rewards_attacking_renegade() {
+    // All 4 Rebels are dead (Seats 4, 5, 6, 7). Alive: Lord(0), unknown Seats 1, 2, 3 (2 Loyalists + 1 Renegade).
+    // Now Seat(1) Slashes Seat(3), and Seat(3) dies and reveals Role::Renegade? Even BEFORE death:
+    // Suppose Seat(1) is KNOWN to be attacking Seat(3), while Seat(2) is already dead Loyalist?
+    // Even cleaner: 1 Loyalist (Seat 2) is dead, 4 Rebels (Seats 4..=7) are dead.
+    // Surviving non-Lord seats: Seat(1) and Seat(3) — EXACTLY ONE is Loyalist and ONE is Renegade (50/50)!
+    // Seat(1) attacks Seat(3) (with Seat(0) Lord also in attack range, or vs Pass).
+    // Wait: if Seat(1) attacks Seat(3) when Lord(0) is in range (Seat 1 is distance 1 from Lord 0 and Seat 3 via horse/weapon?):
+    // Under pi1 (Seat 1 = Loyalist, Seat 3 = Renegade): attacking Seat 3 MUST beat Pass!
+    // Under pi2 (Seat 1 = Renegade, Seat 3 = Loyalist): attacking Seat 3 ALSO beats Pass,
+    // wait — compare Seat(1) attacking Seat(3) when ONLY Seat(1) is Loyalist vs Renegade:
+    // Actually: if Lord is at dist 1 from Seat 1, and Seat 3 is at dist 1 from Seat 1 (no horse, 3 alive seats: 0, 1, 3 -> dist(1,0)=1, dist(1,3)=1!):
+    // - If Seat 1 is Loyalist & Seat 3 is Renegade:
+    //   * Slash Seat 3 -> eff_d_lord_team - d_renegade > 0 (POSITIVE!)
+    //   * Slash Lord 0 -> VERY NEGATIVE
+    //   * Pass -> 0
+    //   So P(Slash Seat 3 | Seat 1 = Loyalist) is HIGH!
+    // - If Seat 1 is Renegade & Seat 3 is Loyalist (Phase B: 1v2 vs Lord+Loyalist):
+    //   * Slash Seat 3 -> d_renegade - eff_d_lord_team > 0
+    //   * Slash Lord 0 -> d_renegade - (eff_d_lord_team_with_lord_survival_bonus) >> Slash Seat 3!
+    //   So a Renegade prefers Slashing Lord(0) (higher survival weight!), whereas a Loyalist ONLY slashes Seat(3)!
+    // With the old bug (`eff_d_lord_team - d_rebel` when `alive_rebels == 0`), Loyalist scored Slash Seat 3 = -card_cost < Pass (0),
+    // which made Loyalist LESS likely to Slash Seat 3 than Pass!
+    let mut ai = AiSeat::new(Seat::LORD, AiPreset::Standard);
+    for dead_rebel in [Seat(4), Seat(5), Seat(6), Seat(7)] {
+        ai.observe(&ViewEvent::PlayerDied {
+            seat: dead_rebel,
+            killer: Some(Seat::LORD),
+            role: Role::Rebel,
+        });
+    }
+    ai.observe(&ViewEvent::PlayerDied {
+        seat: Seat(2),
+        killer: Some(Seat(4)),
+        role: Role::Loyalist,
+    });
+    // Now Seat(1) and Seat(3) are 50% Loyalist / 50% Renegade.
+    let before = ai.role_marginals(Role::Lord);
+    assert!((before[1][1] - 0.5).abs() < 1e-9);
+    assert!((before[3][3] - 0.5).abs() < 1e-9);
+
+    // Seat(1) Slashes Seat(3) (while Seat(0) Lord is right next to Seat(1) at dist 1!).
+    ai.observe(&ViewEvent::CardUsed {
+        seat: Seat(1),
+        kind: CardKind::Slash,
+        cards: vec![CardId(40)],
+        targets: vec![Seat(3)],
+    });
+    let after = ai.role_marginals(Role::Lord);
+    assert!(
+        after[1][1] > 0.55,
+        "in Phase B (alive_rebels == 0), Seat(1) Slashing Seat(3) instead of Lord(0) must raise P(Seat(1)=Loyalist), got {:.4}",
+        after[1][1]
+    );
+}

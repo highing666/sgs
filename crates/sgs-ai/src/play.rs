@@ -6,7 +6,9 @@ use sgs_core::{
     RangeBypassRule, SEAT_COUNT, Seat, SkillId, Suit, UsableSkillHint, card_def,
 };
 
-use crate::candidates::{CandidateBreadth, canonicalize_cards, trim_top_k_candidates};
+use crate::candidates::{
+    CandidateBreadth, canonicalize_cards, generate_spear_color_pairs, trim_top_k_candidates,
+};
 use crate::eval::{EvalContext, equip_cards, equip_quality, seat_has_active_skill, seat_view};
 
 /// Push a deduplicated candidate `Action` into `out`.
@@ -212,13 +214,15 @@ fn collect_card_candidates(
             collect_iron_chain_candidates(
                 ctx,
                 view,
-                hint.card_id,
-                &hint.valid_targets,
-                usize::from(hint.max_targets),
-                hint.can_recast,
-                None,
-                None,
-                breadth,
+                IronChainParams {
+                    card_id: hint.card_id,
+                    valid_targets: &hint.valid_targets,
+                    max_targets: usize::from(hint.max_targets),
+                    can_recast: hint.can_recast,
+                    as_card: None,
+                    skill_id: None,
+                    breadth,
+                },
                 out,
             );
         }
@@ -551,13 +555,15 @@ fn collect_skill_candidates(
                 collect_iron_chain_candidates(
                     ctx,
                     view,
-                    card.id,
-                    &skill.valid_targets,
-                    usize::from(skill.max_targets),
-                    skill.can_recast,
-                    skill.output_kind,
-                    Some(SkillId::Lianhuan),
-                    breadth,
+                    IronChainParams {
+                        card_id: card.id,
+                        valid_targets: &skill.valid_targets,
+                        max_targets: usize::from(skill.max_targets),
+                        can_recast: skill.can_recast,
+                        as_card: skill.output_kind,
+                        skill_id: Some(SkillId::Lianhuan),
+                        breadth,
+                    },
                     out,
                 );
                 if !breadth.is_tree()
@@ -1769,60 +1775,7 @@ fn collect_spear_candidates(
     }
 
     let cap = breadth.window_cap(9);
-    let reds: Vec<(i32, CardView)> = all_ranked
-        .iter()
-        .copied()
-        .filter(|&(_, c)| c.color == CardColor::Red)
-        .collect();
-    let blacks: Vec<(i32, CardView)> = all_ranked
-        .iter()
-        .copied()
-        .filter(|&(_, c)| c.color == CardColor::Black)
-        .collect();
-
-    // Collect explicit value-ranked pairs across Red+Red, Black+Black, and Colorless (Red+Black).
-    let mut pairs: Vec<(CardView, CardView)> = Vec::new();
-    let mut push_pair = |a: CardView, b: CardView| {
-        if a.id == b.id {
-            return;
-        }
-        let ordered = if a.id.0 < b.id.0 { (a, b) } else { (b, a) };
-        if !pairs
-            .iter()
-            .any(|&(x, y)| x.id == ordered.0.id && y.id == ordered.1.id)
-        {
-            pairs.push(ordered);
-        }
-    };
-
-    // 1. Cheapest overall pair
-    push_pair(all_ranked[0].1, all_ranked[1].1);
-    // 2. Explicit Red+Red pairs (bypasses RenwangShield + supports AllCardsRed range bypass)
-    if reds.len() >= 2 {
-        push_pair(reds[0].1, reds[1].1);
-        if !breadth.is_tree() && reds.len() >= 3 {
-            push_pair(reds[0].1, reds[2].1);
-        }
-    }
-    // 3. Explicit Black+Black pairs
-    if blacks.len() >= 2 {
-        push_pair(blacks[0].1, blacks[1].1);
-        if !breadth.is_tree() && blacks.len() >= 3 {
-            push_pair(blacks[0].1, blacks[2].1);
-        }
-    }
-    // 4. Explicit Colorless (Red+Black) pairs (bypasses RenwangShield!)
-    if !reds.is_empty() && !blacks.is_empty() {
-        push_pair(reds[0].1, blacks[0].1);
-        if !breadth.is_tree() {
-            if reds.len() >= 2 {
-                push_pair(reds[1].1, blacks[0].1);
-            }
-            if blacks.len() >= 2 {
-                push_pair(reds[0].1, blacks[1].1);
-            }
-        }
-    }
+    let pairs = generate_spear_color_pairs(&all_ranked, !breadth.is_tree());
 
     let target_limit = if breadth.is_tree() { 1 } else { 2 };
     let max_t = usize::from(skill.max_targets.max(1));
@@ -2288,20 +2241,32 @@ fn score_lijian_action(
     }
 }
 
-/// Medium Window 6: 【铁索连环】 & 【连环】 Top-K (`Recast`, 2-enemy chain, 1-ally unchain, mixed).
-#[allow(clippy::too_many_arguments)]
-fn collect_iron_chain_candidates(
-    ctx: &EvalContext,
-    view: &PlayerView,
+struct IronChainParams<'a> {
     card_id: CardId,
-    valid_targets: &[Seat],
+    valid_targets: &'a [Seat],
     max_targets: usize,
     can_recast: bool,
     as_card: Option<CardKind>,
     skill_id: Option<SkillId>,
     breadth: CandidateBreadth,
+}
+
+/// Medium Window 6: 【铁索连环】 & 【连环】 Top-K (`Recast`, 2-enemy chain, 1-ally unchain, mixed).
+fn collect_iron_chain_candidates(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    params: IronChainParams<'_>,
     out: &mut Vec<Action>,
 ) {
+    let IronChainParams {
+        card_id,
+        valid_targets,
+        max_targets,
+        can_recast,
+        as_card,
+        skill_id,
+        breadth,
+    } = params;
     let cap = breadth.window_cap(8);
     let mut unchained_enemies: Vec<(i32, Seat)> = valid_targets
         .iter()

@@ -277,6 +277,19 @@ impl AiSeat {
             .unwrap_or_else(|| self.preset.default_worker_threads())
     }
 
+    /// Actual physical worker thread count spawned for a given [`SearchBudget`].
+    ///
+    /// Under [`SearchBudget::FixedSimulations`], worker count is capped by the canonical logical
+    /// slot count (`12`) so single- and multi-threaded runs remain bit-identical.
+    #[inline]
+    pub fn effective_worker_threads_for(&self, budget: SearchBudget) -> usize {
+        let requested = self.effective_worker_threads();
+        match budget {
+            SearchBudget::FixedSimulations(_) => requested.clamp(1, mcts::CANONICAL_FIXED_SLOTS),
+            SearchBudget::TimeLimit(_) => requested,
+        }
+    }
+
     /// Replace the active [`PolicyPrior`] adapter on this `AiSeat`.
     pub fn set_prior(&mut self, prior: Box<dyn PolicyPrior>) {
         self.prior = prior;
@@ -443,7 +456,17 @@ impl AiSeat {
         breadth: CandidateBreadth,
         seed: u64,
     ) -> Vec<ScoredCandidate> {
-        let ctx = EvalContext::build(view, &self.observed, self.preset);
+        self.rank_candidates_with_observed(view, &self.observed, breadth, seed)
+    }
+
+    fn rank_candidates_with_observed(
+        &self,
+        view: &PlayerView,
+        observed: &ObservedState,
+        breadth: CandidateBreadth,
+        seed: u64,
+    ) -> Vec<ScoredCandidate> {
+        let ctx = EvalContext::build(view, observed, self.preset);
         let limit = breadth.max_candidates();
         // At root, generate a wider pool before prior scoring so custom priors see all primary
         // candidates, then truncate to `limit` after sorting by `(score, action_tie_key)`.
@@ -495,18 +518,13 @@ impl AiSeat {
 
         let ranked = if self.engine_mode == AiEngineMode::NoBeliefSearch {
             let neutral_obs = ObservedState::new();
-            let ctx = EvalContext::build(view, &neutral_obs, self.preset);
-            let limit = budget.effective_top_k(self.preset);
-            let raw =
-                generate_candidates_with_breadth(&ctx, view, CandidateBreadth::Root(limit.max(24)));
-            let mut scored = self.prior.score_candidates(&ctx, view, &raw);
-            scored.sort_by(|a, b| {
-                b.score.cmp(&a.score).then_with(|| {
-                    action_tie_key(seed, &b.action).cmp(&action_tie_key(seed, &a.action))
-                })
-            });
-            scored.truncate(limit);
-            scored
+            let top_k = budget.effective_top_k(self.preset);
+            self.rank_candidates_with_observed(
+                view,
+                &neutral_obs,
+                CandidateBreadth::Root(top_k),
+                seed,
+            )
         } else {
             self.top_k_candidates(view, budget, seed)
         };

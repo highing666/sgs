@@ -680,7 +680,7 @@ pub fn run_single_step_bench(
                     if root_candidates >= min_candidates {
                         seat_ai.set_engine_mode(engine_mode);
                         seat_ai.set_worker_threads(config.threads);
-                        let worker_threads = seat_ai.effective_worker_threads();
+                        let worker_threads = seat_ai.effective_worker_threads_for(budget);
 
                         if config.warmup_sims > 0 {
                             let _ = seat_ai.decide(

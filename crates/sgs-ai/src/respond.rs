@@ -2,11 +2,13 @@
 //! consuming authoritative server-computed `selectable_cards`, `usable_skills`, and `RespondReason`.
 
 use sgs_core::{
-    Action, CardColor, CardId, CardKind, CardView, NullifyContext, PlayerView, PromptKind,
-    RespondReason, Seat, SkillId,
+    Action, CardId, CardKind, CardView, NullifyContext, PlayerView, PromptKind, RespondReason,
+    Seat, SkillId,
 };
 
-use crate::candidates::{CandidateBreadth, canonicalize_cards, trim_top_k_candidates};
+use crate::candidates::{
+    CandidateBreadth, canonicalize_cards, generate_spear_color_pairs, trim_top_k_candidates,
+};
 use crate::eval::{EvalContext, equip_quality, is_masochism_general, seat_view};
 
 /// Generate bounded legal candidate `Action`s for `PromptKind::RespondCard`.
@@ -72,21 +74,7 @@ pub(crate) fn generate_respond_candidates(
                     .collect();
                 ranked.sort_by_key(|&(v, c)| (v, c.id.0));
 
-                let reds: Vec<(i32, CardView)> = ranked
-                    .iter()
-                    .copied()
-                    .filter(|&(_, c)| c.color == CardColor::Red)
-                    .collect();
-                let blacks: Vec<(i32, CardView)> = ranked
-                    .iter()
-                    .copied()
-                    .filter(|&(_, c)| c.color == CardColor::Black)
-                    .collect();
-
-                let mut push_pair = |a: CardView, b: CardView| {
-                    if a.id == b.id {
-                        return;
-                    }
+                for (a, b) in generate_spear_color_pairs(&ranked, !breadth.is_tree()) {
                     let act = Action::SubmitResponse {
                         cards: canonicalize_cards(vec![a.id, b.id]),
                         as_card: Some(hint.output_kind),
@@ -94,27 +82,6 @@ pub(crate) fn generate_respond_candidates(
                     };
                     if !out.contains(&act) {
                         out.push(act);
-                    }
-                };
-
-                // 1. Cheapest overall pair
-                push_pair(ranked[0].1, ranked[1].1);
-                // 2. Explicit Red+Red, Black+Black, and Colorless (Red+Black) pairs
-                if reds.len() >= 2 {
-                    push_pair(reds[0].1, reds[1].1);
-                }
-                if blacks.len() >= 2 {
-                    push_pair(blacks[0].1, blacks[1].1);
-                }
-                if !reds.is_empty() && !blacks.is_empty() {
-                    push_pair(reds[0].1, blacks[0].1);
-                    if !breadth.is_tree() {
-                        if reds.len() >= 2 {
-                            push_pair(reds[1].1, blacks[0].1);
-                        }
-                        if blacks.len() >= 2 {
-                            push_pair(reds[0].1, blacks[1].1);
-                        }
                     }
                 }
             }
@@ -265,6 +232,57 @@ fn response_cost(
     }
 }
 
+/// Shared decision inputs for evaluating whether to spend `Nullification` on an active trick.
+/// Used by both `respond.rs` (`HeuristicPrior`) and `mcts.rs` (`fold_deep_prompt`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct NullifyDecisionInput {
+    pub trick_kind: CardKind,
+    pub currently_effective: bool,
+    pub protect_target: bool,
+    pub hostile_target: bool,
+    pub strong_hostile_counter: bool,
+    pub target_vulnerable_to_strip: bool,
+    pub target_low_hp_for_aoe: bool,
+}
+
+/// Shared `Nullification` tactical decision matrix (normal & counter-nullification).
+pub(crate) fn should_use_nullification_core(input: NullifyDecisionInput) -> bool {
+    let is_beneficial = matches!(
+        input.trick_kind,
+        CardKind::ExNihilo | CardKind::AmazingGrace | CardKind::PeachGarden
+    );
+
+    if input.currently_effective {
+        if is_beneficial {
+            input.trick_kind == CardKind::ExNihilo && input.hostile_target
+        } else if input.protect_target {
+            match input.trick_kind {
+                CardKind::Indulgence
+                | CardKind::SupplyShortage
+                | CardKind::Lightning
+                | CardKind::Duel
+                | CardKind::FireAttack => true,
+                CardKind::Snatch | CardKind::Dismantlement => input.target_vulnerable_to_strip,
+                CardKind::SavageAssault | CardKind::ArcheryAttack => input.target_low_hp_for_aoe,
+                _ => false,
+            }
+        } else {
+            false
+        }
+    } else if is_beneficial {
+        input.trick_kind == CardKind::ExNihilo && input.protect_target
+    } else {
+        input.strong_hostile_counter
+            && matches!(
+                input.trick_kind,
+                CardKind::Indulgence
+                    | CardKind::SupplyShortage
+                    | CardKind::Duel
+                    | CardKind::FireAttack
+            )
+    }
+}
+
 fn should_use_nullification(
     ctx: &EvalContext,
     view: &PlayerView,
@@ -272,41 +290,18 @@ fn should_use_nullification(
     nullify: &NullifyContext,
     source_seat: Option<Seat>,
 ) -> bool {
-    let is_beneficial = matches!(
-        nullify.trick_kind,
-        CardKind::ExNihilo | CardKind::AmazingGrace | CardKind::PeachGarden
-    );
     let target = nullify.target_seat.or(source_seat);
     let target_hostility = target.map_or(0, |t| ctx.hostility(t));
-
-    if nullify.currently_effective {
-        if is_beneficial {
-            nullify.trick_kind == CardKind::ExNihilo && target_hostility >= 30
-        } else {
-            let protect = target == Some(me) || target_hostility <= -30;
-            if !protect {
-                return false;
-            }
-            match nullify.trick_kind {
-                CardKind::Indulgence
-                | CardKind::SupplyShortage
-                | CardKind::Lightning
-                | CardKind::Duel
-                | CardKind::FireAttack => true,
-                CardKind::Snatch | CardKind::Dismantlement => target.is_some_and(|t| {
-                    let sv = seat_view(view, t);
-                    sv.hand_count <= 2 || sv.equips.armor.is_some()
-                }),
-                CardKind::SavageAssault | CardKind::ArcheryAttack => {
-                    target.is_some_and(|t| seat_view(view, t).hp <= 2)
-                }
-                _ => false,
-            }
-        }
-    } else if is_beneficial {
-        nullify.trick_kind == CardKind::ExNihilo && (target == Some(me) || target_hostility <= -30)
-    } else {
-        matches!(nullify.trick_kind, CardKind::Indulgence | CardKind::Duel)
-            && target_hostility >= 60
-    }
+    should_use_nullification_core(NullifyDecisionInput {
+        trick_kind: nullify.trick_kind,
+        currently_effective: nullify.currently_effective,
+        protect_target: target == Some(me) || target_hostility <= -30,
+        hostile_target: target_hostility >= 30,
+        strong_hostile_counter: target_hostility >= 60,
+        target_vulnerable_to_strip: target.is_some_and(|t| {
+            let sv = seat_view(view, t);
+            sv.hand_count <= 2 || sv.equips.armor.is_some()
+        }),
+        target_low_hp_for_aoe: target.is_some_and(|t| seat_view(view, t).hp <= 2),
+    })
 }

@@ -5,9 +5,10 @@
 use sgs_core::{
     CardCategory, CardColor, CardId, CardKind, EquipSlot, GENERAL_COUNT, GeneralId, MatchResult,
     MatchStatus, Role, SEAT_COUNT, Seat, SimPlayerView, SimWorld, SkillId, SpecialPileKind, Suit,
-    card_def, limited_skill_bit,
+    card_def, general_def, limited_skill_bit, skill_meta,
 };
 
+use crate::eval::sim_player_has_active_skill;
 use crate::weights::EvalWeights;
 
 /// Normalized `[0.0, 1.0]` three-`Faction` value vector returned by [`Evaluator::evaluate`].
@@ -311,6 +312,57 @@ pub fn static_equip_value(
     }
 }
 
+/// Whether the board has transitioned into `Renegade` Phase B (1v1 endgame maximization).
+/// Shared between [`aggregate_faction_values`] and M4-4 analytic inverse planning.
+#[inline]
+pub(crate) const fn is_renegade_phase_b(
+    alive_rebels: u8,
+    alive_loyalists: u8,
+    alive_count: u8,
+    lord_alive: bool,
+    renegade_alive: bool,
+) -> bool {
+    (alive_rebels == 0 && alive_loyalists <= 1)
+        || (alive_count <= 3 && lord_alive && renegade_alive)
+}
+
+/// Asymmetric Phase A `Lord` danger penalty preventing `Renegade` Kingmaking while `Rebel`s live.
+/// Shared between [`aggregate_faction_values`] and M4-4 analytic inverse planning.
+#[inline]
+pub(crate) fn lord_danger_score(
+    lord_hp: i8,
+    lord_hand_len: usize,
+    alive_rebels: u8,
+    weights: &EvalWeights,
+) -> f32 {
+    if alive_rebels == 0 {
+        return 0.0;
+    }
+    if lord_hp <= 0 {
+        weights.renegade_lord_danger_penalty + weights.renegade_lord_hp1_extra_penalty + 4.5
+    } else if lord_hp == 1 {
+        let hand_risk = if lord_hand_len <= 1 { 1.2 } else { 0.0 };
+        weights.renegade_lord_danger_penalty + weights.renegade_lord_hp1_extra_penalty + hand_risk
+    } else if lord_hp == 2 {
+        let hand_risk = if lord_hand_len == 0 { 0.8 } else { 0.0 };
+        weights.renegade_lord_danger_penalty + hand_risk
+    } else if lord_hp == 3 && lord_hand_len == 0 {
+        0.25 * weights.renegade_lord_danger_penalty
+    } else {
+        0.0
+    }
+}
+
+/// Return the first unused `Limited Skill` owned by `general` according to `sgs_core::general_def`
+/// and `sgs_core::skill_meta` (zero allocations, ADR-0005 compliant).
+#[inline]
+pub(crate) fn unused_limited_skill(general: GeneralId, limited_used_mask: u32) -> Option<SkillId> {
+    general_def(general).skills.iter().copied().find(|&skill| {
+        skill_meta(skill).is_limited
+            && limited_skill_bit(skill).is_some_and(|bit| (limited_used_mask & bit) == 0)
+    })
+}
+
 /// Reusable normalized board summary for projecting 8-`Seat` strengths onto any `Role` assignment
 /// (shared between [`StaticEvaluator::evaluate`] and M4-4 analytic inverse planning).
 #[derive(Copy, Clone, Debug)]
@@ -393,8 +445,13 @@ pub fn aggregate_faction_values(input: &BoardFactionInput, weights: &EvalWeights
     let renegade = if !renegade_alive || !lord_alive {
         0.0
     } else {
-        let phase_b = (alive_rebels == 0 && alive_loyalists <= 1)
-            || (alive_count <= 3 && lord_alive && renegade_alive);
+        let phase_b = is_renegade_phase_b(
+            alive_rebels,
+            alive_loyalists,
+            alive_count,
+            lord_alive,
+            renegade_alive,
+        );
         if phase_b {
             let remaining_loyalist_str = (lord_team_strength
                 - input.strengths[Seat::LORD.index()].max(0.0)
@@ -406,23 +463,8 @@ pub fn aggregate_faction_values(input: &BoardFactionInput, weights: &EvalWeights
                 + rebel_strength;
             sigmoid(weights.renegade_phase_b_scale * (renegade_strength - opponent_strength))
         } else {
-            let lord_danger = if alive_rebels > 0 {
-                if input.lord_hp <= 1 {
-                    let hand_risk = if input.lord_hand_len <= 1 { 1.2 } else { 0.0 };
-                    weights.renegade_lord_danger_penalty
-                        + weights.renegade_lord_hp1_extra_penalty
-                        + hand_risk
-                } else if input.lord_hp == 2 {
-                    let hand_risk = if input.lord_hand_len == 0 { 0.8 } else { 0.0 };
-                    weights.renegade_lord_danger_penalty + hand_risk
-                } else if input.lord_hp == 3 && input.lord_hand_len == 0 {
-                    0.25 * weights.renegade_lord_danger_penalty
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
+            let lord_danger =
+                lord_danger_score(input.lord_hp, input.lord_hand_len, alive_rebels, weights);
 
             let imbalance = (lord_team_strength - rebel_strength).abs();
             let raw_phase_a = -lord_danger - weights.renegade_balance_lambda * imbalance
@@ -692,13 +734,15 @@ impl BoardScan {
                 faction_chained_count[f_idx] += 1;
             }
 
-            // Retrial generals: 1 = jie_simayi (Guicai), 30 = zhangjiao (Guidao).
-            if !p.skills_sealed && matches!(p.general, GeneralId(1) | GeneralId(30)) {
+            // Retrial skills (`Guicai` / `Guidao`) queried directly from `sgs_core` metadata.
+            if sim_player_has_active_skill(p, SkillId::Guicai)
+                || sim_player_has_active_skill(p, SkillId::Guidao)
+            {
                 faction_has_retrial[f_idx] = true;
             }
 
             // Elemental threats: FireSlash / ThunderSlash / FireAttack in hand, Fan equipped,
-            // wolong_zhuge (15, Huoji) with red card, or zhangjiao (30, Leiji) with Jink.
+            // `Huoji` with a red card, or `Leiji` with a Jink.
             let hand = world.hand(seat);
             let mut has_red = false;
             let mut has_jink = false;
@@ -727,11 +771,11 @@ impl BoardScan {
                 has_elemental_threat = true;
                 faction_has_fire_threat[f_idx] = true;
             }
-            if !p.skills_sealed && p.general == GeneralId(15) && has_red {
+            if sim_player_has_active_skill(p, SkillId::Huoji) && has_red {
                 has_elemental_threat = true;
                 faction_has_fire_threat[f_idx] = true;
             }
-            if !p.skills_sealed && p.general == GeneralId(30) && has_jink {
+            if sim_player_has_active_skill(p, SkillId::Leiji) && has_jink {
                 has_elemental_threat = true;
             }
         }
@@ -961,14 +1005,16 @@ fn score_general_archetype(
     let hand_len = world.hand(seat).len();
     let mut bonus = 0.0f32;
 
-    // Archetype 1: Masochism Core (jie_caocao, jie_simayi, jie_guojia, xunyu, caopi)
+    // Archetype 1: Masochism Core (Jianxiong, Fankui, Yiji, Jieming, Fangzhu)
     if profile.has(GeneralArchetype::Masochism) && !p.skills_sealed {
         if p.hp >= 2 {
             bonus += w.masochism_healthy_bonus * ((p.hp - 1).min(3) as f32);
-            if matches!(p.general, GeneralId(2) | GeneralId(5)) {
+            if sim_player_has_active_skill(p, SkillId::Yiji)
+                || sim_player_has_active_skill(p, SkillId::Jieming)
+            {
                 bonus += w.masochism_hand_synergy * ((hand_len.min(4) as f32) * 0.25 + 0.5);
             }
-            if p.general == GeneralId(6) {
+            if sim_player_has_active_skill(p, SkillId::Fangzhu) {
                 let mut unflipped_enemies = 0u8;
                 for &o in &ctx.players {
                     if o.alive && !o.turned_over && Faction::from_role(o.role) != faction {
@@ -984,95 +1030,87 @@ fn score_general_archetype(
     }
 
     // Archetype 2: Draw / Control Engine
-    if profile.has(GeneralArchetype::DrawEngine) {
-        if !p.skills_sealed {
-            bonus += w.draw_engine_base_bonus;
+    if profile.has(GeneralArchetype::DrawEngine) && !p.skills_sealed {
+        bonus += w.draw_engine_base_bonus;
+    }
+
+    // Archetype 4: Disruption / Card-Advantage Core base
+    if profile.has(GeneralArchetype::Disruption) && !p.skills_sealed {
+        bonus += w.disruption_base_bonus;
+    }
+
+    // Archetype 5: Team Sustain / Defense Core base
+    if profile.has(GeneralArchetype::TeamSustain) && !p.skills_sealed {
+        bonus += w.sustain_base_bonus;
+    }
+
+    // Skill-specific synergies driven strictly by `sgs_core::general_def` + `sgs_core::skill_meta`
+    // (ADR-0005: locked skills remain active under `Skill Seal`; non-locked skills deactivate).
+    for &skill in general_def(p.general).skills {
+        // Cards already stored in Lu Xun's `Qianxun` Special Pile still return to hand even if sealed.
+        if skill == SkillId::Qianxun {
+            let pile = world.special_pile_count(seat, SpecialPileKind::Qianxun);
+            bonus += (pile.min(6) as f32) * w.qianxun_pile_card_value;
+            continue;
         }
-        match p.general {
-            GeneralId(17) if !p.skills_sealed => {
-                // jie_sunquan (Zhiheng refresh)
+        if !sim_player_has_active_skill(p, skill) {
+            continue;
+        }
+        match skill {
+            // Draw / Control Engine skills
+            SkillId::Zhiheng => {
                 bonus += w.zhiheng_hand_refresh_bonus * (hand_len.min(5) as f32);
             }
-            GeneralId(13) => {
-                // zhugeliang (Kongcheng is a Locked Skill -> works even when skills_sealed!)
+            SkillId::Kongcheng => {
                 if hand_len == 0 {
                     bonus += w.kongcheng_empty_hand_bonus;
                 }
             }
-            GeneralId(4) if !p.skills_sealed => {
-                // jie_zhenji (Qingguo black cards)
+            SkillId::Qingguo => {
                 bonus += w.qingguo_black_card_bonus * (hand_stats.black_count.min(4) as f32);
             }
-            GeneralId(14) if !p.skills_sealed => {
-                // jie_huangyueying (Jizhi tricks)
+            SkillId::Jizhi => {
                 bonus += w.jizhi_trick_hand_bonus * (hand_stats.trick_count.min(4) as f32);
             }
-            GeneralId(22) => {
-                // jie_luxun (Qianxun Special Pile)
-                let pile = world.special_pile_count(seat, SpecialPileKind::Qianxun);
-                bonus += (pile.min(6) as f32) * w.qianxun_pile_card_value;
-            }
-            GeneralId(20) => {
-                // jie_zhouyu (Yingzi is a Locked Skill)
+            SkillId::Yingzi => {
                 bonus += 0.35 * w.draw_engine_base_bonus;
             }
-            _ => {}
-        }
-    }
-
-    // Archetype 3: Burst Weapon Core
-    if profile.has(GeneralArchetype::BurstWeapon) {
-        match p.general {
-            GeneralId(10) => {
-                // jie_zhangfei (Paoxiao is Locked Skill + paoxiao_pending_bonus)
+            // Burst Weapon Core skills
+            SkillId::Paoxiao => {
                 bonus += f32::from(p.paoxiao_pending_bonus) * w.paoxiao_pending_bonus_weight;
                 bonus += f32::from(hand_stats.slash_count.min(4)) * 0.18;
             }
-            GeneralId(19) => {
-                // jie_huanggai (Kurou hp >= 2 + Zhaxiang slash bonus)
-                if p.hp >= 2 && !p.skills_sealed {
+            SkillId::Kurou => {
+                if p.hp >= 2 {
                     bonus += w.kurou_healthy_bonus * ((p.hp - 1).min(2) as f32);
                 }
+            }
+            SkillId::Zhaxiang => {
                 bonus += f32::from(p.zhaxiang_slash_bonus) * w.zhaxiang_slash_bonus_weight;
             }
-            GeneralId(9) if !p.skills_sealed => {
-                // jie_guanyu (Wusheng red cards)
+            SkillId::Wusheng => {
                 bonus += f32::from(hand_stats.red_count.min(4)) * 0.14;
             }
-            GeneralId(27) => {
-                // jie_lvbu (Wushuang is Locked Skill)
+            SkillId::Wushuang => {
                 bonus += 0.35 + f32::from(hand_stats.slash_count.min(3)) * 0.16;
             }
-            GeneralId(25) if !p.skills_sealed => {
-                // taishici (Tianyi high-rank Pindian)
+            SkillId::Tianyi => {
                 bonus += f32::from(hand_stats.high_rank_count.min(3)) * 0.18;
             }
-            GeneralId(29) if !p.skills_sealed => {
-                // yuanshao (Luanji hand volume)
+            SkillId::Luanji => {
                 bonus += (hand_len.min(6) as f32) * w.luanji_hand_scale;
             }
-            _ => {}
-        }
-    }
-
-    // Archetype 4: Disruption / Card-Advantage Core
-    if profile.has(GeneralArchetype::Disruption) && !p.skills_sealed {
-        bonus += w.disruption_base_bonus;
-        match p.general {
-            GeneralId(18) => {
-                // jie_ganning (Qixi black cards)
+            // Disruption / Card-Advantage Core skills
+            SkillId::Qixi => {
                 bonus += f32::from(hand_stats.black_count.min(4)) * w.suit_resource_card_bonus;
             }
-            GeneralId(21) => {
-                // jie_daqiao (Guose diamond cards)
+            SkillId::Guose => {
                 bonus += f32::from(hand_stats.diamond_count.min(4)) * w.suit_resource_card_bonus;
             }
-            GeneralId(16) => {
-                // pangtong (Lianhuan club cards)
+            SkillId::Lianhuan => {
                 bonus += f32::from(hand_stats.club_count.min(3)) * w.suit_resource_card_bonus;
             }
-            GeneralId(24) => {
-                // lusu (Dimeng hand-diff leverage)
+            SkillId::Dimeng => {
                 let mut max_enemy_hand = 0usize;
                 let mut min_ally_hand = usize::MAX;
                 for (other_idx, &other_player) in ctx.players.iter().enumerate() {
@@ -1091,40 +1129,25 @@ fn score_general_archetype(
                     bonus += diff * w.dimeng_hand_diff_weight;
                 }
             }
-            GeneralId(30) => {
-                // zhangjiao (Guidao + Leiji spade/jink)
-                bonus += w.guidao_retrial_bonus
-                    + f32::from((hand_stats.spade_count + hand_stats.jink_count).min(4)) * 0.14;
-            }
-            GeneralId(1) => {
-                // jie_simayi (Guicai retrial)
+            SkillId::Guicai | SkillId::Guidao => {
                 bonus += w.guidao_retrial_bonus;
             }
-            _ => {}
-        }
-    }
-
-    // Archetype 5: Team Sustain / Defense Core
-    if profile.has(GeneralArchetype::TeamSustain) {
-        if !p.skills_sealed {
-            bonus += w.sustain_base_bonus;
-        }
-        match p.general {
-            GeneralId(23) if !p.skills_sealed => {
-                // sunshangxiang (Xiaoji equip bonus)
+            SkillId::Leiji => {
+                bonus += f32::from((hand_stats.spade_count + hand_stats.jink_count).min(4)) * 0.14;
+            }
+            // Team Sustain / Defense Core skills
+            SkillId::Xiaoji => {
                 bonus += f32::from(equip_count) * w.xiaoji_equip_bonus;
             }
-            GeneralId(15) => {
-                // wolong_zhuge (Bazhen is Locked Skill when armor slot empty + Kanpo black)
+            SkillId::Bazhen => {
                 if world.equip(seat, EquipSlot::Armor).is_none() {
                     bonus += w.bazhen_no_armor_bonus;
                 }
-                if !p.skills_sealed {
-                    bonus += f32::from(hand_stats.black_count.min(3)) * 0.18;
-                }
             }
-            GeneralId(26) if !p.skills_sealed => {
-                // huatuo (Jijiu red cards + wounded allies)
+            SkillId::Kanpo => {
+                bonus += f32::from(hand_stats.black_count.min(3)) * 0.18;
+            }
+            SkillId::Jijiu => {
                 let mut wounded_allies = 0u8;
                 for &o in &ctx.players {
                     if o.alive && Faction::from_role(o.role) == faction && o.hp < o.max_hp {
@@ -1135,12 +1158,10 @@ fn score_general_archetype(
                 bonus +=
                     f32::from(hand_stats.red_count.min(4)) * w.huatuo_red_wounded_bonus * ally_mult;
             }
-            GeneralId(31) => {
-                // jiaxu (Weimu is Locked Skill)
+            SkillId::Weimu => {
                 bonus += w.weimu_immunity_bonus;
             }
-            GeneralId(11) if !p.skills_sealed => {
-                // jie_zhaoyun (Longdan Slash/Jink flexibility)
+            SkillId::Longdan => {
                 bonus += f32::from((hand_stats.slash_count + hand_stats.jink_count).min(4)) * 0.12;
             }
             _ => {}
@@ -1148,37 +1169,20 @@ fn score_general_archetype(
     }
 
     // Archetype 6: Unused Limited Skill residual value (cleared to 0.0 immediately upon use!)
-    if profile.has(GeneralArchetype::LimitedSkill) {
+    if let Some(lim_skill) = unused_limited_skill(p.general, p.limited_used_mask) {
         let mut alive_enemies = 0u8;
         for &o in &ctx.players {
             if o.alive && Faction::from_role(o.role) != faction {
                 alive_enemies += 1;
             }
         }
-        match p.general {
-            GeneralId(16) => {
-                // pangtong: Niepan
-                if let Some(bit) = limited_skill_bit(SkillId::Niepan)
-                    && (p.limited_used_mask & bit) == 0
-                {
-                    bonus += w.limited_niepan_residual;
-                }
+        match lim_skill {
+            SkillId::Niepan => bonus += w.limited_niepan_residual,
+            SkillId::Luanwu => {
+                bonus += f32::from(alive_enemies.min(5)) * w.limited_luanwu_residual_per_enemy;
             }
-            GeneralId(31) => {
-                // jiaxu: Luanwu
-                if let Some(bit) = limited_skill_bit(SkillId::Luanwu)
-                    && (p.limited_used_mask & bit) == 0
-                {
-                    bonus += f32::from(alive_enemies.min(5)) * w.limited_luanwu_residual_per_enemy;
-                }
-            }
-            GeneralId(18) => {
-                // jie_ganning: Fenwei
-                if let Some(bit) = limited_skill_bit(SkillId::Fenwei)
-                    && (p.limited_used_mask & bit) == 0
-                {
-                    bonus += f32::from(alive_enemies.min(5)) * w.limited_fenwei_residual_per_enemy;
-                }
+            SkillId::Fenwei => {
+                bonus += f32::from(alive_enemies.min(5)) * w.limited_fenwei_residual_per_enemy;
             }
             _ => {}
         }
@@ -1209,14 +1213,8 @@ fn compute_renegade_sustain(
     if world.equip(seat, EquipSlot::DefensiveHorse).is_some() {
         sustain += 0.90;
     }
-    // Unused Limited Skill preservation bonus for Renegade.
-    if (p.general == GeneralId(16)
-        && limited_skill_bit(SkillId::Niepan).is_some_and(|b| (p.limited_used_mask & b) == 0))
-        || (p.general == GeneralId(31)
-            && limited_skill_bit(SkillId::Luanwu).is_some_and(|b| (p.limited_used_mask & b) == 0))
-        || (p.general == GeneralId(18)
-            && limited_skill_bit(SkillId::Fenwei).is_some_and(|b| (p.limited_used_mask & b) == 0))
-    {
+    // Unused Limited Skill preservation bonus for Renegade (deduplicated via `unused_limited_skill`).
+    if unused_limited_skill(p.general, p.limited_used_mask).is_some() {
         sustain += 1.50;
     }
     sustain

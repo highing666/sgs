@@ -3,8 +3,8 @@
 
 use sgs_core::{
     Action, CardColor, CardId, CardKind, CardView, EquipSlot, GeneralId, Phase, PlayerView, Role,
-    SEAT_COUNT, Seat, SeatPublicView, SimWorld, SkillBucket, SkillId, StableHasher, Suit,
-    ZoneCardPick, general_def, skill_meta,
+    SEAT_COUNT, Seat, SeatPublicView, SimPlayerView, SimWorld, SkillBucket, SkillId, StableHasher,
+    Suit, ZoneCardPick, general_def, skill_meta,
 };
 
 use crate::AiPreset;
@@ -17,22 +17,38 @@ pub(crate) fn general_has_skill(general: Option<GeneralId>, skill_id: SkillId) -
     general.is_some_and(|gid| general_def(gid).skills.contains(&skill_id))
 }
 
-/// Whether `sv` has `skill_id` active according to `sgs_core::GENERALS` and `sgs_core::skill_meta`.
+/// Whether `general` with seal status `skills_sealed` and `role` has `skill_id` active
+/// according to `sgs_core::GENERALS` and `sgs_core::skill_meta` (ADR-0005).
 /// Matches `sgs-core` `Skill Seal` semantics: sealing suppresses non-locked General skills only;
-/// `Locked Skill`s (such as `Weimu`, `Wushuang`, `Paoxiao`, and `Zhaxiang`) remain active.
+/// `Locked Skill`s (such as `Weimu`, `Wushuang`, `Paoxiao`, `Kongcheng`, `Yingzi`, `Bazhen`,
+/// and `Zhaxiang`) remain active.
+#[inline]
+pub(crate) fn has_active_general_skill(
+    general: Option<GeneralId>,
+    role: Option<Role>,
+    skills_sealed: bool,
+    skill_id: SkillId,
+) -> bool {
+    let meta = skill_meta(skill_id);
+    if meta.is_lord && role != Some(Role::Lord) {
+        return false;
+    }
+    if skills_sealed && meta.bucket == SkillBucket::General && !meta.is_locked {
+        return false;
+    }
+    general_has_skill(general, skill_id)
+}
+
+/// Whether `sv` has `skill_id` active according to `sgs_core::GENERALS` and `sgs_core::skill_meta`.
 #[inline]
 pub(crate) fn seat_has_active_skill(sv: &SeatPublicView, skill_id: SkillId) -> bool {
-    if !sv.alive {
-        return false;
-    }
-    let meta = skill_meta(skill_id);
-    if meta.is_lord && sv.role != Some(Role::Lord) {
-        return false;
-    }
-    if sv.skills_sealed && meta.bucket == SkillBucket::General && !meta.is_locked {
-        return false;
-    }
-    general_has_skill(sv.general, skill_id)
+    sv.alive && has_active_general_skill(sv.general, sv.role, sv.skills_sealed, skill_id)
+}
+
+/// Zero-allocation helper checking whether a sampled `SimPlayerView` has `skill_id` active.
+#[inline]
+pub(crate) fn sim_player_has_active_skill(p: SimPlayerView, skill_id: SkillId) -> bool {
+    p.alive && has_active_general_skill(Some(p.general), Some(p.role), p.skills_sealed, skill_id)
 }
 
 /// Deterministic SplitMix64 mixer for zero-dependency draft jitter.
@@ -287,6 +303,18 @@ pub struct EvalContext {
     active_judge: Option<ActiveJudge>,
 }
 
+struct EvalBuildInput<'a> {
+    me: Option<Seat>,
+    my_role: Role,
+    my_sv: Option<&'a SeatPublicView>,
+    alive_count: i32,
+    lord_hp: i8,
+    marginals: [[f64; 4]; SEAT_COUNT as usize],
+    active_slash_target: Option<Seat>,
+    active_judge: Option<ActiveJudge>,
+    preset: AiPreset,
+}
+
 impl EvalContext {
     /// Build a stateless `EvalContext` directly from a `PlayerView` (zero observed events).
     pub fn from_view(view: &PlayerView, preset: AiPreset) -> Self {
@@ -333,15 +361,17 @@ impl EvalContext {
             .or_else(|| infer_judge_from_view(view));
         Self::build_with_marginals(
             view,
-            me,
-            my_role,
-            my_sv,
-            alive_count,
-            lord_hp,
-            marginals,
-            observed.active_slash_target(),
-            active_judge,
-            preset,
+            EvalBuildInput {
+                me,
+                my_role,
+                my_sv,
+                alive_count,
+                lord_hp,
+                marginals,
+                active_slash_target: observed.active_slash_target(),
+                active_judge,
+                preset,
+            },
         )
     }
 
@@ -373,31 +403,32 @@ impl EvalContext {
 
         Self::build_with_marginals(
             view,
+            EvalBuildInput {
+                me,
+                my_role,
+                my_sv,
+                alive_count,
+                lord_hp,
+                marginals,
+                active_slash_target: None,
+                active_judge: infer_judge_from_view(view),
+                preset,
+            },
+        )
+    }
+
+    fn build_with_marginals(view: &PlayerView, input: EvalBuildInput<'_>) -> Self {
+        let EvalBuildInput {
             me,
             my_role,
             my_sv,
             alive_count,
             lord_hp,
             marginals,
-            None,
-            infer_judge_from_view(view),
+            active_slash_target,
+            active_judge,
             preset,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_with_marginals(
-        view: &PlayerView,
-        me: Option<Seat>,
-        my_role: Role,
-        my_sv: Option<&SeatPublicView>,
-        alive_count: i32,
-        lord_hp: i8,
-        marginals: [[f64; 4]; SEAT_COUNT as usize],
-        active_slash_target: Option<Seat>,
-        active_judge: Option<ActiveJudge>,
-        preset: AiPreset,
-    ) -> Self {
+        } = input;
         // 2. Precompute the 8-seat hostility vector & table-wide enemy/ally flags once.
         let mut hostility = [0i32; SEAT_COUNT as usize];
         let mut alive_others = 0u8;

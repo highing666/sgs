@@ -1444,3 +1444,230 @@ fn qiaobian_move_stages_and_glossary_semantics_are_deterministic_and_100_percent
         "Hand Ban must suppress Hand-only Spear Virtual Card conversion"
     );
 }
+
+#[test]
+fn qiaobian_trigger_scores_positively_in_draw_and_play_and_move_dest_targets_correctly() {
+    // 1. Phase::Draw trigger: Zhang He (Seat(1), Loyalist) with expendable card in hand,
+    //    and >= 2 hostile seats holding cards -> TriggerSkill(Qiaobian) MUST outscore Pass!
+    let mut draw_runner = ScenarioBuilder::new(9330)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_general(Seat(1), GeneralId(7)) // zhanghe (Qiaobian)
+        .enable_all_general_skills()
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(2), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(3), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(1), Phase::Draw)
+        .build();
+    let draw_prompt = draw_runner.expect_prompt(Seat(1));
+    assert!(matches!(
+        draw_prompt.kind,
+        sgs_core::PromptKind::ChooseTriggerSkill { .. }
+    ));
+    let draw_view = project_view(draw_runner.state(), ViewerScope::Seat(Seat(1)));
+    let mut ai_draw = AiSeat::new(Seat(1), AiPreset::Standard);
+    // Inform AI that Seat(2) and Seat(3) attacked Lord -> both are strongly hostile!
+    ai_draw.observe(&sgs_core::ViewEvent::CardUsed {
+        seat: Seat(2),
+        kind: CardKind::Slash,
+        cards: vec![CardId(1)],
+        targets: vec![Seat::LORD],
+    });
+    ai_draw.observe(&sgs_core::ViewEvent::CardUsed {
+        seat: Seat(3),
+        kind: CardKind::Slash,
+        cards: vec![CardId(2)],
+        targets: vec![Seat::LORD],
+    });
+    let draw_scored = ai_draw.top_k_candidates(&draw_view, SearchBudget::FixedSimulations(32), 77);
+    let qb_score = draw_scored
+        .iter()
+        .find(|c| {
+            c.action
+                == Action::TriggerSkill {
+                    skill_id: SkillId::Qiaobian,
+                }
+        })
+        .expect("Qiaobian trigger must be generated")
+        .score;
+    let pass_score = draw_scored
+        .iter()
+        .find(|c| c.action == Action::Pass)
+        .expect("Pass must be generated")
+        .score;
+    assert!(
+        qb_score > pass_score,
+        "Qiaobian Draw-phase trigger with >=2 hostile hand-holders must beat Pass: qb={qb_score}, pass={pass_score}"
+    );
+
+    // 2. Phase::Play trigger + QiaobianMoveDest for JudgeZone (Indulgence on Lord) vs EquipmentZone (Armor on Rebel):
+    //    Part A: Lord Seat(0) has Indulgence in JudgeZone -> Zhang He (Loyalist, Seat(1)) MUST
+    //    score TriggerSkill(Qiaobian) > Pass, AND when moving Lord's Indulgence at QiaobianMoveDest,
+    //    MUST place it onto a hostile seat (NOT onto an ally/self)!
+    let mut judge_runner = ScenarioBuilder::new(9331)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_general(Seat(1), GeneralId(7)) // zhanghe (Qiaobian)
+        .enable_all_general_skills()
+        .seat_judge(Seat(0), CardSpec::kind(CardKind::Indulgence), None)
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let play_prompt = judge_runner.expect_prompt(Seat(1));
+    assert!(matches!(
+        play_prompt.kind,
+        sgs_core::PromptKind::ChooseTriggerSkill { .. }
+    ));
+    let play_view = project_view(judge_runner.state(), ViewerScope::Seat(Seat(1)));
+    let mut ai_play = AiSeat::new(Seat(1), AiPreset::Standard);
+    // Make Seat(2) clearly the most hostile enemy and Seat(3) a proven ally (Loyalist who healed Lord).
+    ai_play.observe(&sgs_core::ViewEvent::CardUsed {
+        seat: Seat(2),
+        kind: CardKind::Slash,
+        cards: vec![CardId(1)],
+        targets: vec![Seat::LORD],
+    });
+    ai_play.observe(&sgs_core::ViewEvent::CardUsed {
+        seat: Seat(3),
+        kind: CardKind::Peach,
+        cards: vec![CardId(2)],
+        targets: vec![Seat::LORD],
+    });
+    let play_scored = ai_play.top_k_candidates(&play_view, SearchBudget::FixedSimulations(32), 78);
+    assert_eq!(
+        play_scored[0].action,
+        Action::TriggerSkill {
+            skill_id: SkillId::Qiaobian
+        },
+        "Qiaobian Play-phase trigger when Lord has Indulgence must rank #1, got {:?}",
+        play_scored
+    );
+
+    // Step through TriggerSkill(Qiaobian) -> QiaobianSkip -> QiaobianMoveSource(Seat(0)) ->
+    // ChooseZoneCard(Judge(0)) -> QiaobianMoveDest!
+    judge_runner.act(
+        Seat(1),
+        Action::TriggerSkill {
+            skill_id: SkillId::Qiaobian,
+        },
+    );
+    let skip_prompt = judge_runner.expect_prompt(Seat(1));
+    let skip_card = match skip_prompt.kind {
+        sgs_core::PromptKind::SelectCards {
+            selectable_cards, ..
+        } => selectable_cards[0],
+        other => panic!("expected QiaobianSkip SelectCards, got {other:?}"),
+    };
+    judge_runner.act(
+        Seat(1),
+        Action::ConfirmCards {
+            cards: vec![skip_card],
+        },
+    );
+    let _src_prompt = judge_runner.expect_prompt(Seat(1));
+    judge_runner.act(
+        Seat(1),
+        Action::ConfirmTargets {
+            targets: vec![Seat(0)],
+        },
+    );
+    let _pick_prompt = judge_runner.expect_prompt(Seat(1));
+    judge_runner.act(
+        Seat(1),
+        Action::PickZoneCard {
+            pick: sgs_core::ZoneCardPick::Judge { index: 0 },
+        },
+    );
+    let dest_prompt = judge_runner.expect_prompt(Seat(1));
+    let dest_view = project_view(judge_runner.state(), ViewerScope::Seat(Seat(1)));
+    let dest_scored = ai_play.top_k_candidates(&dest_view, SearchBudget::FixedSimulations(32), 79);
+    assert_all_legal_and_unique(
+        judge_runner.state(),
+        &dest_prompt,
+        &dest_scored
+            .iter()
+            .map(|c| c.action.clone())
+            .collect::<Vec<_>>(),
+        "QiaobianMoveDest Judge",
+    );
+    assert_eq!(
+        dest_scored[0].action,
+        Action::ConfirmTargets {
+            targets: vec![Seat(2)]
+        },
+        "QiaobianMoveDest moving Lord's Indulgence MUST target hostile Seat(2), NOT an ally! got {:?}",
+        dest_scored
+    );
+
+    // Part B: Moving enemy Seat(2)'s EightDiagram armor -> QiaobianMoveDest MUST target an allied/self seat (Lord Seat(0) or self Seat(1))!
+    let mut equip_runner = ScenarioBuilder::new(9332)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_general(Seat(1), GeneralId(7)) // zhanghe
+        .enable_all_general_skills()
+        .seat_equip(Seat(2), CardSpec::kind(CardKind::EightDiagram))
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let _ = equip_runner.expect_prompt(Seat(1));
+    equip_runner.act(
+        Seat(1),
+        Action::TriggerSkill {
+            skill_id: SkillId::Qiaobian,
+        },
+    );
+    let skip_p2 = equip_runner.expect_prompt(Seat(1));
+    let skip_c2 = match skip_p2.kind {
+        sgs_core::PromptKind::SelectCards {
+            selectable_cards, ..
+        } => selectable_cards[0],
+        other => panic!("expected QiaobianSkip SelectCards, got {other:?}"),
+    };
+    equip_runner.act(
+        Seat(1),
+        Action::ConfirmCards {
+            cards: vec![skip_c2],
+        },
+    );
+    let _ = equip_runner.expect_prompt(Seat(1));
+    equip_runner.act(
+        Seat(1),
+        Action::ConfirmTargets {
+            targets: vec![Seat(2)],
+        },
+    );
+    let _ = equip_runner.expect_prompt(Seat(1));
+    equip_runner.act(
+        Seat(1),
+        Action::PickZoneCard {
+            pick: sgs_core::ZoneCardPick::Equip {
+                slot: sgs_core::EquipSlot::Armor,
+            },
+        },
+    );
+    let eq_dest_prompt = equip_runner.expect_prompt(Seat(1));
+    let eq_dest_view = project_view(equip_runner.state(), ViewerScope::Seat(Seat(1)));
+    let eq_dest_scored =
+        ai_play.top_k_candidates(&eq_dest_view, SearchBudget::FixedSimulations(32), 80);
+    assert_all_legal_and_unique(
+        equip_runner.state(),
+        &eq_dest_prompt,
+        &eq_dest_scored
+            .iter()
+            .map(|c| c.action.clone())
+            .collect::<Vec<_>>(),
+        "QiaobianMoveDest Equip",
+    );
+    assert!(
+        matches!(
+            &eq_dest_scored[0].action,
+            Action::ConfirmTargets { targets } if targets.len() == 1 && (targets[0] == Seat(0) || targets[0] == Seat(1))
+        ),
+        "QiaobianMoveDest moving enemy EightDiagram MUST target Lord(0) or self(1), got {:?}",
+        eq_dest_scored[0]
+    );
+}
