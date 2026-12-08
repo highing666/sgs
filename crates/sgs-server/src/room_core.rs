@@ -35,6 +35,7 @@ pub(crate) struct RoomCoreConfig {
     pub admin_passcode: String,
     pub fixed_seed: Option<u64>,
     pub ai_min_step_delay_override_ms: Option<u32>,
+    pub ai_max_think_override_ms: Option<u32>,
     pub human_turn_timeout_override: Option<Duration>,
 }
 
@@ -245,6 +246,7 @@ impl Room {
 #[derive(Clone, Copy, Debug)]
 struct TimingOverrides {
     ai_delay_override_ms: Option<u32>,
+    ai_max_think_override_ms: Option<u32>,
     human_timeout_override: Option<Duration>,
 }
 
@@ -285,6 +287,7 @@ impl RoomCore {
             fixed_seed: config.fixed_seed,
             timing: TimingOverrides {
                 ai_delay_override_ms: config.ai_min_step_delay_override_ms,
+                ai_max_think_override_ms: config.ai_max_think_override_ms,
                 human_timeout_override: config.human_turn_timeout_override,
             },
             entropy,
@@ -1078,7 +1081,9 @@ impl RoomCore {
             return effects;
         }
 
-        let max_think_ms = room.settings.ai_max_think_ms;
+        let max_think_ms = timing
+            .ai_max_think_override_ms
+            .unwrap_or(room.settings.ai_max_think_ms);
         let ai_managed = room.ai_managed_map();
         let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
         let Some(session) = room.active_match.as_mut() else {
@@ -1169,7 +1174,9 @@ fn schedule_playing_tasks(room: &mut Room, timing: TimingOverrides, effects: &mu
     let ai_managed = room.ai_managed_map();
     let is_ai_managed = |mid: &MemberId| ai_managed.get(mid).copied().unwrap_or(false);
     let preset = room.settings.ai_preset;
-    let max_think_ms = room.settings.ai_max_think_ms;
+    let max_think_ms = timing
+        .ai_max_think_override_ms
+        .unwrap_or(room.settings.ai_max_think_ms);
     let min_delay_ms = timing
         .ai_delay_override_ms
         .unwrap_or(room.settings.ai_min_step_delay_ms);
@@ -1285,6 +1292,7 @@ mod tests {
             admin_passcode: "TEST-9876".to_owned(),
             fixed_seed,
             ai_min_step_delay_override_ms: Some(0),
+            ai_max_think_override_ms: None,
             human_turn_timeout_override: None,
         }
     }

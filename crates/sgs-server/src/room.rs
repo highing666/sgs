@@ -43,19 +43,8 @@ pub(crate) struct RoomHub {
 }
 
 impl RoomHub {
-    pub fn new(
-        admin_passcode: String,
-        replays_dir: PathBuf,
-        fixed_seed: Option<u64>,
-        ai_min_step_delay_override_ms: Option<u32>,
-        human_turn_timeout_override: Option<Duration>,
-    ) -> Self {
-        let core = RoomCore::new(RoomCoreConfig {
-            admin_passcode,
-            fixed_seed,
-            ai_min_step_delay_override_ms,
-            human_turn_timeout_override,
-        });
+    pub fn new(replays_dir: PathBuf, config: RoomCoreConfig) -> Self {
+        let core = RoomCore::new(config);
         Self {
             core: Arc::new(Mutex::new(core)),
             conns: Arc::new(Mutex::new(HashMap::new())),
@@ -299,11 +288,14 @@ mod tests {
     async fn room_hub_offloads_ai_and_persists_replay_to_disk_before_emitting_replay_ready() {
         let tmp = TempDir::new().unwrap();
         let hub = RoomHub::new(
-            "TEST-1234".to_owned(),
             tmp.path().to_path_buf(),
-            Some(2026_0501),
-            Some(0),
-            None,
+            RoomCoreConfig {
+                admin_passcode: "TEST-1234".to_owned(),
+                fixed_seed: Some(2026_0501),
+                ai_min_step_delay_override_ms: Some(0),
+                ai_max_think_override_ms: None,
+                human_turn_timeout_override: None,
+            },
         );
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -413,11 +405,14 @@ mod tests {
     async fn room_hub_drives_stateful_ai_seat_across_mid_match_takeover_and_rematch() {
         let tmp = TempDir::new().unwrap();
         let hub = RoomHub::new(
-            "TEST-5678".to_owned(),
             tmp.path().to_path_buf(),
-            Some(2026_0520),
-            Some(0),
-            None,
+            RoomCoreConfig {
+                admin_passcode: "TEST-5678".to_owned(),
+                fixed_seed: Some(2026_0520),
+                ai_min_step_delay_override_ms: Some(0),
+                ai_max_think_override_ms: None,
+                human_turn_timeout_override: None,
+            },
         );
 
         let (tx, mut rx) = mpsc::unbounded_channel();
