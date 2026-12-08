@@ -433,7 +433,7 @@ impl AiSeat {
                 );
                 sa.cmp(&sb).then_with(|| b.0.cmp(&a.0))
             })
-            .unwrap_or(GeneralId(0))
+            .unwrap_or(sgs_core::GENERALS[0].id)
     }
 
     /// Generate, score via `PolicyPrior`, and rank the Top-K legal candidates for `view.my_prompt`

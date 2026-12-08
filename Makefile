@@ -38,11 +38,19 @@ check-sandbox:
 		echo "ERROR: sgs-ai must not reference GameState (ADR-0002 / ADR-0006 zero-cheating isolation)" >&2; \
 		exit 1; \
 	fi
+	@if grep -rnE 'GeneralId\([0-9]+\)' crates/sgs-ai/src/ | grep -vE ':[0-9]+:[[:space:]]*//'; then \
+		echo "ERROR: sgs-ai must not hardcode raw GeneralId(n) literals (ADR-0005; use general_def/skill_meta)" >&2; \
+		exit 1; \
+	fi
+	@if grep -rnE 'allow\(.*too_many_arguments' crates/sgs-ai/src/; then \
+		echo "ERROR: sgs-ai must not suppress clippy::too_many_arguments (bundle parameter clumps into structs)" >&2; \
+		exit 1; \
+	fi
 	cargo clippy -p sgs-core --lib -- -D warnings
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
 	cargo test --workspace --exclude sgs-server
-	cargo test -p sgs-server --features ts-rs --lib
+	cargo check -p sgs-server --features ts-rs --tests
 	cargo test -p sgs-server --all-features --lib
 	cd web && npm run typecheck && npm run test && npm run build
 
@@ -61,6 +69,7 @@ check-deep:
 	cargo test --workspace --all-features
 	cargo run --release -p sgs-sim -- smoke
 	cargo run --release -p sgs-sim -- smoke --policy heuristic --games 100
+	cargo run --release -p sgs-sim -- smoke --policy ismcts --games 8 --sims 128
 	$(MAKE) check-e2e
 
 build-release:
