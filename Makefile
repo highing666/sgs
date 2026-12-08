@@ -67,9 +67,10 @@ check-e2e:
 
 check-deep:
 	cargo test --workspace --all-features
+	cargo test --release -p sgs-ai --test tactical_puzzles -- --ignored --nocapture
 	cargo run --release -p sgs-sim -- smoke
 	cargo run --release -p sgs-sim -- smoke --policy heuristic --games 100
-	cargo run --release -p sgs-sim -- smoke --policy ismcts --games 8 --sims 128
+	cargo run --release -p sgs-sim -- smoke --policy ismcts --preset fast --games 32 --sims 128
 	$(MAKE) check-e2e
 
 build-release:
