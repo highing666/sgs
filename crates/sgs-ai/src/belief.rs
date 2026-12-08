@@ -4,15 +4,24 @@
 use sgs_core::{
     CardColor, CardKind, EquipSlot, GameRng, GeneralId, HandNegEvidence, MIN_NEG_EVIDENCE_WEIGHT,
     Phase, Rank, RespondReason, Role, SEAT_COUNT, Seat, SkillId, SpecialPileKind, Suit, ViewEvent,
-    Zone, card_def, limited_skill_bit,
+    Zone, card_def,
 };
 
 use crate::draft::role_prior_multipliers;
+use crate::eval::general_has_skill;
 use crate::evaluator::{
-    GeneralArchetype, effective_hp_value, general_archetype_profile, static_equip_value,
+    GeneralArchetype, effective_hp_value, general_archetype_profile, is_renegade_phase_b,
+    lord_danger_score, static_equip_value, unused_limited_skill,
 };
 use crate::observed::{JudgeSource, PendingSkill, PublicBoardShadow, PublicSeatShadow};
 use crate::weights::EvalWeights;
+
+/// Bundled per-event update context eliminating repeated `(shadow, belief, weights)` data clumps.
+struct BeliefCtx<'a> {
+    shadow: &'a PublicBoardShadow,
+    belief: &'a mut BeliefState,
+    weights: &'a EvalWeights,
+}
 
 /// Exact number of legal hidden `Role` permutations across the 7 non-`Lord` seats:
 /// `7! / (2! * 4! * 1!) = 105` (`2 Loyalist, 4 Rebel, 1 Renegade`).
@@ -464,24 +473,23 @@ impl BayesianBeliefUpdater {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn on_card_used(
         &self,
-        shadow: &PublicBoardShadow,
+        ctx: &mut BeliefCtx<'_>,
         seat: Seat,
         kind: CardKind,
         cards: &[sgs_core::CardId],
         targets: &[Seat],
-        belief: &mut BeliefState,
-        weights: &EvalWeights,
     ) {
+        let shadow = ctx.shadow;
+        let weights = ctx.weights;
         // Lijian forces a virtual Duel (`cards.is_empty()`): attribute to Diao Chan, NOT the forced duel user!
         if let Some(PendingSkill::Lijian { actor }) = shadow.pending_skill()
             && kind == CardKind::Duel
             && cards.is_empty()
             && let Some(&defender) = targets.first()
         {
-            self.infer_lijian(shadow, actor, defender, seat, belief, weights);
+            self.infer_lijian(ctx, actor, defender, seat);
             return;
         }
 
@@ -533,7 +541,7 @@ impl BayesianBeliefUpdater {
                 }
                 if found_obs {
                     let _ = set.push_pass();
-                    update_from_counterfactuals(shadow, seat, &set, None, belief, weights);
+                    update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
                 }
             }
             CardKind::Duel => {
@@ -565,7 +573,7 @@ impl BayesianBeliefUpdater {
                 }
                 if found_obs {
                     let _ = set.push_pass();
-                    update_from_counterfactuals(shadow, seat, &set, None, belief, weights);
+                    update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
                 }
             }
             CardKind::FireAttack => {
@@ -607,7 +615,7 @@ impl BayesianBeliefUpdater {
                 }
                 if found_obs {
                     let _ = set.push_pass();
-                    update_from_counterfactuals(shadow, seat, &set, None, belief, weights);
+                    update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
                 }
             }
             CardKind::Snatch => {
@@ -617,32 +625,18 @@ impl BayesianBeliefUpdater {
                 if obs_target == seat {
                     return;
                 }
-                // If target has a Judge Zone trick, defer to CardsMoved or treat conservatively?
-                // Snatching from a seat with no judge zone is clearly hostile.
+                // If target has a Judge Zone card, defer to `CardsMoved` via `pending_disrupt`
+                // so snatching an ally's delayed trick is recognized as HELPFUL!
                 if !shadow.seat(obs_target).judge_zone.is_empty() {
                     return;
                 }
-                let mut set = CounterfactualSet::new();
-                let mut found_obs = false;
-                for s in 0..SEAT_COUNT {
-                    let t = Seat(s);
-                    if t == seat || !shadow.seat(t).alive {
-                        continue;
-                    }
-                    let mut cf = Counterfactual::default();
-                    cf.delta_s[t.index()] = -1.25 * card_cost;
-                    cf.delta_s[seat.index()] = 0.35 * card_cost;
-                    if let Some(idx) = set.push(cf)
-                        && t == obs_target
-                    {
-                        set.obs_idx = idx;
-                        found_obs = true;
-                    }
-                }
-                if found_obs {
-                    let _ = set.push_pass();
-                    update_from_counterfactuals(shadow, seat, &set, None, belief, weights);
-                }
+                self.infer_single_target_disrupt(
+                    ctx,
+                    seat,
+                    obs_target,
+                    1.25 * card_cost,
+                    -0.35 * card_cost,
+                );
             }
             CardKind::Dismantlement => {
                 let Some(&obs_target) = targets.first() else {
@@ -657,14 +651,43 @@ impl BayesianBeliefUpdater {
                     return;
                 }
                 self.infer_single_target_disrupt(
-                    shadow,
+                    ctx,
                     seat,
                     obs_target,
                     1.15 * card_cost,
                     card_cost,
-                    belief,
-                    weights,
                 );
+            }
+            CardKind::Nullification => {
+                let Some(active) = shadow.active_trick() else {
+                    return;
+                };
+                let Some(target) = active.current_target() else {
+                    return;
+                };
+                if target == seat {
+                    return;
+                }
+                let trick_delta =
+                    trick_impact_on_target(shadow.seat(target), active.trick_kind, weights);
+                if trick_delta.abs() < 1e-4 {
+                    return;
+                }
+                let delta = if active.nullify_chain_effective {
+                    -trick_delta
+                } else {
+                    trick_delta
+                };
+                let mut set = CounterfactualSet::new();
+                let mut nullify = Counterfactual::default();
+                nullify.delta_s[target.index()] = delta;
+                nullify.delta_s[seat.index()] = -1.10 * card_cost;
+                if target == Seat::LORD && trick_delta < 0.0 && shadow.seat(Seat::LORD).hp <= 2 {
+                    nullify.lord_hp_delta = if delta > 0.0 { 1 } else { -1 };
+                }
+                set.obs_idx = set.push(nullify).unwrap_or(0);
+                let _ = set.push_pass();
+                update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
             }
             CardKind::Indulgence => {
                 let Some(&obs_target) = targets.first() else {
@@ -698,7 +721,7 @@ impl BayesianBeliefUpdater {
                 }
                 if found_obs {
                     let _ = set.push_pass();
-                    update_from_counterfactuals(shadow, seat, &set, None, belief, weights);
+                    update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
                 }
             }
             CardKind::SupplyShortage => {
@@ -730,7 +753,7 @@ impl BayesianBeliefUpdater {
                 }
                 if found_obs {
                     let _ = set.push_pass();
-                    update_from_counterfactuals(shadow, seat, &set, None, belief, weights);
+                    update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
                 }
             }
             CardKind::Collateral => {
@@ -755,7 +778,7 @@ impl BayesianBeliefUpdater {
                 obs.delta_s[seat.index()] = -0.4 * card_cost;
                 set.obs_idx = set.push(obs).unwrap_or(0);
                 let _ = set.push_pass();
-                update_from_counterfactuals(shadow, seat, &set, None, belief, weights);
+                update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
             }
             CardKind::Peach => {
                 // Healing another seat (e.g. dying Peach save) is a very strong ally/Lord-support signal.
@@ -775,7 +798,7 @@ impl BayesianBeliefUpdater {
                 }
                 set.obs_idx = set.push(obs).unwrap_or(0);
                 let _ = set.push_pass();
-                update_from_counterfactuals(shadow, seat, &set, None, belief, weights);
+                update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
             }
             CardKind::IronChain => {
                 if targets.is_empty() {
@@ -797,7 +820,7 @@ impl BayesianBeliefUpdater {
                 obs.delta_s[seat.index()] = -0.7 * card_cost;
                 set.obs_idx = set.push(obs).unwrap_or(0);
                 let _ = set.push_pass();
-                update_from_counterfactuals(shadow, seat, &set, None, belief, weights);
+                update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
             }
             CardKind::SavageAssault | CardKind::ArcheryAttack => {
                 let mut set = CounterfactualSet::new();
@@ -811,13 +834,13 @@ impl BayesianBeliefUpdater {
                     if t == seat || !p.alive {
                         continue;
                     }
-                    // Skip VineArmor and Weimu (Jia Xu on black AOE).
+                    // Skip VineArmor and Weimu (Locked Skill immune to black tricks).
                     if p.equip(EquipSlot::Armor)
                         .is_some_and(|cid| card_def(cid).kind == CardKind::VineArmor)
                     {
                         continue;
                     }
-                    if is_black && p.general == Some(GeneralId(31)) {
+                    if is_black && general_has_skill(p.general, SkillId::Weimu) {
                         continue;
                     }
                     let hit_prob = if p.hand_count == 0 {
@@ -835,7 +858,7 @@ impl BayesianBeliefUpdater {
                 obs.delta_s[seat.index()] = -card_cost;
                 set.obs_idx = set.push(obs).unwrap_or(0);
                 let _ = set.push_pass();
-                update_from_counterfactuals(shadow, seat, &set, None, belief, weights);
+                update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
             }
             CardKind::PeachGarden => {
                 let mut set = CounterfactualSet::new();
@@ -854,28 +877,67 @@ impl BayesianBeliefUpdater {
                 obs.delta_s[seat.index()] -= card_cost;
                 set.obs_idx = set.push(obs).unwrap_or(0);
                 let _ = set.push_pass();
-                update_from_counterfactuals(shadow, seat, &set, None, belief, weights);
+                update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
             }
             _ => {}
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn on_card_responded(&self, ctx: &mut BeliefCtx<'_>, seat: Seat, kind: CardKind) {
+        if seat == Seat::LORD {
+            return;
+        }
+        let shadow = ctx.shadow;
+        let weights = ctx.weights;
+        let Some(chain) = shadow.pending_lord_chain() else {
+            return;
+        };
+        if seat == chain.lord {
+            return;
+        }
+        let card_cost = avg_card_value(weights);
+        match chain.skill_id {
+            SkillId::Hujia if kind == CardKind::Jink => {
+                let mut set = CounterfactualSet::new();
+                let mut help = Counterfactual::default();
+                help.delta_s[chain.lord.index()] =
+                    -hp_damage_delta(shadow.seat(chain.lord), 1, weights);
+                help.delta_s[seat.index()] = -card_cost;
+                if chain.lord == Seat::LORD {
+                    help.lord_hp_delta = 1;
+                }
+                set.obs_idx = set.push(help).unwrap_or(0);
+                let _ = set.push_pass();
+                update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
+            }
+            SkillId::Jijiang if kind.is_slash() => {
+                let mut set = CounterfactualSet::new();
+                let mut help = Counterfactual::default();
+                help.delta_s[chain.lord.index()] = 1.35 * card_cost;
+                help.delta_s[seat.index()] = -card_cost;
+                set.obs_idx = set.push(help).unwrap_or(0);
+                let _ = set.push_pass();
+                update_from_counterfactuals(shadow, seat, &set, None, ctx.belief, weights);
+            }
+            _ => {}
+        }
+    }
+
     fn on_response_passed(
         &self,
-        shadow: &PublicBoardShadow,
+        ctx: &mut BeliefCtx<'_>,
         seat: Seat,
         reason: RespondReason,
         target_seat: Option<Seat>,
         trick_kind: Option<CardKind>,
-        belief: &mut BeliefState,
-        weights: &EvalWeights,
     ) {
         if seat == Seat::LORD {
             return;
         }
+        let shadow = ctx.shadow;
+        let weights = ctx.weights;
         let hand_count = shadow.seat(seat).hand_count;
-        let ev = belief.hand_evidence.seats[seat.index()];
+        let ev = ctx.belief.hand_evidence.seats[seat.index()];
         let card_cost = avg_card_value(weights);
 
         match reason {
@@ -899,7 +961,7 @@ impl BayesianBeliefUpdater {
                 }
                 let _ = set.push(save);
                 set.obs_idx = set.push_pass().unwrap_or(1);
-                update_from_counterfactuals(shadow, seat, &set, Some(p_hold), belief, weights);
+                update_from_counterfactuals(shadow, seat, &set, Some(p_hold), ctx.belief, weights);
             }
             RespondReason::Nullification => {
                 let Some(target) = target_seat else {
@@ -912,8 +974,14 @@ impl BayesianBeliefUpdater {
                 if trick_delta.abs() < 1e-4 {
                     return;
                 }
-                // Passing Nullification on a harmful trick against self reveals card absence, not role.
-                if target == seat && trick_delta < 0.0 {
+                let currently_effective = shadow.active_trick_nullify_effective_for(target, kind);
+                let delta = if currently_effective {
+                    -trick_delta
+                } else {
+                    trick_delta
+                };
+                // Passing Nullification when playing it would have HELPED self reveals card absence, not role.
+                if target == seat && delta > 0.0 {
                     return;
                 }
                 let p_hold = hold_probability(hand_count, P_SINGLE_NULLIFY, f64::from(ev.nullify));
@@ -922,15 +990,14 @@ impl BayesianBeliefUpdater {
                 }
                 let mut set = CounterfactualSet::new();
                 let mut nullify = Counterfactual::default();
-                // Nullifying negates `trick_delta` on `target` at the cost of 1 Nullification card.
-                nullify.delta_s[target.index()] = -trick_delta;
+                nullify.delta_s[target.index()] = delta;
                 nullify.delta_s[seat.index()] = -1.10 * card_cost;
                 if target == Seat::LORD && trick_delta < 0.0 && shadow.seat(Seat::LORD).hp <= 2 {
-                    nullify.lord_hp_delta = 1;
+                    nullify.lord_hp_delta = if delta > 0.0 { 1 } else { -1 };
                 }
                 let _ = set.push(nullify);
                 set.obs_idx = set.push_pass().unwrap_or(1);
-                update_from_counterfactuals(shadow, seat, &set, Some(p_hold), belief, weights);
+                update_from_counterfactuals(shadow, seat, &set, Some(p_hold), ctx.belief, weights);
             }
             RespondReason::Hujia => {
                 let target = target_seat.unwrap_or(Seat::LORD);
@@ -947,7 +1014,7 @@ impl BayesianBeliefUpdater {
                 }
                 let _ = set.push(help);
                 set.obs_idx = set.push_pass().unwrap_or(1);
-                update_from_counterfactuals(shadow, seat, &set, Some(p_hold), belief, weights);
+                update_from_counterfactuals(shadow, seat, &set, Some(p_hold), ctx.belief, weights);
             }
             RespondReason::Jijiang => {
                 let target = target_seat.unwrap_or(Seat::LORD);
@@ -961,7 +1028,7 @@ impl BayesianBeliefUpdater {
                 help.delta_s[seat.index()] = -card_cost;
                 let _ = set.push(help);
                 set.obs_idx = set.push_pass().unwrap_or(1);
-                update_from_counterfactuals(shadow, seat, &set, Some(p_hold), belief, weights);
+                update_from_counterfactuals(shadow, seat, &set, Some(p_hold), ctx.belief, weights);
             }
             RespondReason::Songwei => {
                 // Songwei requires ZERO hand cards (pure voluntary Lord draw on black Judge): p_hold = 1.0!
@@ -971,26 +1038,25 @@ impl BayesianBeliefUpdater {
                 help.delta_s[target.index()] = 1.25 * card_cost;
                 let _ = set.push(help);
                 set.obs_idx = set.push_pass().unwrap_or(1);
-                update_from_counterfactuals(shadow, seat, &set, Some(1.0), belief, weights);
+                update_from_counterfactuals(shadow, seat, &set, Some(1.0), ctx.belief, weights);
             }
             _ => {}
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn on_judge_retried(
         &self,
-        shadow: &PublicBoardShadow,
+        ctx: &mut BeliefCtx<'_>,
         judge_seat: Seat,
         retrier: Seat,
         new_suit: Suit,
         new_rank: Rank,
-        belief: &mut BeliefState,
-        weights: &EvalWeights,
     ) {
         if retrier == Seat::LORD || retrier == judge_seat {
             return;
         }
+        let shadow = ctx.shadow;
+        let weights = ctx.weights;
         let Some(aj) = shadow.active_judge() else {
             return;
         };
@@ -1022,46 +1088,57 @@ impl BayesianBeliefUpdater {
         }
         set.obs_idx = set.push(obs).unwrap_or(0);
         let _ = set.push_pass();
-        update_from_counterfactuals(shadow, retrier, &set, None, belief, weights);
+        update_from_counterfactuals(shadow, retrier, &set, None, ctx.belief, weights);
     }
 
     fn on_cards_moved_for_skills(
         &self,
-        shadow: &PublicBoardShadow,
+        ctx: &mut BeliefCtx<'_>,
         card_count: u16,
         from: Zone,
         to: Zone,
-        belief: &mut BeliefState,
-        weights: &EvalWeights,
     ) {
+        let shadow = ctx.shadow;
+        let weights = ctx.weights;
         let count = f32::from(card_count);
         let card_cost = avg_card_value(weights);
 
-        // 1. Disambiguate Dismantlement / Qixi when target had a Judge Zone card.
-        if let Some((actor, target)) = shadow.pending_dismantle()
-            && actor != Seat::LORD
-            && from.owner() == Some(target)
+        // 1. Disambiguate Dismantlement / Qixi / Snatch when target had a Judge Zone card.
+        if let Some(disrupt) = shadow.pending_disrupt()
+            && disrupt.actor != Seat::LORD
+            && from.owner() == Some(disrupt.target)
         {
             match from {
                 Zone::JudgeZone(_) => {
                     // Removing a delayed trick from target's Judge Zone is HELPFUL!
                     let mut set = CounterfactualSet::new();
                     let mut obs = Counterfactual::default();
-                    obs.delta_s[target.index()] = weights.judge_indulgence_penalty;
-                    obs.delta_s[actor.index()] = -card_cost;
+                    obs.delta_s[disrupt.target.index()] = weights.judge_indulgence_penalty;
+                    obs.delta_s[disrupt.actor.index()] =
+                        if disrupt.is_snatch { 0.0 } else { -card_cost };
                     set.obs_idx = set.push(obs).unwrap_or(0);
                     let _ = set.push_pass();
-                    update_from_counterfactuals(shadow, actor, &set, None, belief, weights);
+                    update_from_counterfactuals(
+                        shadow,
+                        disrupt.actor,
+                        &set,
+                        None,
+                        ctx.belief,
+                        weights,
+                    );
                 }
                 Zone::Hand(_) | Zone::EquipmentZone(_, _) => {
+                    let (target_loss, actor_cost) = if disrupt.is_snatch {
+                        (1.25 * card_cost, -0.35 * card_cost)
+                    } else {
+                        (1.15 * card_cost, card_cost)
+                    };
                     self.infer_single_target_disrupt(
-                        shadow,
-                        actor,
-                        target,
-                        1.15 * card_cost,
-                        card_cost,
-                        belief,
-                        weights,
+                        ctx,
+                        disrupt.actor,
+                        disrupt.target,
+                        target_loss,
+                        actor_cost,
                     );
                 }
                 _ => {}
@@ -1100,7 +1177,7 @@ impl BayesianBeliefUpdater {
                     }
                     if found_obs {
                         let _ = set.push_pass();
-                        update_from_counterfactuals(shadow, actor, &set, None, belief, weights);
+                        update_from_counterfactuals(shadow, actor, &set, None, ctx.belief, weights);
                     }
                 }
             }
@@ -1128,7 +1205,7 @@ impl BayesianBeliefUpdater {
                     }
                     if found_obs {
                         let _ = set.push_pass();
-                        update_from_counterfactuals(shadow, actor, &set, None, belief, weights);
+                        update_from_counterfactuals(shadow, actor, &set, None, ctx.belief, weights);
                     }
                 }
             }
@@ -1143,7 +1220,7 @@ impl BayesianBeliefUpdater {
                     obs.delta_s[actor.index()] = 0.90 * card_cost;
                     set.obs_idx = set.push(obs).unwrap_or(0);
                     let _ = set.push_pass();
-                    update_from_counterfactuals(shadow, actor, &set, None, belief, weights);
+                    update_from_counterfactuals(shadow, actor, &set, None, ctx.belief, weights);
                 }
             }
             Some(PendingSkill::GuoseRemove { actor }) if actor != Seat::LORD => {
@@ -1157,7 +1234,7 @@ impl BayesianBeliefUpdater {
                     obs.delta_s[actor.index()] = -0.25 * card_cost;
                     set.obs_idx = set.push(obs).unwrap_or(0);
                     let _ = set.push_pass();
-                    update_from_counterfactuals(shadow, actor, &set, None, belief, weights);
+                    update_from_counterfactuals(shadow, actor, &set, None, ctx.belief, weights);
                 }
             }
             Some(PendingSkill::Dimeng {
@@ -1191,7 +1268,9 @@ impl BayesianBeliefUpdater {
                             rev.delta_s[actor.index()] = -swing.abs() * 0.50;
                             let _ = set.push(rev);
                             let _ = set.push_pass();
-                            update_from_counterfactuals(shadow, actor, &set, None, belief, weights);
+                            update_from_counterfactuals(
+                                shadow, actor, &set, None, ctx.belief, weights,
+                            );
                         }
                     }
                 }
@@ -1200,18 +1279,12 @@ impl BayesianBeliefUpdater {
         }
     }
 
-    fn infer_lijian(
-        &self,
-        shadow: &PublicBoardShadow,
-        actor: Seat,
-        defender: Seat,
-        duel_user: Seat,
-        belief: &mut BeliefState,
-        weights: &EvalWeights,
-    ) {
+    fn infer_lijian(&self, ctx: &mut BeliefCtx<'_>, actor: Seat, defender: Seat, duel_user: Seat) {
         if actor == Seat::LORD || defender == duel_user {
             return;
         }
+        let shadow = ctx.shadow;
+        let weights = ctx.weights;
         let card_cost = avg_card_value(weights);
         let mut set = CounterfactualSet::new();
         let mut obs = Counterfactual::default();
@@ -1244,20 +1317,19 @@ impl BayesianBeliefUpdater {
             }
         }
         let _ = set.push_pass();
-        update_from_counterfactuals(shadow, actor, &set, None, belief, weights);
+        update_from_counterfactuals(shadow, actor, &set, None, ctx.belief, weights);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn update_hand_evidence_on_pass(
         &self,
-        shadow: &PublicBoardShadow,
+        ctx: &mut BeliefCtx<'_>,
         seat: Seat,
         reason: RespondReason,
         target_seat: Option<Seat>,
         trick_kind: Option<CardKind>,
-        belief: &mut BeliefState,
-        weights: &EvalWeights,
     ) {
+        let shadow = ctx.shadow;
+        let weights = ctx.weights;
         let p = shadow.seat(seat);
         if !p.alive || p.hand_count == 0 {
             return;
@@ -1276,15 +1348,15 @@ impl BayesianBeliefUpdater {
                     weights.neg_decay_jink
                 };
                 decay_factor(
-                    &mut belief.hand_evidence.seats[seat.index()].jink,
+                    &mut ctx.belief.hand_evidence.seats[seat.index()].jink,
                     mult,
                     floor,
                 );
             }
             RespondReason::Hujia => {
-                if expected_same_faction_prob(belief, seat, Seat::LORD) >= 0.45 {
+                if expected_same_faction_prob(ctx.belief, seat, Seat::LORD) >= 0.45 {
                     decay_factor(
-                        &mut belief.hand_evidence.seats[seat.index()].jink,
+                        &mut ctx.belief.hand_evidence.seats[seat.index()].jink,
                         weights.neg_decay_jink,
                         floor,
                     );
@@ -1293,21 +1365,33 @@ impl BayesianBeliefUpdater {
             RespondReason::Dying => {
                 let likely_wants_save = target_seat == Some(seat)
                     || target_seat
-                        .is_some_and(|t| expected_same_faction_prob(belief, seat, t) >= 0.55);
+                        .is_some_and(|t| expected_same_faction_prob(ctx.belief, seat, t) >= 0.55);
                 if likely_wants_save {
                     decay_factor(
-                        &mut belief.hand_evidence.seats[seat.index()].peach,
+                        &mut ctx.belief.hand_evidence.seats[seat.index()].peach,
                         weights.neg_decay_peach,
                         floor,
                     );
                 }
             }
             RespondReason::Nullification => {
-                let harmful_to_self = target_seat == Some(seat)
-                    && trick_kind.is_some_and(|k| trick_impact_on_target(p, k, weights) < -0.5);
-                if harmful_to_self {
+                // Only decay `ev.nullify` when playing Nullification right now would strongly HELP `seat`
+                // (respecting counter-nullification polarity!).
+                let wants_nullify_for_self = target_seat == Some(seat)
+                    && trick_kind.is_some_and(|k| {
+                        let trick_delta = trick_impact_on_target(p, k, weights);
+                        let currently_effective =
+                            shadow.active_trick_nullify_effective_for(seat, k);
+                        let delta = if currently_effective {
+                            -trick_delta
+                        } else {
+                            trick_delta
+                        };
+                        delta > 0.5
+                    });
+                if wants_nullify_for_self {
                     decay_factor(
-                        &mut belief.hand_evidence.seats[seat.index()].nullify,
+                        &mut ctx.belief.hand_evidence.seats[seat.index()].nullify,
                         weights.neg_decay_nullify,
                         floor,
                     );
@@ -1319,15 +1403,15 @@ impl BayesianBeliefUpdater {
             | RespondReason::Blade
             | RespondReason::Luanwu => {
                 decay_factor(
-                    &mut belief.hand_evidence.seats[seat.index()].offense,
+                    &mut ctx.belief.hand_evidence.seats[seat.index()].offense,
                     weights.neg_decay_offense,
                     floor,
                 );
             }
             RespondReason::Jijiang => {
-                if expected_same_faction_prob(belief, seat, Seat::LORD) >= 0.45 {
+                if expected_same_faction_prob(ctx.belief, seat, Seat::LORD) >= 0.45 {
                     decay_factor(
-                        &mut belief.hand_evidence.seats[seat.index()].offense,
+                        &mut ctx.belief.hand_evidence.seats[seat.index()].offense,
                         weights.neg_decay_offense,
                         floor,
                     );
@@ -1399,17 +1483,16 @@ impl BayesianBeliefUpdater {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn infer_single_target_disrupt(
         &self,
-        shadow: &PublicBoardShadow,
+        ctx: &mut BeliefCtx<'_>,
         actor: Seat,
         obs_target: Seat,
         target_loss: f32,
         actor_cost: f32,
-        belief: &mut BeliefState,
-        weights: &EvalWeights,
     ) {
+        let shadow = ctx.shadow;
+        let weights = ctx.weights;
         let mut set = CounterfactualSet::new();
         let mut found_obs = false;
         for s in 0..SEAT_COUNT {
@@ -1429,7 +1512,7 @@ impl BayesianBeliefUpdater {
         }
         if found_obs {
             let _ = set.push_pass();
-            update_from_counterfactuals(shadow, actor, &set, None, belief, weights);
+            update_from_counterfactuals(shadow, actor, &set, None, ctx.belief, weights);
         }
     }
 }
@@ -1458,7 +1541,20 @@ impl BeliefUpdater for BayesianBeliefUpdater {
                 if *kind != CardKind::Nullification {
                     self.flush_failed_fire_attack(shadow, belief, weights);
                 }
-                self.on_card_used(shadow, *seat, *kind, cards, targets, belief, weights);
+                let mut ctx = BeliefCtx {
+                    shadow,
+                    belief,
+                    weights,
+                };
+                self.on_card_used(&mut ctx, *seat, *kind, cards, targets);
+            }
+            ViewEvent::CardResponded { seat, kind, .. } => {
+                let mut ctx = BeliefCtx {
+                    shadow,
+                    belief,
+                    weights,
+                };
+                self.on_card_responded(&mut ctx, *seat, *kind);
             }
             ViewEvent::ResponsePassed {
                 seat,
@@ -1466,24 +1562,19 @@ impl BeliefUpdater for BayesianBeliefUpdater {
                 target_seat,
                 trick_kind,
             } => {
+                let mut ctx = BeliefCtx {
+                    shadow,
+                    belief,
+                    weights,
+                };
                 // First run inverse planning using pre-pass HandNegEvidence, then decay HandNegEvidence!
-                self.on_response_passed(
-                    shadow,
-                    *seat,
-                    *reason,
-                    *target_seat,
-                    *trick_kind,
-                    belief,
-                    weights,
-                );
+                self.on_response_passed(&mut ctx, *seat, *reason, *target_seat, *trick_kind);
                 self.update_hand_evidence_on_pass(
-                    shadow,
+                    &mut ctx,
                     *seat,
                     *reason,
                     *target_seat,
                     *trick_kind,
-                    belief,
-                    weights,
                 );
             }
             ViewEvent::JudgeRetried {
@@ -1493,15 +1584,12 @@ impl BeliefUpdater for BayesianBeliefUpdater {
                 new_rank,
                 ..
             } => {
-                self.on_judge_retried(
+                let mut ctx = BeliefCtx {
                     shadow,
-                    *judge_seat,
-                    *retrier,
-                    *new_suit,
-                    *new_rank,
                     belief,
                     weights,
-                );
+                };
+                self.on_judge_retried(&mut ctx, *judge_seat, *retrier, *new_suit, *new_rank);
             }
             ViewEvent::CardsMoved {
                 card_count,
@@ -1509,7 +1597,14 @@ impl BeliefUpdater for BayesianBeliefUpdater {
                 to,
                 ..
             } => {
-                self.on_cards_moved_for_skills(shadow, *card_count, *from, *to, belief, weights);
+                {
+                    let mut ctx = BeliefCtx {
+                        shadow,
+                        belief,
+                        weights,
+                    };
+                    self.on_cards_moved_for_skills(&mut ctx, *card_count, *from, *to);
+                }
                 self.update_hand_evidence_on_move(shadow, *card_count, *from, *to, belief);
             }
             ViewEvent::PhaseEnded {
@@ -1895,9 +1990,7 @@ fn shadow_base_strengths(
             if prof.has(GeneralArchetype::TeamSustain) {
                 score += weights.sustain_base_bonus;
             }
-            if gid == GeneralId(16)
-                && (p.limited_used_mask & limited_skill_bit(SkillId::Niepan).unwrap_or(0)) == 0
-            {
+            if unused_limited_skill(gid, p.limited_used_mask) == Some(SkillId::Niepan) {
                 score += weights.limited_niepan_residual;
             }
         }
@@ -1906,31 +1999,6 @@ fn shadow_base_strengths(
     }
 
     out
-}
-
-#[inline]
-fn lord_danger_score(
-    lord_hp: i8,
-    lord_hand_len: usize,
-    alive_rebels: u8,
-    weights: &EvalWeights,
-) -> f32 {
-    if alive_rebels == 0 {
-        return 0.0;
-    }
-    if lord_hp <= 0 {
-        weights.renegade_lord_danger_penalty + weights.renegade_lord_hp1_extra_penalty + 4.5
-    } else if lord_hp == 1 {
-        let hand_risk = if lord_hand_len <= 1 { 1.2 } else { 0.0 };
-        weights.renegade_lord_danger_penalty + weights.renegade_lord_hp1_extra_penalty + hand_risk
-    } else if lord_hp == 2 {
-        let hand_risk = if lord_hand_len == 0 { 0.8 } else { 0.0 };
-        weights.renegade_lord_danger_penalty + hand_risk
-    } else if lord_hp == 3 && lord_hand_len == 0 {
-        0.25 * weights.renegade_lord_danger_penalty
-    } else {
-        0.0
-    }
 }
 
 /// Core 105-dimensional analytic Inverse Planning update (`< 0.05 ms`, zero heap allocations).
@@ -2006,8 +2074,13 @@ fn update_from_counterfactuals(
         }
 
         let actor_role = perm_role(pi, actor);
-        let phase_b = (alive_rebels == 0 && alive_loyalists <= 1)
-            || (alive_count <= 3 && lord_alive && renegade_alive);
+        let phase_b = is_renegade_phase_b(
+            alive_rebels,
+            alive_loyalists,
+            alive_count,
+            lord_alive,
+            renegade_alive,
+        );
         let base_lord_danger = lord_danger_score(lord_hp, lord_hand_len, alive_rebels, weights);
         let base_imbalance = (s_lord_team - s_rebel).abs();
         let base_lord_hp_val = effective_hp_value(lord_hp.max(0), lord_max_hp, weights);
@@ -2064,7 +2137,13 @@ fn update_from_counterfactuals(
             let eff_d_lord_team = d_lord_team + d_lord_safety;
 
             let val = match actor_role {
-                Role::Lord | Role::Loyalist => eff_d_lord_team - d_rebel,
+                Role::Lord | Role::Loyalist => {
+                    if alive_rebels == 0 {
+                        eff_d_lord_team - d_renegade
+                    } else {
+                        eff_d_lord_team - d_rebel
+                    }
+                }
                 Role::Rebel => d_rebel - eff_d_lord_team,
                 Role::Renegade => {
                     if phase_b {

@@ -21,14 +21,16 @@ use crate::evaluator::{
 };
 use crate::observed::ObservedState;
 use crate::prior::{PolicyPrior, ScoredCandidate};
+use crate::respond::{NullifyDecisionInput, should_use_nullification_core};
 use crate::{AiEngineMode, AiPreset, SearchBudget};
 
 /// Fixed canonical logical worker slot count for `SearchBudget::FixedSimulations`.
 ///
-/// Partitioning `FixedSimulations(N)` across a fixed logical slot count independent of
-/// physical OS thread count guarantees 100% bit-identical floating-point sums and chosen
-/// `Action`s across `1` vs `2` vs `4`+ worker threads for the same `(budget, seed)`.
-const CANONICAL_FIXED_SLOTS: usize = 4;
+/// `12` is evenly divisible by `1`, `2`, `3`, `4`, `6`, and `12`, so `Fast` (`1`), `Standard`
+/// (`4`), `Master` (`6`), and custom `--threads` overrides up to `12` scale across full physical
+/// cores while guaranteeing 100% bit-identical floating-point sums and chosen `Action`s for any
+/// `(budget, seed)`.
+pub(crate) const CANONICAL_FIXED_SLOTS: usize = 12;
 
 /// Hard safety cap on real non-trivial simulation decision steps per rollout (spec 03 §5.1).
 const MAX_SIM_DECISION_STEPS: u32 = 48;
@@ -88,7 +90,6 @@ pub(crate) struct SearchContext<'a> {
 /// Root-level statistics produced by one logical worker slot.
 struct SlotRootStats {
     visits: Vec<u32>,
-    avail: Vec<u32>,
     value_sum: Vec<f64>,
 }
 
@@ -96,7 +97,6 @@ impl SlotRootStats {
     fn new(len: usize) -> Self {
         Self {
             visits: vec![0; len],
-            avail: vec![0; len],
             value_sum: vec![0.0; len],
         }
     }
@@ -171,7 +171,6 @@ impl SearchTree {
         let mut stats = SlotRootStats::new(root.edges.len());
         for (i, e) in root.edges.iter().enumerate() {
             stats.visits[i] = e.visits;
-            stats.avail[i] = e.avail;
             stats.value_sum[i] = e.value_sum;
         }
         stats
@@ -357,14 +356,16 @@ fn run_fixed_simulations(
 
     let mut ordered: Vec<Option<SlotRootStats>> =
         (0..CANONICAL_FIXED_SLOTS).map(|_| None).collect();
-    let chunk_size = CANONICAL_FIXED_SLOTS.div_ceil(phys_threads);
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(phys_threads);
-        for chunk in slot_plans.chunks(chunk_size) {
+        for worker in 0..phys_threads {
+            let start = worker * CANONICAL_FIXED_SLOTS / phys_threads;
+            let end = (worker + 1) * CANONICAL_FIXED_SLOTS / phys_threads;
+            let slice = &slot_plans[start..end];
             handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(chunk.len());
-                for &(slot_idx, sims) in chunk {
+                let mut local = Vec::with_capacity(slice.len());
+                for &(slot_idx, sims) in slice {
                     local.push((slot_idx, run_fixed_slot(ctx, root_priors, slot_idx, sims)));
                 }
                 local
@@ -1019,12 +1020,8 @@ fn fold_deep_prompt(world: &SimWorld, prompt: &Prompt) -> Option<Action> {
                 return Some(Action::Pass);
             }
 
-            // 2. Nullification window: sampled-Role + high-value trick aware.
+            // 2. Nullification window: sampled-Role + shared Nullification decision matrix.
             if let Some(nullify) = nullify_ctx {
-                let is_beneficial = matches!(
-                    nullify.trick_kind,
-                    CardKind::ExNihilo | CardKind::AmazingGrace | CardKind::PeachGarden
-                );
                 let target = nullify.target_seat.or(*source_seat);
                 let protect_target = target.is_some_and(|t| {
                     let tr = world.player(t).role;
@@ -1044,40 +1041,17 @@ fn fold_deep_prompt(world: &SimWorld, prompt: &Prompt) -> Option<Action> {
                             && alive_rebel_count(world) > 0)
                 });
 
-                let should_nullify = if nullify.currently_effective {
-                    if is_beneficial {
-                        nullify.trick_kind == CardKind::ExNihilo && hostile_target
-                    } else if protect_target {
-                        match nullify.trick_kind {
-                            CardKind::Indulgence
-                            | CardKind::SupplyShortage
-                            | CardKind::Lightning
-                            | CardKind::Duel
-                            | CardKind::FireAttack => true,
-                            CardKind::Snatch | CardKind::Dismantlement => target.is_some_and(|t| {
-                                world.hand(t).len() <= 2
-                                    || world.equip(t, EquipSlot::Armor).is_some()
-                            }),
-                            CardKind::SavageAssault | CardKind::ArcheryAttack => {
-                                target.is_some_and(|t| world.player(t).hp <= 1)
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        false
-                    }
-                } else if is_beneficial {
-                    nullify.trick_kind == CardKind::ExNihilo && protect_target
-                } else {
-                    hostile_target
-                        && matches!(
-                            nullify.trick_kind,
-                            CardKind::Indulgence
-                                | CardKind::SupplyShortage
-                                | CardKind::Duel
-                                | CardKind::FireAttack
-                        )
-                };
+                let should_nullify = should_use_nullification_core(NullifyDecisionInput {
+                    trick_kind: nullify.trick_kind,
+                    currently_effective: nullify.currently_effective,
+                    protect_target,
+                    hostile_target,
+                    strong_hostile_counter: hostile_target,
+                    target_vulnerable_to_strip: target.is_some_and(|t| {
+                        world.hand(t).len() <= 2 || world.equip(t, EquipSlot::Armor).is_some()
+                    }),
+                    target_low_hp_for_aoe: target.is_some_and(|t| world.player(t).hp <= 1),
+                });
 
                 return Some(if should_nullify {
                     resp_action
@@ -1138,65 +1112,52 @@ fn fold_deep_prompt(world: &SimWorld, prompt: &Prompt) -> Option<Action> {
             if options.is_empty() {
                 return Some(Action::Pass);
             }
-            // Do not fold Retrial prompts (`Guicai` / `Guidao`) since suit choice matters.
+            // Explicit allowlist of strictly passive, always-beneficial triggers safe to fold at `depth > 0`.
+            // Tactical active triggers (`Guanxing`, `Qiaobian`, `Liuli`, `Fenwei`, `Blade`, `Axe`,
+            // `IceSword`, `Fan`, `Guicai`, `Guidao`, `Fangzhu`, `Hujia`, `Jijiang`, `Songwei`,
+            // `Qianxun`, `Tuxi`, `Haoshi`, `Leiji`, `Liyu`, etc.) return `None` so SO-ISMCTS
+            // branches over them normally with `Tree(1..=3)` breadth!
             if options
                 .iter()
-                .any(|o| matches!(o.skill_id, SkillId::Guicai | SkillId::Guidao))
+                .all(|o| is_strictly_passive_trigger_skill(o.skill_id))
             {
-                return None;
+                return Some(Action::TriggerSkill {
+                    skill_id: options[0].skill_id,
+                });
             }
-            let me = world.player(seat);
-            let my_role = me.role;
-
-            for opt in options {
-                let skill = opt.skill_id;
-                let trigger = match skill {
-                    // Always-beneficial masochism, draw, defense, survival & passive triggers:
-                    SkillId::Jianxiong
-                    | SkillId::Fankui
-                    | SkillId::Yiji
-                    | SkillId::Jieming
-                    | SkillId::Fangzhu
-                    | SkillId::Tiandu
-                    | SkillId::Luoshen
-                    | SkillId::Yingzi
-                    | SkillId::Biyue
-                    | SkillId::Tuxi
-                    | SkillId::Haoshi
-                    | SkillId::Lianying
-                    | SkillId::Xiaoji
-                    | SkillId::Bazhen
-                    | SkillId::EightDiagram
-                    | SkillId::SilverLion
-                    | SkillId::KylinBow
-                    | SkillId::DoubleSwords
-                    | SkillId::Tieqi
-                    | SkillId::Liyu
-                    | SkillId::Xingshang
-                    | SkillId::Jizhi
-                    | SkillId::Yajiao
-                    | SkillId::Niepan
-                    | SkillId::Hujia
-                    | SkillId::Jijiang
-                    | SkillId::Leiji
-                    | SkillId::Qianxun => true,
-                    SkillId::Songwei => {
-                        my_role == Role::Loyalist
-                            || (my_role == Role::Renegade
-                                && alive_rebel_count(world) > 0
-                                && world.player(Seat::LORD).hp <= 2)
-                    }
-                    SkillId::IceSword | SkillId::Fan | SkillId::Blade | SkillId::Axe => false,
-                    _ => false,
-                };
-                if trigger {
-                    return Some(Action::TriggerSkill { skill_id: skill });
-                }
-            }
-            Some(Action::Pass)
+            None
         }
         _ => None,
     }
+}
+
+/// Strictly passive, unconditionally beneficial trigger skills safe to auto-trigger inside `depth > 0`
+/// deep rollouts without suppressing tactical active trigger choices.
+#[inline]
+fn is_strictly_passive_trigger_skill(skill: SkillId) -> bool {
+    matches!(
+        skill,
+        SkillId::Jianxiong
+            | SkillId::Fankui
+            | SkillId::Tiandu
+            | SkillId::Yiji
+            | SkillId::Jieming
+            | SkillId::Luoshen
+            | SkillId::Xingshang
+            | SkillId::Tieqi
+            | SkillId::Jizhi
+            | SkillId::Yajiao
+            | SkillId::Yingzi
+            | SkillId::Lianying
+            | SkillId::Xiaoji
+            | SkillId::Biyue
+            | SkillId::Niepan
+            | SkillId::Bazhen
+            | SkillId::EightDiagram
+            | SkillId::SilverLion
+            | SkillId::KylinBow
+            | SkillId::DoubleSwords
+    )
 }
 
 fn find_cheapest_response(
@@ -1455,23 +1416,30 @@ fn select_best_root_action(
     value_sum: &[f64],
     seed: u64,
 ) -> Action {
+    let stats_at = |idx: usize| RootEdgeStats {
+        visits: visits[idx],
+        mean_q: mean_value(value_sum[idx], visits[idx]),
+        prior: candidates[idx].score,
+        tie_key: action_tie_key(seed, &candidates[idx].action),
+    };
     let mut best_idx = 0usize;
+    let mut best_stats = stats_at(0);
     for i in 1..candidates.len() {
-        let better = compare_root_stats(
-            visits[i],
-            mean_value(value_sum[i], visits[i]),
-            candidates[i].score,
-            action_tie_key(seed, &candidates[i].action),
-            visits[best_idx],
-            mean_value(value_sum[best_idx], visits[best_idx]),
-            candidates[best_idx].score,
-            action_tie_key(seed, &candidates[best_idx].action),
-        );
-        if better == std::cmp::Ordering::Greater {
+        let cur = stats_at(i);
+        if compare_root_stats(cur, best_stats) == std::cmp::Ordering::Greater {
             best_idx = i;
+            best_stats = cur;
         }
     }
     candidates[best_idx].action.clone()
+}
+
+#[derive(Copy, Clone, Debug)]
+struct RootEdgeStats {
+    visits: u32,
+    mean_q: f64,
+    prior: i32,
+    tie_key: u64,
 }
 
 #[inline]
@@ -1483,19 +1451,10 @@ fn mean_value(sum: f64, visits: u32) -> f64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compare_root_stats(
-    v_a: u32,
-    q_a: f64,
-    p_a: i32,
-    tie_a: u64,
-    v_b: u32,
-    q_b: f64,
-    p_b: i32,
-    tie_b: u64,
-) -> std::cmp::Ordering {
-    v_a.cmp(&v_b)
-        .then_with(|| q_a.total_cmp(&q_b))
-        .then_with(|| p_a.cmp(&p_b))
-        .then_with(|| tie_a.cmp(&tie_b))
+fn compare_root_stats(a: RootEdgeStats, b: RootEdgeStats) -> std::cmp::Ordering {
+    a.visits
+        .cmp(&b.visits)
+        .then_with(|| a.mean_q.total_cmp(&b.mean_q))
+        .then_with(|| a.prior.cmp(&b.prior))
+        .then_with(|| a.tie_key.cmp(&b.tie_key))
 }

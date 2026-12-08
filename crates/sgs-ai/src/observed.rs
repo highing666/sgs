@@ -6,8 +6,8 @@
 //! 105-dim `Role` beliefs, and 7-factor `HandNegEvidence`.
 
 use sgs_core::{
-    CardId, CardKind, EquipSlot, GameRng, GeneralId, HandNegEvidence, Phase, Rank, Role,
-    SEAT_COUNT, Seat, SkillId, SpecialPileKind, Suit, Timing, ViewEvent, Zone, card_def,
+    CardId, CardKind, EquipSlot, GameRng, GeneralId, HandNegEvidence, Phase, Rank, RespondReason,
+    Role, SEAT_COUNT, Seat, SkillId, SpecialPileKind, Suit, Timing, ViewEvent, Zone, card_def,
     general_def, limited_skill_bit,
 };
 
@@ -101,6 +101,37 @@ pub(crate) struct PendingFireAttack {
     pub shown_suit: Option<Suit>,
 }
 
+/// Tracks an in-flight trick whose `Nullification` window may be active, including chain polarity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveTrick {
+    pub trick_kind: CardKind,
+    pub remaining_targets: Vec<Seat>,
+    pub nullify_chain_effective: bool,
+}
+
+impl ActiveTrick {
+    #[inline]
+    pub(crate) fn current_target(&self) -> Option<Seat> {
+        self.remaining_targets.first().copied()
+    }
+}
+
+/// Tracks an in-flight `Dismantlement` or `Snatch` against a seat with a non-empty `Judge Zone`
+/// so `CardsMoved` disambiguates removing a delayed trick (helpful) vs stealing/discarding Hand/Equip.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingDisrupt {
+    pub actor: Seat,
+    pub target: Seat,
+    pub is_snatch: bool,
+}
+
+/// Tracks an active `Lord Skill` faction response chain (`Hujia` / `Jijiang`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingLordChain {
+    pub lord: Seat,
+    pub skill_id: SkillId,
+}
+
 /// Pure public per-`Seat` board shadow reconstructed solely from `&ViewEvent`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicSeatShadow {
@@ -177,11 +208,13 @@ pub struct PublicBoardShadow {
     active_turn_seat: Seat,
     active_phase: Option<Phase>,
     active_slash: Option<ActiveSlash>,
+    active_trick: Option<ActiveTrick>,
     pending_judge_source: Option<JudgeSource>,
     active_judge: Option<ActiveJudge>,
     pending_delayed_trick: Option<(Seat, CardKind)>,
-    pending_dismantle: Option<(Seat, Seat)>,
+    pending_disrupt: Option<PendingDisrupt>,
     pending_skill: Option<PendingSkill>,
+    pending_lord_chain: Option<PendingLordChain>,
     pending_fire_attack: Option<PendingFireAttack>,
 }
 
@@ -199,11 +232,13 @@ impl PublicBoardShadow {
             active_turn_seat: Seat::LORD,
             active_phase: None,
             active_slash: None,
+            active_trick: None,
             pending_judge_source: None,
             active_judge: None,
             pending_delayed_trick: None,
-            pending_dismantle: None,
+            pending_disrupt: None,
             pending_skill: None,
+            pending_lord_chain: None,
             pending_fire_attack: None,
         }
     }
@@ -265,8 +300,34 @@ impl PublicBoardShadow {
     }
 
     #[inline]
-    pub(crate) const fn pending_dismantle(&self) -> Option<(Seat, Seat)> {
-        self.pending_dismantle
+    pub(crate) const fn pending_disrupt(&self) -> Option<PendingDisrupt> {
+        self.pending_disrupt
+    }
+
+    #[inline]
+    pub(crate) const fn pending_lord_chain(&self) -> Option<PendingLordChain> {
+        self.pending_lord_chain
+    }
+
+    #[inline]
+    pub(crate) fn active_trick(&self) -> Option<&ActiveTrick> {
+        self.active_trick.as_ref()
+    }
+
+    /// Return current Nullification chain polarity for `(target, trick_kind)` (`true` = trick will take effect
+    /// unless nullified; `false` = trick is currently nullified and requires counter-nullification to restore).
+    #[inline]
+    pub(crate) fn active_trick_nullify_effective_for(
+        &self,
+        target: Seat,
+        trick_kind: CardKind,
+    ) -> bool {
+        match self.active_trick.as_ref() {
+            Some(at) if at.trick_kind == trick_kind && at.current_target() == Some(target) => {
+                at.nullify_chain_effective
+            }
+            _ => true,
+        }
     }
 
     #[inline]
@@ -282,7 +343,6 @@ impl PublicBoardShadow {
         if from == to {
             return Some(0);
         }
-        let mut alive_order = [0u8; SEAT_COUNT as usize];
         let mut len = 0usize;
         let mut pos_from = 0usize;
         let mut pos_to = 0usize;
@@ -294,11 +354,9 @@ impl PublicBoardShadow {
                 if s == to.0 {
                     pos_to = len;
                 }
-                alive_order[len] = s;
                 len += 1;
             }
         }
-        let _ = alive_order;
         if len <= 1 {
             return Some(0);
         }
@@ -355,14 +413,7 @@ impl PublicBoardShadow {
             }
             ViewEvent::TurnStarted { seat, .. } => {
                 self.active_turn_seat = *seat;
-                self.active_phase = None;
-                self.active_slash = None;
-                self.active_judge = None;
-                self.pending_judge_source = None;
-                self.pending_delayed_trick = None;
-                self.pending_dismantle = None;
-                self.pending_skill = None;
-                self.pending_fire_attack = None;
+                self.clear_phase_transients();
             }
             ViewEvent::PhaseStarted { seat, phase } => {
                 self.active_phase = Some(*phase);
@@ -370,25 +421,8 @@ impl PublicBoardShadow {
                     self.seats[seat.index()].acted_offensively_in_play = false;
                 }
             }
-            ViewEvent::PhaseEnded { .. } => {
-                self.active_phase = None;
-                self.active_slash = None;
-                self.active_judge = None;
-                self.pending_judge_source = None;
-                self.pending_delayed_trick = None;
-                self.pending_dismantle = None;
-                self.pending_skill = None;
-                self.pending_fire_attack = None;
-            }
-            ViewEvent::TurnEnded { .. } => {
-                self.active_phase = None;
-                self.active_slash = None;
-                self.active_judge = None;
-                self.pending_judge_source = None;
-                self.pending_delayed_trick = None;
-                self.pending_dismantle = None;
-                self.pending_skill = None;
-                self.pending_fire_attack = None;
+            ViewEvent::PhaseEnded { .. } | ViewEvent::TurnEnded { .. } => {
+                self.clear_phase_transients();
             }
             ViewEvent::CardsMoved {
                 card_count,
@@ -398,6 +432,34 @@ impl PublicBoardShadow {
                 ..
             } => {
                 let count = usize::from(*card_count);
+
+                // Track JudgeZone -> ProcessingZone transition during Phase::Judge to seed `active_trick`
+                // for the delayed trick's Nullification window.
+                let popped_judge_kind = if self.active_phase == Some(Phase::Judge)
+                    && let Zone::JudgeZone(s) = *from
+                    && *to == Zone::ProcessingZone
+                {
+                    let jz = &self.seats[s.index()].judge_zone;
+                    cards
+                        .as_ref()
+                        .and_then(|ids| ids.last())
+                        .and_then(|cid| {
+                            jz.iter()
+                                .rposition(|j| j.card_id == Some(*cid))
+                                .map(|pos| jz[pos].virtual_as)
+                        })
+                        .or_else(|| jz.last().map(|j| j.virtual_as))
+                        .map(|kind| (s, kind))
+                } else {
+                    None
+                };
+                if let Some((judge_seat, trick_kind)) = popped_judge_kind {
+                    self.active_trick = Some(ActiveTrick {
+                        trick_kind,
+                        remaining_targets: vec![judge_seat],
+                        nullify_chain_effective: true,
+                    });
+                }
                 // 1. Remove from source zone.
                 match *from {
                     Zone::Hand(s) => {
@@ -477,11 +539,11 @@ impl PublicBoardShadow {
                     Zone::DrawPile | Zone::DiscardPile | Zone::ProcessingZone => {}
                 }
 
-                // 3. Advance/clear in-flight multi-event skill/dismantle trackers.
-                if let Some((_actor, target)) = self.pending_dismantle
-                    && from.owner() == Some(target)
+                // 3. Advance/clear in-flight multi-event skill/disrupt trackers.
+                if let Some(disrupt) = self.pending_disrupt
+                    && from.owner() == Some(disrupt.target)
                 {
-                    self.pending_dismantle = None;
+                    self.pending_disrupt = None;
                 }
                 match self.pending_skill {
                     Some(PendingSkill::Rende { actor })
@@ -544,6 +606,30 @@ impl PublicBoardShadow {
                 if *kind != CardKind::Nullification {
                     self.pending_fire_attack = None;
                 }
+                if let Some(chain) = self.pending_lord_chain
+                    && *seat == chain.lord
+                {
+                    self.pending_lord_chain = None;
+                }
+
+                // Track Nullification chain polarity & active instant trick targets.
+                if *kind == CardKind::Nullification {
+                    if let Some(at) = self.active_trick.as_mut() {
+                        at.nullify_chain_effective = !at.nullify_chain_effective;
+                    }
+                } else if is_nullifiable_instant_trick(*kind) {
+                    let mut rem = targets.clone();
+                    if *kind == CardKind::ExNihilo && rem.is_empty() {
+                        rem.push(*seat);
+                    }
+                    if !rem.is_empty() {
+                        self.active_trick = Some(ActiveTrick {
+                            trick_kind: *kind,
+                            remaining_targets: rem,
+                            nullify_chain_effective: true,
+                        });
+                    }
+                }
 
                 if kind.is_slash() && !targets.is_empty() {
                     self.active_slash = Some(ActiveSlash {
@@ -577,11 +663,15 @@ impl PublicBoardShadow {
                     self.pending_delayed_trick = Some((t, *kind));
                 }
 
-                if *kind == CardKind::Dismantlement
+                if matches!(kind, CardKind::Dismantlement | CardKind::Snatch)
                     && let Some(&t) = targets.first()
                     && !self.seats[t.index()].judge_zone.is_empty()
                 {
-                    self.pending_dismantle = Some((*seat, t));
+                    self.pending_disrupt = Some(PendingDisrupt {
+                        actor: *seat,
+                        target: t,
+                        is_snatch: *kind == CardKind::Snatch,
+                    });
                 }
 
                 if *kind == CardKind::FireAttack
@@ -630,6 +720,63 @@ impl PublicBoardShadow {
                     && fa.target == *target
                 {
                     self.pending_fire_attack = None;
+                }
+                if let Some(chain) = self.pending_lord_chain
+                    && chain.lord == *target
+                {
+                    self.pending_lord_chain = None;
+                }
+            }
+            ViewEvent::CardResponded { seat, kind, .. } => {
+                if let Some(chain) = self.pending_lord_chain
+                    && *seat != chain.lord
+                    && ((chain.skill_id == SkillId::Hujia && *kind == CardKind::Jink)
+                        || (chain.skill_id == SkillId::Jijiang && kind.is_slash()))
+                {
+                    self.pending_lord_chain = None;
+                }
+            }
+            ViewEvent::ResponsePassed {
+                seat,
+                reason,
+                target_seat,
+                trick_kind,
+            } => {
+                if let Some(chain) = self.pending_lord_chain
+                    && *seat == chain.lord
+                {
+                    self.pending_lord_chain = None;
+                }
+                if *reason == RespondReason::Nullification
+                    && let (Some(target), Some(kind)) = (*target_seat, *trick_kind)
+                {
+                    // Synchronize `active_trick` if e.g. Fenwei cancelled an earlier target or a synthetic
+                    // test jumped straight into a Nullification prompt.
+                    match self.active_trick.as_mut() {
+                        Some(at)
+                            if at.trick_kind == kind && at.current_target() == Some(target) => {}
+                        Some(at) if at.trick_kind == kind => {
+                            if let Some(pos) =
+                                at.remaining_targets.iter().position(|&t| t == target)
+                            {
+                                at.remaining_targets.drain(..pos);
+                                at.nullify_chain_effective = true;
+                            } else {
+                                *at = ActiveTrick {
+                                    trick_kind: kind,
+                                    remaining_targets: vec![target],
+                                    nullify_chain_effective: true,
+                                };
+                            }
+                        }
+                        _ => {
+                            self.active_trick = Some(ActiveTrick {
+                                trick_kind: kind,
+                                remaining_targets: vec![target],
+                                nullify_chain_effective: true,
+                            });
+                        }
+                    }
                 }
             }
             ViewEvent::HpLost { seat, amount } => {
@@ -750,14 +897,34 @@ impl PublicBoardShadow {
                     SkillId::Huangtian => {
                         self.pending_skill = Some(PendingSkill::Huangtian { actor: *seat });
                     }
+                    SkillId::Hujia | SkillId::Jijiang => {
+                        self.pending_lord_chain = Some(PendingLordChain {
+                            lord: *seat,
+                            skill_id: *skill_id,
+                        });
+                    }
                     _ => {}
                 }
             }
             ViewEvent::NullifyResolved {
                 trick_kind,
+                target_seat,
                 was_nullified,
                 ..
             } => {
+                if let Some(at) = self.active_trick.as_mut() {
+                    if let Some(t) = *target_seat
+                        && let Some(pos) = at.remaining_targets.iter().position(|&s| s == t)
+                    {
+                        at.remaining_targets.drain(..=pos);
+                    } else if !at.remaining_targets.is_empty() {
+                        at.remaining_targets.remove(0);
+                    }
+                    at.nullify_chain_effective = true;
+                    if at.remaining_targets.is_empty() {
+                        self.active_trick = None;
+                    }
+                }
                 if !was_nullified {
                     match trick_kind {
                         CardKind::Indulgence => {
@@ -773,8 +940,8 @@ impl PublicBoardShadow {
                     }
                 } else if *trick_kind == CardKind::FireAttack {
                     self.pending_fire_attack = None;
-                } else if *trick_kind == CardKind::Dismantlement {
-                    self.pending_dismantle = None;
+                } else if matches!(trick_kind, CardKind::Dismantlement | CardKind::Snatch) {
+                    self.pending_disrupt = None;
                 }
             }
             ViewEvent::JudgeStarted {
@@ -824,6 +991,37 @@ impl PublicBoardShadow {
             _ => {}
         }
     }
+
+    fn clear_phase_transients(&mut self) {
+        self.active_phase = None;
+        self.active_slash = None;
+        self.active_trick = None;
+        self.active_judge = None;
+        self.pending_judge_source = None;
+        self.pending_delayed_trick = None;
+        self.pending_disrupt = None;
+        self.pending_skill = None;
+        self.pending_lord_chain = None;
+        self.pending_fire_attack = None;
+    }
+}
+
+#[inline]
+fn is_nullifiable_instant_trick(kind: CardKind) -> bool {
+    matches!(
+        kind,
+        CardKind::ExNihilo
+            | CardKind::Duel
+            | CardKind::FireAttack
+            | CardKind::Snatch
+            | CardKind::Dismantlement
+            | CardKind::Collateral
+            | CardKind::SavageAssault
+            | CardKind::ArcheryAttack
+            | CardKind::PeachGarden
+            | CardKind::AmazingGrace
+            | CardKind::IronChain
+    )
 }
 
 #[inline]

@@ -791,3 +791,159 @@ fn full_search_uses_observed_beliefs_to_target_proven_rebel_over_suspected_ally(
         "FullSearch must exploit observed belief to Slash proven Rebel Seat(1) over Loyalist Seat(7), got {act:?}"
     );
 }
+
+#[test]
+fn deep_tree_folding_does_not_suppress_active_tactical_trigger_skills() {
+    use std::sync::Mutex;
+
+    struct RecordingPrior {
+        inner: sgs_ai::HeuristicPrior,
+        seen_triggers: Arc<Mutex<Vec<sgs_core::SkillId>>>,
+    }
+    impl PolicyPrior for RecordingPrior {
+        fn score_action(&self, ctx: &EvalContext, view: &PlayerView, action: &Action) -> i32 {
+            if let Action::TriggerSkill { skill_id } = action {
+                self.seen_triggers.lock().unwrap().push(*skill_id);
+            }
+            self.inner.score_action(ctx, view, action)
+        }
+    }
+
+    // 1. IceSword at depth > 0: Lord Seat(0) equips IceSword & holds a Black Slash; neighbors
+    //    Seat(2)/Seat(6) have DefensiveHorse (out of range 2) and Seat(7) has RenwangShield
+    //    (immune to Black Slash), so `Slash(Seat(1))` is the sole offensive root move and enters
+    //    interior MCTS expansion where `ChooseTriggerSkill(IceSword)` opens at depth > 0.
+    let mut runner_ice = ScenarioBuilder::new(9560)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_general(Seat(1), GeneralId(2)) // jie_guojia
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hp(Seat(1), 3, 3)
+        .seat_equip(Seat(0), CardSpec::kind(CardKind::IceSword))
+        .seat_equip(Seat(2), CardSpec::kind(CardKind::Dilu))
+        .seat_equip(Seat(6), CardSpec::kind(CardKind::Jueying))
+        .seat_equip(Seat(7), CardSpec::kind(CardKind::RenwangShield))
+        .seat_hand(
+            Seat(0),
+            &[CardSpec::with_suit(CardKind::Slash, Suit::Spade)],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _prompt_ice = runner_ice.expect_prompt(Seat(0));
+    let view_ice = project_view(runner_ice.state(), ViewerScope::Seat(Seat(0)));
+    let det_ice = SeatDeterminizer::from_state(runner_ice.state(), Seat(0));
+    let seen_ice = Arc::new(Mutex::new(Vec::new()));
+    let mut ai_ice = AiSeat::with_prior(
+        Seat(0),
+        AiPreset::Standard,
+        Box::new(RecordingPrior {
+            inner: sgs_ai::HeuristicPrior,
+            seen_triggers: Arc::clone(&seen_ice),
+        }),
+    )
+    .with_worker_threads(Some(1));
+    let _ = ai_ice.decide(
+        &view_ice,
+        Some(det_ice),
+        SearchBudget::FixedSimulations(96),
+        7001,
+    );
+    assert!(
+        seen_ice
+            .lock()
+            .unwrap()
+            .contains(&sgs_core::SkillId::IceSword),
+        "MCTS depth > 0 must NOT fold tactical IceSword trigger to Pass; seen={:?}",
+        *seen_ice.lock().unwrap()
+    );
+
+    // 2. Guanxing at depth > 0: Seat(0) ends PlayPhase with 0 cards -> Seat(1) is Zhuge Liang
+    //    whose Prepare phase opens ChooseTriggerSkill(Guanxing) inside the 1-Round rollout!
+    let mut runner_gx = ScenarioBuilder::new(9561)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_general(Seat(1), GeneralId(13)) // zhugeliang (Guanxing)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hp(Seat(1), 3, 3)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Slash)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let _prompt_gx = runner_gx.expect_prompt(Seat(0));
+    let view_gx = project_view(runner_gx.state(), ViewerScope::Seat(Seat(0)));
+    let det_gx = SeatDeterminizer::from_state(runner_gx.state(), Seat(0));
+    let seen_gx = Arc::new(Mutex::new(Vec::new()));
+    let mut ai_gx = AiSeat::with_prior(
+        Seat(0),
+        AiPreset::Standard,
+        Box::new(RecordingPrior {
+            inner: sgs_ai::HeuristicPrior,
+            seen_triggers: Arc::clone(&seen_gx),
+        }),
+    )
+    .with_worker_threads(Some(1));
+    let _ = ai_gx.decide(
+        &view_gx,
+        Some(det_gx),
+        SearchBudget::FixedSimulations(32),
+        7002,
+    );
+    assert!(
+        seen_gx
+            .lock()
+            .unwrap()
+            .contains(&sgs_core::SkillId::Guanxing),
+        "MCTS depth > 0 must NOT fold tactical Guanxing trigger to Pass; seen={:?}",
+        *seen_gx.lock().unwrap()
+    );
+}
+
+#[test]
+fn fixed_simulations_supports_six_workers_and_stays_bit_identical_across_1_4_6_threads() {
+    let mut runner = ScenarioBuilder::new(9565)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_hp(Seat(0), 3, 5)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::ExNihilo),
+                CardSpec::kind(CardKind::Snatch),
+                CardSpec::kind(CardKind::Indulgence),
+            ],
+        )
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(0));
+    let view = project_view(runner.state(), ViewerScope::Seat(Seat(0)));
+    let det = SeatDeterminizer::from_state(runner.state(), Seat(0));
+
+    let budget = SearchBudget::FixedSimulations(72);
+    let mut ai_t1 = AiSeat::new(Seat(0), AiPreset::Master).with_worker_threads(Some(1));
+    let mut ai_t4 = AiSeat::new(Seat(0), AiPreset::Master).with_worker_threads(Some(4));
+    let mut ai_t6 = AiSeat::new(Seat(0), AiPreset::Master).with_worker_threads(Some(6));
+
+    assert_eq!(ai_t1.effective_worker_threads_for(budget), 1);
+    assert_eq!(ai_t4.effective_worker_threads_for(budget), 4);
+    assert_eq!(ai_t6.effective_worker_threads_for(budget), 6);
+
+    let act_t1 = ai_t1.decide(&view, Some(det), budget, 2026);
+    let act_t4 = ai_t4.decide(&view, Some(det), budget, 2026);
+    let act_t6 = ai_t6.decide(&view, Some(det), budget, 2026);
+
+    assert!(validate_action(runner.state(), &prompt, &act_t1).is_ok());
+    assert_eq!(act_t1, act_t4, "1 vs 4 threads must be bit-identical");
+    assert_eq!(act_t1, act_t6, "1 vs 6 threads must be bit-identical");
+}

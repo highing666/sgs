@@ -1426,33 +1426,8 @@ pub(crate) fn score_select_cards_action(
                     retrial_card_score(ctx, view, cards[0], is_guidao)
                 }
                 SelectCardsReason::QiaobianSkip => {
-                    let should_skip = match view.active_phase {
-                        Some(Phase::Judge) => my_sv.is_some_and(|s| !s.judge_zone.is_empty()),
-                        Some(Phase::Discard) => my_sv
-                            .is_some_and(|s| view.my_hand.len() > usize::from(s.max_hand_size) + 1),
-                        Some(Phase::Draw) => {
-                            let hostile_with_hand = (0..SEAT_COUNT)
-                                .filter(|&s| {
-                                    let seat = Seat(s);
-                                    Some(seat) != ctx.me()
-                                        && seat_view(view, seat).alive
-                                        && seat_view(view, seat).hand_count > 0
-                                        && ctx.hostility(seat) > 0
-                                })
-                                .count();
-                            hostile_with_hand >= 2
-                        }
-                        Some(Phase::Play) => (0..SEAT_COUNT).any(|s| {
-                            let seat = Seat(s);
-                            let sv = seat_view(view, seat);
-                            sv.alive
-                                && ((ctx.hostility(seat) <= -30 && !sv.judge_zone.is_empty())
-                                    || (ctx.hostility(seat) > 0
-                                        && (sv.equips.armor.is_some()
-                                            || sv.equips.defensive_horse.is_some())))
-                        }),
-                        _ => false,
-                    };
+                    let should_skip =
+                        my_sv.is_some_and(|s| qiaobian_should_skip_phase(ctx, view, s));
                     let val = ctx.card_id_keep_value(cards[0]);
                     if should_skip && val < 85 {
                         120 - val
@@ -1684,7 +1659,12 @@ pub(crate) fn generate_select_targets_candidates(
         let mut scored: Vec<(i32, Seat)> = eligible_targets
             .iter()
             .copied()
-            .map(|t| (select_target_unit_score(ctx, view, *reason, t), t))
+            .map(|t| {
+                (
+                    select_target_unit_score(ctx, view, *reason, eligible_targets, t),
+                    t,
+                )
+            })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
 
@@ -1752,7 +1732,11 @@ pub(crate) fn score_select_targets_action(
     view: &PlayerView,
     action: &Action,
 ) -> i32 {
-    let Some(PromptKind::SelectTargets { reason, .. }) = view.my_prompt.as_ref().map(|p| &p.kind)
+    let Some(PromptKind::SelectTargets {
+        eligible_targets,
+        reason,
+        ..
+    }) = view.my_prompt.as_ref().map(|p| &p.kind)
     else {
         return 0;
     };
@@ -1760,7 +1744,7 @@ pub(crate) fn score_select_targets_action(
         Action::Pass => 0,
         Action::ConfirmTargets { targets } => targets
             .iter()
-            .map(|&t| select_target_unit_score(ctx, view, *reason, t))
+            .map(|&t| select_target_unit_score(ctx, view, *reason, eligible_targets, t))
             .sum(),
         _ => -500,
     }
@@ -1770,6 +1754,7 @@ fn select_target_unit_score(
     ctx: &EvalContext,
     view: &PlayerView,
     reason: SelectTargetsReason,
+    eligible_targets: &[Seat],
     target: Seat,
 ) -> i32 {
     let my_sv = ctx.me().map(|s| seat_view(view, s));
@@ -1833,7 +1818,131 @@ fn select_target_unit_score(
                 -10
             }
         }
-        SelectTargetsReason::QiaobianMoveDest => -h,
+        SelectTargetsReason::QiaobianMoveDest => {
+            if is_qiaobian_moving_judge_card(ctx, view, eligible_targets) {
+                h
+            } else {
+                -h
+            }
+        }
+    }
+}
+
+/// Shared tactical skip decision for Zhang He's 【巧变】 (`Qiaobian`), used consistently across
+/// both `ChooseTriggerSkill(Qiaobian)` and `SelectCardsReason::QiaobianSkip`.
+fn qiaobian_should_skip_phase(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+) -> bool {
+    match view.active_phase {
+        Some(Phase::Judge) => !my_sv.judge_zone.is_empty(),
+        Some(Phase::Discard) => view.my_hand.len() > usize::from(my_sv.max_hand_size) + 1,
+        Some(Phase::Draw) => {
+            let hostile_with_hand = (0..SEAT_COUNT)
+                .filter(|&s| {
+                    let seat = Seat(s);
+                    Some(seat) != ctx.me()
+                        && seat_view(view, seat).alive
+                        && seat_view(view, seat).hand_count > 0
+                        && ctx.hostility(seat) > 0
+                })
+                .count();
+            hostile_with_hand >= 2
+        }
+        Some(Phase::Play) => (0..SEAT_COUNT).any(|s| {
+            let seat = Seat(s);
+            let sv = seat_view(view, seat);
+            sv.alive
+                && ((ctx.hostility(seat) <= -30 && !sv.judge_zone.is_empty())
+                    || (ctx.hostility(seat) > 0
+                        && (sv.equips.armor.is_some() || sv.equips.defensive_horse.is_some())))
+        }),
+        _ => false,
+    }
+}
+
+/// Infer whether `SelectTargetsReason::QiaobianMoveDest` is relocating a `Judge Zone` delayed trick
+/// (hostile destination `+h`) vs an `Equipment Zone` card (allied destination `-h`) from the exact
+/// `eligible_targets` exclusion signature in `view`.
+fn is_qiaobian_moving_judge_card(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    eligible_targets: &[Seat],
+) -> bool {
+    let seat_has_equip_slot = |sv: &sgs_core::SeatPublicView, slot: EquipSlot| match slot {
+        EquipSlot::Weapon => sv.equips.weapon.is_some(),
+        EquipSlot::Armor => sv.equips.armor.is_some(),
+        EquipSlot::OffensiveHorse => sv.equips.offensive_horse.is_some(),
+        EquipSlot::DefensiveHorse => sv.equips.defensive_horse.is_some(),
+    };
+
+    let mut judge_match = false;
+    let mut judge_from_ally = false;
+    let mut equip_match = false;
+    let mut equip_from_enemy = false;
+
+    for s in 0..SEAT_COUNT {
+        let src = Seat(s);
+        let sv = seat_view(view, src);
+        if !sv.alive || eligible_targets.contains(&src) {
+            continue;
+        }
+        let h_src = ctx.hostility(src);
+
+        // Check if moving one of `src`'s `JudgeZone` cards produces the exact `eligible_targets` set.
+        for jc in &sv.judge_zone {
+            let matches_all = (0..SEAT_COUNT).all(|d| {
+                let dst = Seat(d);
+                let dv = seat_view(view, dst);
+                if !dv.alive || dst == src {
+                    return true;
+                }
+                let expected_eligible =
+                    !dv.judge_zone.iter().any(|j| j.virtual_as == jc.virtual_as);
+                eligible_targets.contains(&dst) == expected_eligible
+            });
+            if matches_all {
+                judge_match = true;
+                if h_src <= -30 || Some(src) == ctx.me() {
+                    judge_from_ally = true;
+                }
+            }
+        }
+
+        // Check if moving one of `src`'s `EquipmentZone` cards produces the exact `eligible_targets` set.
+        for slot in EquipSlot::ALL {
+            if !seat_has_equip_slot(sv, slot) {
+                continue;
+            }
+            let matches_all = (0..SEAT_COUNT).all(|d| {
+                let dst = Seat(d);
+                let dv = seat_view(view, dst);
+                if !dv.alive || dst == src {
+                    return true;
+                }
+                let expected_eligible = !seat_has_equip_slot(dv, slot);
+                eligible_targets.contains(&dst) == expected_eligible
+            });
+            if matches_all {
+                equip_match = true;
+                if h_src > 0 {
+                    equip_from_enemy = true;
+                }
+            }
+        }
+    }
+
+    if judge_match && !equip_match {
+        true
+    } else if equip_match && !judge_match {
+        false
+    } else if judge_match && equip_match {
+        // Ambiguous excluded source having both a delayed trick and an uncontested equip:
+        // rescuing an ally's delayed trick prefers Judge; stripping an enemy prefers Equip.
+        judge_from_ally && !equip_from_enemy
+    } else {
+        false
     }
 }
 
@@ -1995,15 +2104,20 @@ pub(crate) fn score_trigger_skill_action(
                     -10
                 }
             }
-            SkillId::Qiaobian => match view.active_phase {
-                Some(Phase::Judge) if !my_sv.judge_zone.is_empty() => 75,
-                Some(Phase::Discard)
-                    if view.my_hand.len() > usize::from(my_sv.max_hand_size) + 1 =>
-                {
-                    68
+            SkillId::Qiaobian => {
+                let has_expendable = view.my_hand.iter().any(|&c| ctx.card_keep_value(c) < 85);
+                if has_expendable && qiaobian_should_skip_phase(ctx, view, my_sv) {
+                    match view.active_phase {
+                        Some(Phase::Judge) => 75,
+                        Some(Phase::Discard) => 68,
+                        Some(Phase::Play) => 62,
+                        Some(Phase::Draw) => 58,
+                        _ => -10,
+                    }
+                } else {
+                    -10
                 }
-                _ => -10,
-            },
+            }
             SkillId::Fenwei => {
                 let trick = view.processing_zone.last().map(|p| p.card.kind);
                 if matches!(

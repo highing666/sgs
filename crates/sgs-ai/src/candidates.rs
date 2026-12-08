@@ -1,6 +1,6 @@
 //! Bounded, deduplicated Top-K legal candidate generation across all 11 `PromptKind` variants.
 
-use sgs_core::{Action, CardId, PlayerView, PromptKind};
+use sgs_core::{Action, CardColor, CardId, CardView, PlayerView, PromptKind};
 
 use crate::eval::EvalContext;
 use crate::{play, prompts, respond};
@@ -66,6 +66,71 @@ pub(crate) fn canonicalize_cards(mut cards: Vec<CardId>) -> Vec<CardId> {
     cards.sort_unstable_by_key(|c| c.0);
     cards.dedup();
     cards
+}
+
+/// Shared 【丈八蛇矛】 (`Spear`) value-ranked color-pair generator (cheapest overall, Red+Red,
+/// Black+Black, and Colorless Red+Black) used by both `PlayPhase` and `RespondCard`.
+pub(crate) fn generate_spear_color_pairs(
+    ranked: &[(i32, CardView)],
+    include_extras: bool,
+) -> Vec<(CardView, CardView)> {
+    if ranked.len() < 2 {
+        return Vec::new();
+    }
+    let reds: Vec<(i32, CardView)> = ranked
+        .iter()
+        .copied()
+        .filter(|&(_, c)| c.color == CardColor::Red)
+        .collect();
+    let blacks: Vec<(i32, CardView)> = ranked
+        .iter()
+        .copied()
+        .filter(|&(_, c)| c.color == CardColor::Black)
+        .collect();
+
+    let mut pairs: Vec<(CardView, CardView)> = Vec::new();
+    let mut push_pair = |a: CardView, b: CardView| {
+        if a.id == b.id {
+            return;
+        }
+        let ordered = if a.id.0 < b.id.0 { (a, b) } else { (b, a) };
+        if !pairs
+            .iter()
+            .any(|&(x, y)| x.id == ordered.0.id && y.id == ordered.1.id)
+        {
+            pairs.push(ordered);
+        }
+    };
+
+    // 1. Cheapest overall pair
+    push_pair(ranked[0].1, ranked[1].1);
+    // 2. Explicit Red+Red pairs (bypasses RenwangShield + supports AllCardsRed range bypass)
+    if reds.len() >= 2 {
+        push_pair(reds[0].1, reds[1].1);
+        if include_extras && reds.len() >= 3 {
+            push_pair(reds[0].1, reds[2].1);
+        }
+    }
+    // 3. Explicit Black+Black pairs
+    if blacks.len() >= 2 {
+        push_pair(blacks[0].1, blacks[1].1);
+        if include_extras && blacks.len() >= 3 {
+            push_pair(blacks[0].1, blacks[2].1);
+        }
+    }
+    // 4. Explicit Colorless (Red+Black) pairs (bypasses RenwangShield!)
+    if !reds.is_empty() && !blacks.is_empty() {
+        push_pair(reds[0].1, blacks[0].1);
+        if include_extras {
+            if reds.len() >= 2 {
+                push_pair(reds[1].1, blacks[0].1);
+            }
+            if blacks.len() >= 2 {
+                push_pair(reds[0].1, blacks[1].1);
+            }
+        }
+    }
+    pairs
 }
 
 /// Generate a bounded, deduplicated list of legal candidate `Action`s for `view.my_prompt`
