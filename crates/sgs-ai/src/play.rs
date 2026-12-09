@@ -19,6 +19,38 @@ fn push_unique(out: &mut Vec<Action>, action: Action) {
     }
 }
 
+/// Score valid single-target seats for a physical card, filter by `> min_score`, sort descending
+/// (breaking ties by ascending seat index), and push the top 1 (`Tree`) or 2 (`Root`) candidates.
+fn collect_top_single_target_card_candidates(
+    card_id: CardId,
+    valid_targets: &[Seat],
+    min_score: i32,
+    breadth: CandidateBreadth,
+    out: &mut Vec<Action>,
+    mut score_target: impl FnMut(Seat) -> i32,
+) {
+    let mut scored: Vec<(i32, Seat)> = valid_targets
+        .iter()
+        .copied()
+        .map(|t| (score_target(t), t))
+        .filter(|&(sc, _)| sc > min_score)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+    let target_cap = if breadth.is_tree() { 1 } else { 2 };
+    for &(_, target) in scored.iter().take(target_cap) {
+        push_unique(
+            out,
+            Action::UseCard {
+                cards: vec![card_id],
+                targets: vec![target],
+                as_card: None,
+                recast: false,
+                skill_id: None,
+            },
+        );
+    }
+}
+
 /// Generate bounded legal candidate `Action`s for `PromptKind::PlayPhase`.
 pub(crate) fn generate_play_phase_candidates(
     ctx: &EvalContext,
@@ -127,74 +159,35 @@ fn collect_card_candidates(
             }
         }
         CardKind::Indulgence | CardKind::SupplyShortage => {
-            let mut scored: Vec<(i32, Seat)> = hint
-                .valid_targets
-                .iter()
-                .copied()
-                .map(|t| (delayed_trick_target_score(ctx, view, t), t))
-                .filter(|&(sc, _)| sc > 15)
-                .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
-            let target_cap = if breadth.is_tree() { 1 } else { 2 };
-            for &(_, target) in scored.iter().take(target_cap) {
-                push_unique(
-                    out,
-                    Action::UseCard {
-                        cards: vec![hint.card_id],
-                        targets: vec![target],
-                        as_card: None,
-                        recast: false,
-                        skill_id: None,
-                    },
-                );
-            }
+            collect_top_single_target_card_candidates(
+                hint.card_id,
+                &hint.valid_targets,
+                15,
+                breadth,
+                out,
+                |t| delayed_trick_target_score(ctx, view, t),
+            );
         }
         CardKind::Snatch | CardKind::Dismantlement => {
-            let mut scored: Vec<(i32, Seat)> = hint
-                .valid_targets
-                .iter()
-                .copied()
-                .map(|t| (control_trick_target_score(ctx, view, t), t))
-                .filter(|&(sc, _)| sc > 15)
-                .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
-            let target_cap = if breadth.is_tree() { 1 } else { 2 };
-            for &(_, target) in scored.iter().take(target_cap) {
-                push_unique(
-                    out,
-                    Action::UseCard {
-                        cards: vec![hint.card_id],
-                        targets: vec![target],
-                        as_card: None,
-                        recast: false,
-                        skill_id: None,
-                    },
-                );
-            }
+            collect_top_single_target_card_candidates(
+                hint.card_id,
+                &hint.valid_targets,
+                15,
+                breadth,
+                out,
+                |t| control_trick_target_score(ctx, view, t),
+            );
         }
         CardKind::Duel => {
             let my_sv = seat_view(view, me);
-            let mut scored: Vec<(i32, Seat)> = hint
-                .valid_targets
-                .iter()
-                .copied()
-                .map(|t| (duel_target_score(ctx, view, my_sv, t), t))
-                .filter(|&(sc, _)| sc > 20)
-                .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
-            let target_cap = if breadth.is_tree() { 1 } else { 2 };
-            for &(_, target) in scored.iter().take(target_cap) {
-                push_unique(
-                    out,
-                    Action::UseCard {
-                        cards: vec![hint.card_id],
-                        targets: vec![target],
-                        as_card: None,
-                        recast: false,
-                        skill_id: None,
-                    },
-                );
-            }
+            collect_top_single_target_card_candidates(
+                hint.card_id,
+                &hint.valid_targets,
+                20,
+                breadth,
+                out,
+                |t| duel_target_score(ctx, view, my_sv, t),
+            );
         }
         CardKind::FireAttack => {
             let distinct_suits = distinct_suits_excluding(view, hint.card_id);

@@ -4,9 +4,10 @@ use std::time::Duration;
 use sgs_ai::{AiPreset, EvalWeights};
 use sgs_core::{Action, MatchResult, Replay, Seat};
 use sgs_sim::{
-    DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_ACTIONS_PER_GAME, MatchupAllocation, MatchupConfig,
-    MatchupReport, MixedGameOptions, PairedOutcomeStats, SeatAgentConfig, SimPolicy,
-    SingleStepBenchReport, SmokeError, TargetFaction, Tier2GateMode, exact_mcnemar_one_sided_p,
+    DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_ACTIONS_PER_GAME, DEFAULT_SMOKE_BASE_SEED,
+    M5_HOLDOUT_TIER2_HEURISTIC_SEED_START, MatchupAllocation, MatchupConfig, MatchupReport,
+    MixedGameOptions, PairedOutcomeStats, SeatAgentConfig, SimPolicy, SingleStepBenchReport,
+    SmokeError, TargetFaction, Tier2GateMode, exact_mcnemar_one_sided_p,
     exact_mcnemar_regression_p, run_matchup_suite, run_mixed_game_detailed,
 };
 
@@ -596,6 +597,38 @@ fn tier2_gate_vs_no_belief_enforces_positive_lift_p05_target_p01_and_no_faction_
 }
 
 #[test]
+fn tier2_gate_rejects_skewed_non_3_4_1_custom_pair_allocations() {
+    // 400 total pairs with skewed 300:50:50 counts (NOT 3:4:1 = 150:200:50).
+    // Every other metric easily passes BOTH VsHeuristic and VsNoBelief:
+    // LordTeam: +90/300 (+30%), Rebel: +15/50 (+30%), Renegade: +5/50 (+10%), Pooled: +110/400 (+27.5%, p << 1e-10).
+    let skewed = synthetic_matchup_report((110, 20, 85, 85), (20, 5, 12, 13), (10, 5, 5, 30));
+    assert_eq!(skewed.total_pairs, 400);
+    assert!(!skewed.allocation.is_seat_proportional());
+
+    for mode in [Tier2GateMode::VsHeuristic, Tier2GateMode::VsNoBelief] {
+        let eval = skewed.evaluate_tier2_gate(mode);
+        assert!(
+            !eval.all_passed,
+            "skewed non-3:4:1 custom allocation must FAIL evaluate_tier2_gate({mode:?})"
+        );
+        let failures = eval.failure_messages();
+        assert_eq!(
+            failures.len(),
+            1,
+            "only seat_proportional_3_4_1 should fail on strong skewed report ({mode:?}), got: {failures:?}"
+        );
+        assert!(
+            failures[0].contains("seat_proportional_3_4_1"),
+            "expected seat_proportional_3_4_1 failure message, got: {failures:?}"
+        );
+        assert!(matches!(
+            skewed.validate_gate(mode),
+            Err(SmokeError::Tier2GateFailed { mode: m, .. }) if m == mode
+        ));
+    }
+}
+
+#[test]
 fn bench_latency_bridge_evaluates_exact_throughput_cap_and_renders_json_markdown() {
     let make_report = |sims_per_sec: f64| SingleStepBenchReport {
         seed: 2_026_900_000,
@@ -819,7 +852,8 @@ fn cli_matchup_and_bench_latency_bridge_end_to_end() {
         "must still write --markdown-out on gate fail"
     );
 
-    // 5. `sgs-sim matchup --format json` prints valid JSON on stdout.
+    // 5. `sgs-sim matchup --format json` without `--seed-start` defaults to non-Holdout
+    //    `DEFAULT_SMOKE_BASE_SEED` (20260100), never accidentally running on locked Holdout seeds.
     let fmt_json_out = std::process::Command::new(bin)
         .args([
             "matchup",
@@ -829,8 +863,6 @@ fn cli_matchup_and_bench_latency_bridge_end_to_end() {
             "heuristic",
             "--preset",
             "fast",
-            "--seed-start",
-            "20267870",
             "--lord-pairs",
             "1",
             "--rebel-pairs",
@@ -846,6 +878,14 @@ fn cli_matchup_and_bench_latency_bridge_end_to_end() {
     let stdout_json: serde_json::Value =
         serde_json::from_slice(&fmt_json_out.stdout).expect("--format json must output valid JSON");
     assert_eq!(stdout_json["total_pairs"], 1);
+    assert_eq!(
+        stdout_json["seed_start"], DEFAULT_SMOKE_BASE_SEED,
+        "bare `sgs-sim matchup` must default to DEFAULT_SMOKE_BASE_SEED, not Holdout ({M5_HOLDOUT_TIER2_HEURISTIC_SEED_START})"
+    );
+    assert_ne!(
+        stdout_json["seed_start"], M5_HOLDOUT_TIER2_HEURISTIC_SEED_START,
+        "bare `sgs-sim matchup` must never default to locked Holdout seeds"
+    );
 
     // 6. `sgs-sim bench` online latency-bridge PASS and FAIL + JSON/Markdown export.
     let bench_ok_json = tmp.join("bench_ok.json");

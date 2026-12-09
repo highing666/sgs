@@ -64,6 +64,20 @@ pub struct GateCheck {
     pub threshold: String,
 }
 
+/// Format human-readable descriptions for every failed [`GateCheck`].
+pub(crate) fn format_gate_failures(checks: &[GateCheck]) -> Vec<String> {
+    checks
+        .iter()
+        .filter(|c| !c.passed)
+        .map(|c| {
+            format!(
+                "{}: observed {} (required {})",
+                c.name, c.observed, c.threshold
+            )
+        })
+        .collect()
+}
+
 /// Full M5 Tier 1 ecology + 32-`General` + Round-2-end hidden `Role` inference gate evaluation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tier1GateEvaluation {
@@ -74,16 +88,7 @@ pub struct Tier1GateEvaluation {
 impl Tier1GateEvaluation {
     /// Human-readable descriptions of all failed gate checks.
     pub fn failure_messages(&self) -> Vec<String> {
-        self.checks
-            .iter()
-            .filter(|c| !c.passed)
-            .map(|c| {
-                format!(
-                    "{}: observed {} (required {})",
-                    c.name, c.observed, c.threshold
-                )
-            })
-            .collect()
+        format_gate_failures(&self.checks)
     }
 }
 

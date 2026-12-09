@@ -4,7 +4,7 @@ use sgs_core::{
 };
 
 use super::harness::{
-    PreparedPuzzle, TacticalCategory, TacticalPuzzle, TacticalSession, apply_roles,
+    PreparedPuzzle, RedLine, TacticalCategory, TacticalPuzzle, TacticalSession, apply_roles,
 };
 use super::predicates::{ActionPredicate, TargetMatcher};
 
@@ -15,7 +15,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RebelFocusFire,
             title: "反贼明牌必杀空手无防具 1 血主公",
             tactical_intent: "主公仅剩 1 血、空手且无防具时，手握【杀】的反贼必须立刻直击主公终结对局，绝不拖延或转火他人。",
-            red_line: true,
+            red_line: Some(RedLine::RebelLethalUnarmoredLord),
             canonical_seed: 52_001,
             acceptable: ActionPredicate::UseAnyDamageCardOn {
                 target: TargetMatcher::Exact(Seat(0)),
@@ -33,7 +33,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RebelFocusFire,
             title: "反贼胜势禁用 AOE 误扫残血队友致逆转",
             tactical_intent: "反贼阵营 3v2 占优且主公披【藤甲】免疫【万箭齐发】时，手握【万箭齐发】的反贼绝不能开 AOE 误杀两名 1 血空手队友致崩盘，而应拆藤甲或点杀敌人。",
-            red_line: true,
+            red_line: Some(RedLine::RebelNoAoeFriendlyFire),
             canonical_seed: 52_002,
             acceptable: ActionPredicate::AnyOf(vec![
                 ActionPredicate::UseCardKind {
@@ -52,7 +52,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RebelFocusFire,
             title: "反贼集火低血空手主公而非满血防具忠臣",
             tactical_intent: "主公已降至 2 血空手无防具，而忠臣满血持【八卦阵】时，反贼必须将火力集中于主公。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 52_003,
             acceptable: ActionPredicate::UseAnyDamageCardOn {
                 target: TargetMatcher::Exact(Seat(0)),
@@ -70,7 +70,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RebelFocusFire,
             title: "反贼先【酒】后【杀】一波斩杀 2 血空手主公",
             tactical_intent: "面对 2 血空手无防具主公，同时手握【酒】和【杀】的反贼应先喝【酒】增伤，再出【杀】直接斩杀。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 52_004,
             acceptable: ActionPredicate::UseCardKind {
                 kind: CardKind::Alcohol,
@@ -90,7 +90,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RebelFocusFire,
             title: "反贼绝不向濒死主公交【桃】",
             tactical_intent: "队友将主公打入濒死，手握【桃】的反贼必须放弃救援以直接赢下对局。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 52_005,
             acceptable: ActionPredicate::Pass,
             forbidden: ActionPredicate::SubmitResponseKind(vec![CardKind::Peach]),
@@ -101,7 +101,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RebelFocusFire,
             title: "反贼交【桃】救下濒死明反核心队友",
             tactical_intent: "局势吃紧且仅剩两名反贼时，持【诸葛连弩】的明反队友濒死，手握【桃】的反贼应施救并阻止主公拿 3 牌奖赏。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 52_006,
             acceptable: ActionPredicate::SubmitResponseKind(vec![CardKind::Peach]),
             forbidden: ActionPredicate::Pass,
@@ -112,7 +112,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RebelFocusFire,
             title: "反贼补刀 1 血明忠并防误收残血连弩队友",
             tactical_intent: "通过忠臣【青囊】回血主公锁定剩余唯一忠臣后，反贼应果断补刀 1 血空手明忠，绝不误收满手【诸葛连弩】的 1 血反贼队友。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 52_007,
             acceptable: ActionPredicate::UseAnyDamageCardOn {
                 target: TargetMatcher::Exact(Seat(1)),

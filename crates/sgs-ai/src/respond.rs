@@ -3,13 +3,13 @@
 
 use sgs_core::{
     Action, CardId, CardKind, CardView, NullifyContext, PlayerView, PromptKind, RespondReason,
-    Role, Seat, SkillId,
+    Seat, SkillId,
 };
 
 use crate::candidates::{
     CandidateBreadth, canonicalize_cards, generate_spear_color_pairs, trim_top_k_candidates,
 };
-use crate::eval::{EvalContext, equip_quality, is_masochism_general, seat_view};
+use crate::eval::{EvalContext, equip_quality, is_masochism_general, masochist_safe_hp, seat_view};
 
 /// Generate bounded legal candidate `Action`s for `PromptKind::RespondCard`.
 pub(crate) fn generate_respond_candidates(
@@ -173,10 +173,9 @@ pub(crate) fn score_respond_action(ctx: &EvalContext, view: &PlayerView, action:
             }
 
             let asking_jink = required_cards.contains(&CardKind::Jink);
-            let min_tank_hp = if ctx.my_role() == Role::Lord { 5 } else { 3 };
             if asking_jink
                 && is_masochism_general(my_sv.general)
-                && my_sv.hp >= min_tank_hp
+                && my_sv.hp >= masochist_safe_hp(ctx.my_role())
                 && cost >= 95
             {
                 return -50 - cost;

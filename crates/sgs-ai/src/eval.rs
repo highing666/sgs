@@ -212,6 +212,13 @@ pub(crate) fn is_masochism_general(general: Option<GeneralId>) -> bool {
     })
 }
 
+/// Minimum HP at which a masochism general comfortably tanks 1 non-lethal `Slash` to convert
+/// damage into card advantage (higher for `Role::Lord` to preserve survival margin).
+#[inline]
+pub(crate) const fn masochist_safe_hp(role: Role) -> i8 {
+    if matches!(role, Role::Lord) { 5 } else { 3 }
+}
+
 /// Collect all cards in `sv`'s `EquipmentZone` as `(EquipSlot, CardView)` pairs.
 pub(crate) fn equip_cards(sv: &SeatPublicView) -> Vec<(EquipSlot, CardView)> {
     let mut out = Vec::with_capacity(4);
@@ -922,6 +929,19 @@ fn renegade_role_weights(board: &HostilityBoardSummary) -> (f64, f64) {
     }
 }
 
+/// Select a LordTeam-vs-Renegade hostility tier from `expected_alive_rebels`
+/// (`>= 1.5` multi-Rebel truce, `>= 0.5` single-Rebel caution, `< 0.5` Rebel-cleared threat).
+#[inline]
+fn lord_team_renegade_tier<T>(expected_alive_rebels: f64, many: T, single: T, none: T) -> T {
+    if expected_alive_rebels >= 1.5 {
+        many
+    } else if expected_alive_rebels >= 0.5 {
+        single
+    } else {
+        none
+    }
+}
+
 fn compute_seat_hostility(
     me: Option<Seat>,
     my_role: Role,
@@ -941,20 +961,13 @@ fn compute_seat_hostility(
     }
 
     let target_is_lord = tv.role == Some(Role::Lord) || target == Seat::LORD;
-    let rebels_still_active = board.expected_alive_rebels >= 0.5;
 
     if let Some(known_role) = tv.role {
         return match (my_role, known_role) {
             (Role::Lord, Role::Loyalist) | (Role::Loyalist, Role::Lord | Role::Loyalist) => -120,
             (Role::Lord | Role::Loyalist, Role::Rebel) => 120,
             (Role::Lord | Role::Loyalist, Role::Renegade) => {
-                if board.expected_alive_rebels >= 1.5 {
-                    0
-                } else if rebels_still_active {
-                    15
-                } else {
-                    120
-                }
+                lord_team_renegade_tier(board.expected_alive_rebels, 0, 15, 120)
             }
             (Role::Rebel, Role::Lord) => 145,
             (Role::Rebel, Role::Loyalist) => 90,
@@ -973,13 +986,7 @@ fn compute_seat_hostility(
     let p_loy = target_marginals[1];
     let p_reb = target_marginals[2];
     let p_ren = target_marginals[3];
-    let lord_team_ren_w = if board.expected_alive_rebels >= 1.5 {
-        0.0
-    } else if rebels_still_active {
-        12.0
-    } else {
-        115.0
-    };
+    let lord_team_ren_w = lord_team_renegade_tier(board.expected_alive_rebels, 0.0, 12.0, 115.0);
 
     let base = match my_role {
         Role::Lord => {

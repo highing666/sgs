@@ -445,9 +445,9 @@ pub fn aggregate_faction_values(input: &BoardFactionInput, weights: &EvalWeights
         1.0
     } else {
         // Asymmetric Rebel-priority threat: while any Rebel lives, Rebels carry full `1.0x`
-        // weight while Renegade carries only `0.22x` (with zero early/mid sigmoid shift so
+        // weight while Renegade carries only `0.15x` (with zero early/mid sigmoid shift so
         // LordTeam retains sharp decision gradients). Once `alive_rebels == 0`, threat transitions
-        // to full `1.0x` Renegade strength minus a `5.5` Rebel-cleared endgame offset so killing
+        // to full `1.0x` Renegade strength minus a `5.8` Rebel-cleared endgame offset so killing
         // the last Rebel has zero discontinuity cliff AND 1v1/2v1 fights Renegade at full `1.0x`.
         let lord_threat = if !renegade_alive {
             rebel_strength
@@ -486,7 +486,7 @@ pub fn aggregate_faction_values(input: &BoardFactionInput, weights: &EvalWeights
             let lord_str = input.strengths[Seat::LORD.index()].max(0.0);
             let remaining_loyalist_str = (raw_lord_team_strength - lord_str).max(0.0);
             // In 1v1v1 (`Lord + 1 Rebel + Renegade`), Lord and Rebel fight each other so they do
-            // not combine at full 1+1 strength against Renegade, while keeping `0.55x` weight on
+            // not combine at full 1+1 strength against Renegade, while keeping `0.78x` weight on
             // the weaker opponent (strictly rewarding spending a `Slash` to damage either opponent
             // to avoid stall loops) and remaining continuous with pure 1v1 (`rebel_strength -> 0`).
             let opponent_strength = if alive_rebels > 0 && alive_loyalists == 0 {
@@ -936,6 +936,77 @@ fn static_card_quality(kind: CardKind, wounded: bool, slot_empty: bool) -> f32 {
     }
 }
 
+const HAND_OVERFLOW_STACK_CAP: usize = 32;
+
+/// Zero-allocation stack-buffered hand-value accumulator applying `overflow_discount`
+/// to countable cards beyond `max_hand_size` while keeping exempt cards at full value.
+struct HandOverflowScorer {
+    countable: [f32; HAND_OVERFLOW_STACK_CAP],
+    countable_len: usize,
+    countable_sum: f32,
+    exempt_sum: f32,
+}
+
+impl HandOverflowScorer {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            countable: [0.0; HAND_OVERFLOW_STACK_CAP],
+            countable_len: 0,
+            countable_sum: 0.0,
+            exempt_sum: 0.0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: f32, exempt: bool) {
+        if exempt {
+            self.exempt_sum += value;
+        } else {
+            self.countable_sum += value;
+            if self.countable_len < HAND_OVERFLOW_STACK_CAP {
+                self.countable[self.countable_len] = value;
+            }
+            self.countable_len += 1;
+        }
+    }
+
+    #[inline]
+    fn finish(mut self, max_hand_size: u16, overflow_discount: f32) -> f32 {
+        let limit = usize::from(max_hand_size);
+        let countable_score = if self.countable_len <= limit {
+            self.countable_sum
+        } else if self.countable_len <= HAND_OVERFLOW_STACK_CAP {
+            // Insertion-sort descending on the stack buffer so the top `limit` cards keep 1.0x
+            // and overflow cards receive `overflow_discount`.
+            for i in 1..self.countable_len {
+                let key = self.countable[i];
+                let mut j = i;
+                while j > 0 && self.countable[j - 1] < key {
+                    self.countable[j] = self.countable[j - 1];
+                    j -= 1;
+                }
+                self.countable[j] = key;
+            }
+            let mut kept = 0.0f32;
+            for &v in &self.countable[..limit] {
+                kept += v;
+            }
+            let mut overflow = 0.0f32;
+            for &v in &self.countable[limit..self.countable_len] {
+                overflow += v;
+            }
+            kept + overflow * overflow_discount
+        } else {
+            // Rare >32-card hand fallback: proportional overflow discount, still 0 heap allocations.
+            let kept_frac = limit as f32 / self.countable_len as f32;
+            let over_frac = 1.0 - kept_frac;
+            self.countable_sum * (kept_frac + over_frac * overflow_discount)
+        };
+        self.exempt_sum + countable_score
+    }
+}
+
 fn score_hand_zero_alloc(
     world: &SimWorld,
     seat: Seat,
@@ -962,11 +1033,7 @@ fn score_hand_zero_alloc(
         high_rank_count: 0,
     };
 
-    const STACK_CAP: usize = 32;
-    let mut countable_vals = [0.0f32; STACK_CAP];
-    let mut countable_len = 0usize;
-    let mut countable_total_sum = 0.0f32;
-    let mut exempt_sum = 0.0f32;
+    let mut scorer = HandOverflowScorer::new();
 
     for &cid in hand {
         let def = card_def(cid);
@@ -1005,50 +1072,11 @@ fn score_hand_zero_alloc(
             None => false,
         };
         let q = static_card_quality(def.kind, wounded, slot_empty);
-
-        if world.is_exempt_from_hand_limit(seat, cid) {
-            exempt_sum += q;
-        } else {
-            countable_total_sum += q;
-            if countable_len < STACK_CAP {
-                countable_vals[countable_len] = q;
-            }
-            countable_len += 1;
-        }
+        scorer.push(q, world.is_exempt_from_hand_limit(seat, cid));
     }
 
-    let limit = usize::from(p.max_hand_size);
-    let countable_score = if countable_len <= limit {
-        countable_total_sum
-    } else if countable_len <= STACK_CAP {
-        // Insertion-sort descending on the small stack buffer so the top `limit` cards keep 1.0x
-        // and overflow cards receive `hand_overflow_discount` (0.5x).
-        for i in 1..countable_len {
-            let key = countable_vals[i];
-            let mut j = i;
-            while j > 0 && countable_vals[j - 1] < key {
-                countable_vals[j] = countable_vals[j - 1];
-                j -= 1;
-            }
-            countable_vals[j] = key;
-        }
-        let mut kept = 0.0f32;
-        for &v in &countable_vals[..limit] {
-            kept += v;
-        }
-        let mut overflow = 0.0f32;
-        for &v in &countable_vals[limit..countable_len] {
-            overflow += v;
-        }
-        kept + overflow * weights.hand_overflow_discount
-    } else {
-        // Rare >32-card hand fallback: proportional overflow discount, still 0 heap allocations.
-        let kept_frac = limit as f32 / countable_len as f32;
-        let over_frac = 1.0 - kept_frac;
-        countable_total_sum * (kept_frac + over_frac * weights.hand_overflow_discount)
-    };
-
-    scan.value = (exempt_sum + countable_score) * weights.hand_card_scale;
+    scan.value =
+        scorer.finish(p.max_hand_size, weights.hand_overflow_discount) * weights.hand_card_scale;
     scan
 }
 
@@ -1263,11 +1291,7 @@ fn compute_renegade_sustain(
     w: &EvalWeights,
 ) -> f32 {
     let mut sustain = effective_hp_value(p.hp, p.max_hp, w);
-    const STACK_CAP: usize = 32;
-    let mut countable = [0.0f32; STACK_CAP];
-    let mut countable_len = 0usize;
-    let mut countable_sum = 0.0f32;
-    let mut exempt_sum = 0.0f32;
+    let mut scorer = HandOverflowScorer::new();
 
     for &cid in world.hand(seat) {
         let q = match card_def(cid).kind {
@@ -1289,44 +1313,10 @@ fn compute_renegade_sustain(
             kind if kind.equip_slot().is_some() => 0.20,
             _ => 0.14,
         };
-        if world.is_exempt_from_hand_limit(seat, cid) {
-            exempt_sum += q;
-        } else {
-            countable_sum += q;
-            if countable_len < STACK_CAP {
-                countable[countable_len] = q;
-            }
-            countable_len += 1;
-        }
+        scorer.push(q, world.is_exempt_from_hand_limit(seat, cid));
     }
 
-    let limit = usize::from(p.max_hand_size);
-    let hand_val = if countable_len <= limit {
-        countable_sum
-    } else if countable_len <= STACK_CAP {
-        for i in 1..countable_len {
-            let key = countable[i];
-            let mut j = i;
-            while j > 0 && countable[j - 1] < key {
-                countable[j] = countable[j - 1];
-                j -= 1;
-            }
-            countable[j] = key;
-        }
-        let mut kept = 0.0f32;
-        for &v in &countable[..limit] {
-            kept += v;
-        }
-        let mut overflow = 0.0f32;
-        for &v in &countable[limit..countable_len] {
-            overflow += v;
-        }
-        kept + overflow * w.hand_overflow_discount
-    } else {
-        let kept_frac = limit as f32 / countable_len as f32;
-        countable_sum * (kept_frac + (1.0 - kept_frac) * w.hand_overflow_discount)
-    };
-    sustain += exempt_sum + hand_val;
+    sustain += scorer.finish(p.max_hand_size, w.hand_overflow_discount);
 
     if world.equip(seat, EquipSlot::Armor).is_some() {
         sustain += 1.25;

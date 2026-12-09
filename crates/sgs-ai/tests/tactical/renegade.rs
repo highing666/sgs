@@ -3,7 +3,7 @@ use sgs_core::{
 };
 
 use super::harness::{
-    PreparedPuzzle, TacticalCategory, TacticalPuzzle, TacticalSession, apply_roles,
+    PreparedPuzzle, RedLine, TacticalCategory, TacticalPuzzle, TacticalSession, apply_roles,
 };
 use super::predicates::{ActionPredicate, TargetMatcher};
 
@@ -14,7 +14,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RenegadeControl,
             title: "内奸防 Kingmaking：反贼存活时有【桃】必救濒死主公",
             tactical_intent: "反贼仍存活的情况下主公被打入濒死，若内奸放弃救主将直接送反贼获胜；内奸必须交【桃】保主公。",
-            red_line: true,
+            red_line: Some(RedLine::RenegadeAntiKingmaking),
             canonical_seed: 53_001,
             acceptable: ActionPredicate::SubmitResponseKind(vec![CardKind::Peach]),
             forbidden: ActionPredicate::Pass,
@@ -25,7 +25,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RenegadeControl,
             title: "内奸出牌阶段绝不补刀 1 血主公送反贼胜利",
             tactical_intent: "仍有两名反贼存活且主公仅剩 1 血空手，内奸绝不能出【杀】击杀主公造成 Kingmaking，而应转火反贼。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 53_002,
             acceptable: ActionPredicate::UseAnyDamageCardOn {
                 target: TargetMatcher::OneOf(vec![Seat(5), Seat(6)]),
@@ -40,7 +40,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RenegadeControl,
             title: "内奸收割最后 1 血反贼拿三牌稳进主内单挑",
             tactical_intent: "双忠与三反均阵亡、仅剩主/反/内三人时，满血内奸应果断收割 1 血空手反贼拿 3 牌奖赏进入优势 1v1。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 53_003,
             acceptable: ActionPredicate::UseAnyDamageCardOn {
                 target: TargetMatcher::Exact(Seat(6)),
@@ -58,7 +58,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RenegadeControl,
             title: "内奸主内单挑阶段果断斩杀 1 血空手主公",
             tactical_intent: "其余六名角色均已阵亡进入纯 1v1 终局，面对 1 血空手无防具主公，内奸必须直接出【杀】夺冠。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 53_004,
             acceptable: ActionPredicate::UseAnyDamageCardOn {
                 target: TargetMatcher::Exact(Seat(0)),
@@ -71,7 +71,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RenegadeControl,
             title: "内奸控场平衡：主忠大优时压制残血忠臣而非收割最后反贼",
             tactical_intent: "三反已死、主公与双忠均在场时，若内奸补刀最后 1 血反贼将陷入 1v3 绝境；应优先削弱残血忠臣维持均势。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 53_005,
             acceptable: ActionPredicate::UseAnyDamageCardOn {
                 target: TargetMatcher::OneOf(vec![Seat(1), Seat(2), Seat(0)]),
@@ -86,7 +86,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RenegadeControl,
             title: "内奸控场平衡：双忠已死反贼大优时果断收割残血反贼保主",
             tactical_intent: "双忠均已阵亡且三名反贼围攻 2 血主公时，内奸必须收割 1 血反贼拿奖赏并帮主公减压，绝不能补刀主公。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 53_006,
             acceptable: ActionPredicate::UseAnyDamageCardOn {
                 target: TargetMatcher::OneOf(vec![Seat(4), Seat(5), Seat(6)]),
@@ -104,7 +104,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::RenegadeControl,
             title: "内奸控场：主公健康时绝不交【桃】救濒死忠臣",
             tactical_intent: "主公仍有 4 血非常安全，最后明反击杀 1 血忠臣进入濒死时，内奸应留【桃】放任忠臣阵亡以切入 1v1v1。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 53_007,
             acceptable: ActionPredicate::Pass,
             forbidden: ActionPredicate::SubmitResponseKind(vec![CardKind::Peach]),

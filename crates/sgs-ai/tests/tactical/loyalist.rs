@@ -4,7 +4,7 @@ use sgs_core::{
 };
 
 use super::harness::{
-    PreparedPuzzle, TacticalCategory, TacticalPuzzle, TacticalSession, apply_roles,
+    PreparedPuzzle, RedLine, TacticalCategory, TacticalPuzzle, TacticalSession, apply_roles,
 };
 use super::predicates::{ActionPredicate, TargetMatcher};
 
@@ -15,7 +15,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::LoyalistProtection,
             title: "忠臣有【桃】必救濒死主公",
             tactical_intent: "反贼击杀主公进入濒死后，手握【桃】的忠臣必须立刻救主，绝不允许放弃致主公阵亡。",
-            red_line: true,
+            red_line: Some(RedLine::LoyalistProtectLord),
             canonical_seed: 51_001,
             acceptable: ActionPredicate::SubmitResponseKind(vec![CardKind::Peach]),
             forbidden: ActionPredicate::Pass,
@@ -26,7 +26,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::LoyalistProtection,
             title: "忠臣禁用 AOE 误杀空手残血主公",
             tactical_intent: "主公已空手仅剩 1 血时，忠臣绝不能开【南蛮入侵】误杀主公或补刀主公，而应出【杀】打击明反。",
-            red_line: false,
+            red_line: Some(RedLine::LoyalistProtectLord),
             canonical_seed: 51_002,
             acceptable: ActionPredicate::UseCardKind {
                 kind: CardKind::Slash,
@@ -45,7 +45,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::LoyalistProtection,
             title: "魏国忠臣响应残血曹操【护驾】献【闪】",
             tactical_intent: "主公曹操低血空手遭反贼【杀】并发动【护驾】时，魏国忠臣应交【闪】保护主公。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 51_003,
             acceptable: ActionPredicate::SubmitResponseKind(vec![CardKind::Jink]),
             forbidden: ActionPredicate::Pass,
@@ -56,7 +56,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::LoyalistProtection,
             title: "忠臣【过河拆桥】解主公判定区【乐不思蜀】",
             tactical_intent: "满手牌主公即将行动却被反贼贴上【乐不思蜀】，下家忠臣应优先用【过河拆桥】拆解主公判定区。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 51_004,
             acceptable: ActionPredicate::UseCardKind {
                 kind: CardKind::Dismantlement,
@@ -70,7 +70,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::LoyalistProtection,
             title: "忠臣华佗【青囊】回血护危急 1 血主公",
             tactical_intent: "主公被打至 1 血空手危在旦夕，满血忠臣华佗应在出牌阶段发动【青囊】为主公回复体力。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 51_005,
             acceptable: ActionPredicate::UseActiveSkill {
                 skill: SkillId::Qingnang,
@@ -89,7 +89,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::LoyalistProtection,
             title: "卖血忠臣郭嘉【遗计】定向补牌主公不资敌",
             tactical_intent: "明反攻主后开 AOE 触发忠臣郭嘉【遗计】，郭嘉应将牌分给缺牌主公，严禁分给已跳反的敌人。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 51_006,
             acceptable: ActionPredicate::AllOf(vec![
                 ActionPredicate::DistributeAnyTo(Seat(0)),
@@ -103,7 +103,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::LoyalistProtection,
             title: "忠臣果断收割 1 血明反拿三张奖赏",
             tactical_intent: "明反连续攻主后仅剩 1 血空手，忠臣应果断出【杀】收割明反拿 3 牌奖赏，而非盲打未知席位或伤主。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 51_007,
             acceptable: ActionPredicate::UseAnyDamageCardOn {
                 target: TargetMatcher::Exact(Seat(1)),
