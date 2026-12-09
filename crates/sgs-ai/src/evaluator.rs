@@ -326,19 +326,35 @@ pub(crate) const fn is_renegade_phase_b(
         || (alive_count <= 3 && lord_alive && renegade_alive)
 }
 
-/// Asymmetric Phase A `Lord` danger penalty preventing `Renegade` Kingmaking while `Rebel`s live.
+/// Asymmetric `Lord` danger penalty preventing `Renegade` Kingmaking whenever any third player
+/// (`Rebel` or `Loyalist`) still lives — in SGS rules, `Lord` dying with `alive_count > 2` hands
+/// victory immediately to `Rebel`s!
 /// Shared between [`aggregate_faction_values`] and M4-4 analytic inverse planning.
 #[inline]
 pub(crate) fn lord_danger_score(
     lord_hp: i8,
     lord_hand_len: usize,
     alive_rebels: u8,
+    alive_loyalists: u8,
     weights: &EvalWeights,
 ) -> f32 {
-    if alive_rebels == 0 {
+    if alive_rebels == 0 && alive_loyalists == 0 {
         return 0.0;
     }
-    if lord_hp <= 0 {
+    if alive_rebels == 0 {
+        if lord_hp <= 0 {
+            weights.renegade_lord_danger_penalty + weights.renegade_lord_hp1_extra_penalty + 4.5
+        } else if lord_hp == 1 {
+            let hand_risk = if lord_hand_len <= 1 { 1.2 } else { 0.0 };
+            weights.renegade_lord_danger_penalty
+                + weights.renegade_lord_hp1_extra_penalty
+                + hand_risk
+        } else if lord_hp == 2 && lord_hand_len == 0 {
+            0.45 * weights.renegade_lord_danger_penalty
+        } else {
+            0.0
+        }
+    } else if lord_hp <= 0 {
         weights.renegade_lord_danger_penalty + weights.renegade_lord_hp1_extra_penalty + 4.5
     } else if lord_hp == 1 {
         let hand_risk = if lord_hand_len <= 1 { 1.2 } else { 0.0 };
@@ -428,19 +444,17 @@ pub fn aggregate_faction_values(input: &BoardFactionInput, weights: &EvalWeights
     } else if alive_rebels == 0 && !renegade_alive {
         1.0
     } else {
-        // Continuous threat combining Rebels and Renegade: while 2+ Rebels live (`rebel_strength
-        // >= 12`), Renegade stays at `0.02x` weight so LordTeam directs 100% of its early/mid
-        // firepower onto Rebels rather than chipping a helpful Renegade; once `rebel_strength`
-        // drops below `12` into endgame, the secondary weight smoothly rises toward `0.55x`,
-        // preventing 3p/4p stall loops while staying strictly continuous into 1v1.
+        // Asymmetric Rebel-priority threat: while any Rebel lives, Rebels carry full `1.0x`
+        // weight while Renegade carries only `0.22x` (with zero early/mid sigmoid shift so
+        // LordTeam retains sharp decision gradients). Once `alive_rebels == 0`, threat transitions
+        // to full `1.0x` Renegade strength minus a `5.5` Rebel-cleared endgame offset so killing
+        // the last Rebel has zero discontinuity cliff AND 1v1/2v1 fights Renegade at full `1.0x`.
         let lord_threat = if !renegade_alive {
             rebel_strength
         } else if alive_rebels == 0 {
-            renegade_strength
+            renegade_strength - 5.8
         } else {
-            let endgame_t = (1.0 - (rebel_strength / 12.0).min(1.0)).clamp(0.0, 1.0);
-            let sec_w = 0.02 + 0.53 * endgame_t;
-            rebel_strength.max(renegade_strength) + sec_w * rebel_strength.min(renegade_strength)
+            rebel_strength + 0.15 * renegade_strength
         };
         sigmoid(weights.faction_sigmoid_scale * (lord_team_strength - lord_threat))
     };
@@ -476,7 +490,7 @@ pub fn aggregate_faction_values(input: &BoardFactionInput, weights: &EvalWeights
             // the weaker opponent (strictly rewarding spending a `Slash` to damage either opponent
             // to avoid stall loops) and remaining continuous with pure 1v1 (`rebel_strength -> 0`).
             let opponent_strength = if alive_rebels > 0 && alive_loyalists == 0 {
-                lord_str.max(rebel_strength) + 0.78 * lord_str.min(rebel_strength)
+                lord_str.max(rebel_strength) + 0.78 * (lord_str.min(rebel_strength) - 1.2).max(0.0)
             } else {
                 lord_str
                     + remaining_loyalist_str * (1.0 + weights.renegade_phase_b_loyalist_drag)
@@ -484,8 +498,13 @@ pub fn aggregate_faction_values(input: &BoardFactionInput, weights: &EvalWeights
             };
             sigmoid(weights.renegade_phase_b_scale * (renegade_strength - opponent_strength))
         } else {
-            let lord_danger =
-                lord_danger_score(input.lord_hp, input.lord_hand_len, alive_rebels, weights);
+            let lord_danger = lord_danger_score(
+                input.lord_hp,
+                input.lord_hand_len,
+                alive_rebels,
+                alive_loyalists,
+                weights,
+            );
 
             // Exclude `lord_hp_bonus` (already accounted for by `lord_danger`) and include a
             // per-alive-seat tempo term (`2.0` per alive seat) with asymmetric Rebel-surplus
@@ -700,8 +719,12 @@ impl Evaluator for StaticEvaluator {
                 if p.role == Role::Renegade {
                     let seat = Seat(idx as u8);
                     renegade_sustain = compute_renegade_sustain(world, p, seat, &self.weights);
-                    if ctx.alive_count >= 6 && p.hp < p.max_hp.saturating_sub(1) {
-                        renegade_early_exposure = (p.max_hp - p.hp) as f32;
+                    if ctx.alive_count >= 5 && p.hp < p.max_hp {
+                        if p.hp <= 2 || p.hp < p.max_hp.saturating_sub(1) {
+                            renegade_early_exposure = (p.max_hp - p.hp) as f32;
+                        } else if ctx.alive_count >= 6 {
+                            renegade_early_exposure = 0.45 * (p.max_hp - p.hp) as f32;
+                        }
                     }
                 }
             }
@@ -1231,7 +1254,8 @@ fn score_general_archetype(
     bonus
 }
 
-/// Compute `Renegade`'s own sustain / defensive / unused-limited-skill reserve for Phase A control.
+/// Compute `Renegade`'s own sustain / defensive / resource / unused-limited-skill reserve
+/// for Phase A control (zero heap allocations, respecting `max_hand_size` overflow discount).
 fn compute_renegade_sustain(
     world: &SimWorld,
     p: SimPlayerView,
@@ -1239,29 +1263,86 @@ fn compute_renegade_sustain(
     w: &EvalWeights,
 ) -> f32 {
     let mut sustain = effective_hp_value(p.hp, p.max_hp, w);
+    const STACK_CAP: usize = 32;
+    let mut countable = [0.0f32; STACK_CAP];
+    let mut countable_len = 0usize;
+    let mut countable_sum = 0.0f32;
+    let mut exempt_sum = 0.0f32;
+
     for &cid in world.hand(seat) {
-        match card_def(cid).kind {
-            CardKind::Peach => sustain += 0.95,
-            CardKind::Nullification => sustain += 0.85,
-            CardKind::Jink | CardKind::Alcohol => sustain += 0.60,
-            _ => sustain += 0.15,
+        let q = match card_def(cid).kind {
+            CardKind::Peach => 1.00,
+            CardKind::Nullification => 0.90,
+            CardKind::ExNihilo => 0.85,
+            CardKind::Jink => 0.62,
+            CardKind::Alcohol => 0.55,
+            CardKind::Indulgence
+            | CardKind::SupplyShortage
+            | CardKind::Snatch
+            | CardKind::Dismantlement => 0.28,
+            CardKind::Duel
+            | CardKind::SavageAssault
+            | CardKind::ArcheryAttack
+            | CardKind::FireAttack => 0.22,
+            CardKind::Slash | CardKind::FireSlash | CardKind::ThunderSlash => 0.18,
+            CardKind::Lightning => 0.08,
+            kind if kind.equip_slot().is_some() => 0.20,
+            _ => 0.14,
+        };
+        if world.is_exempt_from_hand_limit(seat, cid) {
+            exempt_sum += q;
+        } else {
+            countable_sum += q;
+            if countable_len < STACK_CAP {
+                countable[countable_len] = q;
+            }
+            countable_len += 1;
         }
     }
+
+    let limit = usize::from(p.max_hand_size);
+    let hand_val = if countable_len <= limit {
+        countable_sum
+    } else if countable_len <= STACK_CAP {
+        for i in 1..countable_len {
+            let key = countable[i];
+            let mut j = i;
+            while j > 0 && countable[j - 1] < key {
+                countable[j] = countable[j - 1];
+                j -= 1;
+            }
+            countable[j] = key;
+        }
+        let mut kept = 0.0f32;
+        for &v in &countable[..limit] {
+            kept += v;
+        }
+        let mut overflow = 0.0f32;
+        for &v in &countable[limit..countable_len] {
+            overflow += v;
+        }
+        kept + overflow * w.hand_overflow_discount
+    } else {
+        let kept_frac = limit as f32 / countable_len as f32;
+        countable_sum * (kept_frac + (1.0 - kept_frac) * w.hand_overflow_discount)
+    };
+    sustain += exempt_sum + hand_val;
+
     if world.equip(seat, EquipSlot::Armor).is_some() {
-        sustain += 1.10;
+        sustain += 1.25;
     }
     if world.equip(seat, EquipSlot::DefensiveHorse).is_some() {
-        sustain += 0.90;
+        sustain += 1.00;
     }
     if world.equip(seat, EquipSlot::Weapon).is_some() {
-        sustain += 0.50;
+        sustain += 0.65;
     }
     if world.equip(seat, EquipSlot::OffensiveHorse).is_some() {
-        sustain += 0.45;
+        sustain += 0.55;
     }
     for j in world.judge_zone(seat) {
         match j.virtual_as {
-            CardKind::Indulgence => sustain -= 1.20,
+            CardKind::Indulgence => sustain -= 1.25,
             CardKind::SupplyShortage => sustain -= 0.85,
             _ => {}
         }

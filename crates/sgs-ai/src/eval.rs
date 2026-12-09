@@ -687,20 +687,32 @@ impl EvalContext {
     /// and precomputed skill synergy bonuses.
     #[inline]
     pub fn card_keep_value(&self, card: CardView) -> i32 {
+        let is_solo = self.my_role == Role::Renegade;
         let mut val = match card.kind {
             CardKind::Peach => {
-                if self.my_low_hp {
+                let base = if self.my_low_hp {
                     130
                 } else if self.my_wounded {
                     115
                 } else {
                     100
+                };
+                if is_solo { base + 10 } else { base }
+            }
+            CardKind::Nullification => {
+                if is_solo {
+                    96
+                } else {
+                    88
                 }
             }
-            CardKind::Nullification => 88,
             CardKind::ExNihilo => 86,
             CardKind::Jink => {
-                let jink_cap = if self.my_role == Role::Lord { 3 } else { 2 };
+                let jink_cap = if matches!(self.my_role, Role::Lord | Role::Renegade) {
+                    3
+                } else {
+                    2
+                };
                 if self.hand_jink_count <= jink_cap {
                     80
                 } else {
@@ -712,13 +724,14 @@ impl EvalContext {
             CardKind::SupplyShortage => 68,
             CardKind::Dismantlement => 66,
             CardKind::Alcohol => {
-                if self.my_low_hp {
+                let base = if self.my_low_hp {
                     76
                 } else if self.hand_slash_count >= 1 {
                     64
                 } else {
                     54
-                }
+                };
+                if is_solo { base + 10 } else { base }
             }
             CardKind::Duel => 62,
             CardKind::SavageAssault | CardKind::ArcheryAttack => 58,
@@ -865,21 +878,23 @@ fn renegade_lord_hostility(board: &HostilityBoardSummary) -> i32 {
     if board.alive_count <= 2 {
         150
     } else if board.lord_hp <= 1 {
-        -85
+        -110
     } else if board.lord_hp == 2 {
         if board.expected_alive_rebels < 0.35 {
-            -25
+            -55
         } else {
-            -80
+            -85
         }
     } else if board.alive_count == 3 {
-        if board.lord_hp >= 4 || board.expected_alive_rebels < 0.35 {
-            75
+        if board.expected_alive_rebels < 0.35 {
+            if board.lord_hp >= 4 { 20 } else { -10 }
+        } else if board.lord_hp >= 4 {
+            35
         } else {
-            45
+            10
         }
     } else {
-        -20
+        -25
     }
 }
 
@@ -934,9 +949,9 @@ fn compute_seat_hostility(
             (Role::Lord | Role::Loyalist, Role::Rebel) => 120,
             (Role::Lord | Role::Loyalist, Role::Renegade) => {
                 if board.expected_alive_rebels >= 1.5 {
-                    5
+                    0
                 } else if rebels_still_active {
-                    40
+                    15
                 } else {
                     120
                 }
@@ -959,9 +974,9 @@ fn compute_seat_hostility(
     let p_reb = target_marginals[2];
     let p_ren = target_marginals[3];
     let lord_team_ren_w = if board.expected_alive_rebels >= 1.5 {
-        5.0
+        0.0
     } else if rebels_still_active {
-        35.0
+        12.0
     } else {
         115.0
     };
