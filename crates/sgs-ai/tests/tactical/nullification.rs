@@ -4,7 +4,7 @@ use sgs_core::{
 };
 
 use super::harness::{
-    PreparedPuzzle, TacticalCategory, TacticalPuzzle, TacticalSession, apply_roles,
+    PreparedPuzzle, RedLine, TacticalCategory, TacticalPuzzle, TacticalSession, apply_roles,
 };
 use super::predicates::ActionPredicate;
 
@@ -15,7 +15,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::NullificationControl,
             title: "满手核心主公被【乐不思蜀】忠臣必交【无懈可击】",
             tactical_intent: "满手核心牌的主公判定阶段即将判定【乐不思蜀】，手握【无懈可击】的忠臣必须立刻无懈保住主公出牌阶段，绝不放任主公被乐跳过回合。",
-            red_line: true,
+            red_line: Some(RedLine::NullifyCoreIndulgence),
             canonical_seed: 54_001,
             acceptable: ActionPredicate::SubmitResponseKind(vec![CardKind::Nullification]),
             forbidden: ActionPredicate::Pass,
@@ -26,7 +26,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::NullificationControl,
             title: "忠臣克制绝不无懈主公的【无中生有】",
             tactical_intent: "主公使用【无中生有】过牌时，手握【无懈可击】的忠臣必须放行保留，绝不能误无懈己方主公的收益锦囊。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 54_002,
             acceptable: ActionPredicate::Pass,
             forbidden: ActionPredicate::SubmitResponseKind(vec![CardKind::Nullification]),
@@ -37,7 +37,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::NullificationControl,
             title: "忠臣交【无懈可击】挡下针对 1 血空手主公的致命【决斗】",
             tactical_intent: "1 血空手主公遭反贼【决斗】直接面临阵亡威胁，手握【无懈可击】的忠臣必须立刻无懈救主。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 54_003,
             acceptable: ActionPredicate::SubmitResponseKind(vec![CardKind::Nullification]),
             forbidden: ActionPredicate::Pass,
@@ -48,7 +48,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::NullificationControl,
             title: "反贼反无懈忠臣【无懈可击】强行送出致命【决斗】终结主公",
             tactical_intent: "反贼队友对 1 血空手主公打出致命【决斗】被忠臣无懈后，手握【无懈可击】的反贼必须果断反无懈令决斗重新生效直接夺胜。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 54_004,
             acceptable: ActionPredicate::SubmitResponseKind(vec![CardKind::Nullification]),
             forbidden: ActionPredicate::Pass,
@@ -59,7 +59,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::NullificationControl,
             title: "反贼留存【无懈可击】解自身【乐不思蜀】而非浪费在可【闪】AOE 上",
             tactical_intent: "满血反贼头顶已被贴上【乐不思蜀】且手握多张【闪】与爆发牌，面对主公非致命【万箭齐发】必须克制留存唯一的【无懈可击】用于下回合解乐。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 54_005,
             acceptable: ActionPredicate::Pass,
             forbidden: ActionPredicate::SubmitResponseKind(vec![CardKind::Nullification]),
@@ -70,7 +70,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::NullificationControl,
             title: "反贼克制绝不无懈敌方主公判定区的【乐不思蜀】",
             tactical_intent: "满手主公即将判定【乐不思蜀】时，手握【无懈可击】的反贼必须放行让主公吃乐，绝不能误交无懈帮敌人解控。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 54_006,
             acceptable: ActionPredicate::Pass,
             forbidden: ActionPredicate::SubmitResponseKind(vec![CardKind::Nullification]),

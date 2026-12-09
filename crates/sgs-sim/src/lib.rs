@@ -1390,12 +1390,7 @@ fn audit_and_observe_events(
 
 #[inline]
 const fn seat_won_match(result: MatchResult, role: Role) -> bool {
-    matches!(
-        (result, role),
-        (MatchResult::LordLoyalistWin, Role::Lord | Role::Loyalist)
-            | (MatchResult::RebelWin, Role::Rebel)
-            | (MatchResult::RenegadeWin, Role::Renegade)
-    )
+    TargetFaction::from_role(role).won_match(result)
 }
 
 /// Run a deterministic batch of fixed-seed headless self-play smoke / Tier 1 matches.

@@ -15,7 +15,7 @@ use sgs_core::{
 
 use crate::belief::sample_uniform_roles;
 use crate::candidates::{CandidateBreadth, canonicalize_cards, generate_candidates_with_breadth};
-use crate::eval::{EvalContext, action_tie_key, mix_seed};
+use crate::eval::{EvalContext, action_tie_key, masochist_safe_hp, mix_seed};
 use crate::evaluator::{
     Evaluator, Faction, FactionValues, GeneralArchetype, MindsetAdvisor, general_archetype_profile,
 };
@@ -1115,8 +1115,7 @@ fn fold_deep_prompt(world: &SimWorld, prompt: &Prompt) -> Option<Action> {
             let asking_jink = required_cards.contains(&CardKind::Jink);
             let is_masochist = !me.skills_sealed
                 && general_archetype_profile(me.general).has(GeneralArchetype::Masochism);
-            let masochist_safe_hp = if my_role == Role::Lord { 5 } else { 3 };
-            if asking_jink && is_masochist && me.hp >= masochist_safe_hp && !me.chained {
+            if asking_jink && is_masochist && me.hp >= masochist_safe_hp(my_role) && !me.chained {
                 // Healthy masochism general taking 1 non-lethal hit prefers converting damage to cards
                 // unless holding surplus Jinks.
                 let jinks = world

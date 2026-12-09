@@ -15,7 +15,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::SignatureCombos,
             title: "界貂蝉【离间】无视距离令 1 血空手主公先出【杀】直接斩杀",
             tactical_intent: "反贼界貂蝉无【杀】且距离主公为 2 时，必须发动【离间】令 1 血空手主公作为先响应方承受【决斗】直接终结对局。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 56_001,
             acceptable: ActionPredicate::UseActiveSkill {
                 skill: SkillId::Lijian,
@@ -29,7 +29,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::SignatureCombos,
             title: "鲁肃【缔盟】交换满手主公与空手明反队友制造大牌差",
             tactical_intent: "主公手握 4 张牌而明反队友已打空手牌，反贼鲁肃必须发动【缔盟】将主公满手牌换给明反队友，一举击穿主公防御。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 56_002,
             acceptable: ActionPredicate::UseActiveSkill {
                 skill: SkillId::Dimeng,
@@ -43,7 +43,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::SignatureCombos,
             title: "贾诩【完杀】+【乱武】限定技强杀满桃忠臣护航的 1 血空手主公",
             tactical_intent: "1 血空手主公虽有满手【桃】的忠臣华佗护航，但反贼贾诩凭【完杀】封锁外援，果断发动【乱武】即可迫使空手主公失去体力直接夺胜。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 56_003,
             acceptable: ActionPredicate::UseActiveSkill {
                 skill: SkillId::Luanwu,
@@ -57,7 +57,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::SignatureCombos,
             title: "界黄盖先【苦肉】触发【诈降】过牌+红杀不可闪强杀 1 血多牌主公",
             tactical_intent: "面对 1 血且手握多张【闪】的主公，满血反贼界黄盖应先发动【苦肉】触发【诈降】摸 3 张牌并令红【杀】不可响应，避免直接出红【杀】被轻松【闪】掉。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 56_004,
             acceptable: ActionPredicate::UseActiveSkill {
                 skill: SkillId::Kurou,
@@ -71,7 +71,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::SignatureCombos,
             title: "庞统空手濒死果断发动限定技【涅槃】满血摸三牌续命",
             tactical_intent: "空手 1 血庞统被反贼【杀】入濒死时，必须发动限定技【涅槃】重置 3 体力并摸 3 牌重返战场，绝不放弃阵亡。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 56_005,
             acceptable: ActionPredicate::TriggerSkill(SkillId::Niepan),
             forbidden: ActionPredicate::Pass,
@@ -82,7 +82,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::SignatureCombos,
             title: "界关羽方块【武圣】无视距离远狙 4 距外 1 血空手主公",
             tactical_intent: "反贼界关羽无武器、无物理【杀】且距主公为 4，必须借方块牌发动【武圣】无视距离转化虚拟【杀】一击狙杀 1 血空手主公。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 56_006,
             acceptable: ActionPredicate::UseCardWithSkill {
                 skill: SkillId::Wusheng,

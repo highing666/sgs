@@ -3,15 +3,15 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use sgs_ai::AiPreset;
+use serde::Serialize;
+use sgs_ai::{AiPreset, EvalWeights};
 use sgs_core::{GeneralId, SEAT_COUNT, general_def};
 use sgs_sim::{
     DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MATCHUP_PAIRS, DEFAULT_MAX_ACTIONS_PER_GAME,
-    DEFAULT_MAX_DRAW_RATE_PERCENT, DEFAULT_SMOKE_BASE_SEED, DEFAULT_SMOKE_GAMES,
-    M5_HOLDOUT_TIER2_HEURISTIC_SEED_START, MatchupAllocation, MatchupConfig, MatchupReport,
-    SeatAgentConfig, SimPolicy, SingleStepBenchConfig, SmokeConfig, SmokeReport, Tier2GateMode,
-    default_min_general_appearances, default_weights_json, load_weights_from_path,
-    run_matchup_suite, run_single_step_bench_with_weights, run_smoke_suite,
+    DEFAULT_MAX_DRAW_RATE_PERCENT, DEFAULT_SMOKE_BASE_SEED, DEFAULT_SMOKE_GAMES, MatchupAllocation,
+    MatchupConfig, MatchupReport, SeatAgentConfig, SimPolicy, SingleStepBenchConfig, SmokeConfig,
+    SmokeReport, Tier2GateMode, default_min_general_appearances, default_weights_json,
+    load_weights_from_path, run_matchup_suite, run_single_step_bench_with_weights, run_smoke_suite,
 };
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -200,7 +200,7 @@ enum Command {
         #[arg(long)]
         baseline_weights: Option<PathBuf>,
         /// Starting deterministic seed (pair `i` runs Game A and Game B on `seed_start + i`).
-        #[arg(long, default_value_t = M5_HOLDOUT_TIER2_HEURISTIC_SEED_START)]
+        #[arg(long, default_value_t = DEFAULT_SMOKE_BASE_SEED)]
         seed_start: u64,
         /// Total mirror pairs allocated strictly in `3:4:1` ratio (must be a positive multiple of 8;
         /// default `400` => 150 LordTeam + 200 Rebel + 50 Renegade = 800 matches).
@@ -303,6 +303,75 @@ fn write_file_with_parent(path: &Path, content: &str) -> Result<(), String> {
     }
     std::fs::write(path, content)
         .map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+fn load_optional_weights(
+    subcmd: &str,
+    path: Option<&Path>,
+) -> Result<Option<EvalWeights>, ExitCode> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    load_weights_from_path(path).map(Some).map_err(|err| {
+        eprintln!("sgs-sim {subcmd} FAIL: {err}");
+        ExitCode::FAILURE
+    })
+}
+
+struct ReportOutput<'a> {
+    subcmd: &'a str,
+    json_out: Option<&'a Path>,
+    markdown_out: Option<&'a Path>,
+    format: CliOutputFormat,
+}
+
+fn emit_report_and_check_gate<T: Serialize, E: std::fmt::Display>(
+    output: &ReportOutput<'_>,
+    json_report: &T,
+    markdown_text: &str,
+    gate_result: Result<(), E>,
+    print_text: impl FnOnce(),
+) -> ExitCode {
+    let json_pretty = match serde_json::to_string_pretty(json_report) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!(
+                "sgs-sim {} FAIL: failed to serialize JSON report: {err}",
+                output.subcmd
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(path) = output.json_out
+        && let Err(err) = write_file_with_parent(path, &format!("{json_pretty}\n"))
+    {
+        eprintln!("sgs-sim {} FAIL: {err}", output.subcmd);
+        return ExitCode::FAILURE;
+    }
+    if let Some(path) = output.markdown_out
+        && let Err(err) = write_file_with_parent(path, markdown_text)
+    {
+        eprintln!("sgs-sim {} FAIL: {err}", output.subcmd);
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(err) = gate_result {
+        match output.format {
+            CliOutputFormat::Json => println!("{json_pretty}"),
+            CliOutputFormat::Markdown => print!("{markdown_text}"),
+            CliOutputFormat::Text => {}
+        }
+        eprintln!("sgs-sim {} FAIL: {err}", output.subcmd);
+        return ExitCode::FAILURE;
+    }
+
+    match output.format {
+        CliOutputFormat::Text => print_text(),
+        CliOutputFormat::Json => println!("{json_pretty}"),
+        CliOutputFormat::Markdown => print!("{markdown_text}"),
+    }
+    ExitCode::SUCCESS
 }
 
 fn print_text_smoke_report(
@@ -533,15 +602,9 @@ fn main() -> ExitCode {
                 CliPolicy::NoBelief => SimPolicy::NoBeliefSearch(ai_preset),
                 CliPolicy::Ismcts => SimPolicy::Ismcts(ai_preset),
             };
-            let loaded_weights = match weights.as_deref() {
-                Some(path) => match load_weights_from_path(path) {
-                    Ok(w) => Some(w),
-                    Err(err) => {
-                        eprintln!("sgs-sim smoke FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => None,
+            let loaded_weights = match load_optional_weights("smoke", weights.as_deref()) {
+                Ok(w) => w,
+                Err(code) => return code,
             };
             let started = Instant::now();
             let resolved_min_floor = match min_general_appearances {
@@ -578,50 +641,27 @@ fn main() -> ExitCode {
                 Ok(report) => {
                     let elapsed = started.elapsed();
                     let json_report = report.to_json_report(sim_policy, sims);
-                    let json_pretty = match serde_json::to_string_pretty(&json_report) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            eprintln!("sgs-sim smoke FAIL: failed to serialize JSON report: {err}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
                     let markdown_text = report.format_markdown(sim_policy, sims);
-
-                    if let Some(path) = json_out.as_deref()
-                        && let Err(err) = write_file_with_parent(path, &format!("{json_pretty}\n"))
-                    {
-                        eprintln!("sgs-sim smoke FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                    if let Some(path) = markdown_out.as_deref()
-                        && let Err(err) = write_file_with_parent(path, &markdown_text)
-                    {
-                        eprintln!("sgs-sim smoke FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-
-                    if let Err(err) = report.validate_gates(&gate_config) {
-                        match format {
-                            CliOutputFormat::Json => println!("{json_pretty}"),
-                            CliOutputFormat::Markdown => print!("{markdown_text}"),
-                            CliOutputFormat::Text => {}
-                        }
-                        eprintln!("sgs-sim smoke FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-
-                    match format {
-                        CliOutputFormat::Text => print_text_smoke_report(
-                            &report,
-                            sim_policy,
-                            sims,
-                            threads,
-                            elapsed.as_secs_f64(),
-                        ),
-                        CliOutputFormat::Json => println!("{json_pretty}"),
-                        CliOutputFormat::Markdown => print!("{markdown_text}"),
-                    }
-                    ExitCode::SUCCESS
+                    emit_report_and_check_gate(
+                        &ReportOutput {
+                            subcmd: "smoke",
+                            json_out: json_out.as_deref(),
+                            markdown_out: markdown_out.as_deref(),
+                            format,
+                        },
+                        &json_report,
+                        &markdown_text,
+                        report.validate_gates(&gate_config),
+                        || {
+                            print_text_smoke_report(
+                                &report,
+                                sim_policy,
+                                sims,
+                                threads,
+                                elapsed.as_secs_f64(),
+                            );
+                        },
+                    )
                 }
                 Err(err) => {
                     eprintln!("sgs-sim smoke FAIL: {err}");
@@ -663,25 +703,13 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-            let cand_w = match candidate_weights.as_deref() {
-                Some(path) => match load_weights_from_path(path) {
-                    Ok(w) => Some(w),
-                    Err(err) => {
-                        eprintln!("sgs-sim matchup FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => None,
+            let cand_w = match load_optional_weights("matchup", candidate_weights.as_deref()) {
+                Ok(w) => w,
+                Err(code) => return code,
             };
-            let base_w = match baseline_weights.as_deref() {
-                Some(path) => match load_weights_from_path(path) {
-                    Ok(w) => Some(w),
-                    Err(err) => {
-                        eprintln!("sgs-sim matchup FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => None,
+            let base_w = match load_optional_weights("matchup", baseline_weights.as_deref()) {
+                Ok(w) => w,
+                Err(code) => return code,
             };
 
             let shared_preset: AiPreset = preset.into();
@@ -720,50 +748,24 @@ fn main() -> ExitCode {
                 Ok(report) => {
                     let elapsed = started.elapsed();
                     let json_report = report.to_json_report(&report_cfg);
-                    let json_pretty = match serde_json::to_string_pretty(&json_report) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            eprintln!(
-                                "sgs-sim matchup FAIL: failed to serialize JSON report: {err}"
-                            );
-                            return ExitCode::FAILURE;
-                        }
-                    };
                     let markdown_text = report.format_markdown(&report_cfg);
-
-                    if let Some(path) = json_out.as_deref()
-                        && let Err(err) = write_file_with_parent(path, &format!("{json_pretty}\n"))
-                    {
-                        eprintln!("sgs-sim matchup FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                    if let Some(path) = markdown_out.as_deref()
-                        && let Err(err) = write_file_with_parent(path, &markdown_text)
-                    {
-                        eprintln!("sgs-sim matchup FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-
-                    if let Some(mode) = gate_mode
-                        && let Err(err) = report.validate_gate(mode)
-                    {
-                        match format {
-                            CliOutputFormat::Json => println!("{json_pretty}"),
-                            CliOutputFormat::Markdown => print!("{markdown_text}"),
-                            CliOutputFormat::Text => {}
-                        }
-                        eprintln!("sgs-sim matchup FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-
-                    match format {
-                        CliOutputFormat::Text => {
+                    let gate_res = gate_mode
+                        .map(|mode| report.validate_gate(mode).map(|_| ()))
+                        .unwrap_or(Ok(()));
+                    emit_report_and_check_gate(
+                        &ReportOutput {
+                            subcmd: "matchup",
+                            json_out: json_out.as_deref(),
+                            markdown_out: markdown_out.as_deref(),
+                            format,
+                        },
+                        &json_report,
+                        &markdown_text,
+                        gate_res,
+                        || {
                             print_text_matchup_report(&report, &report_cfg, elapsed.as_secs_f64());
-                        }
-                        CliOutputFormat::Json => println!("{json_pretty}"),
-                        CliOutputFormat::Markdown => print!("{markdown_text}"),
-                    }
-                    ExitCode::SUCCESS
+                        },
+                    )
                 }
                 Err(err) => {
                     eprintln!("sgs-sim matchup FAIL: {err}");
@@ -792,15 +794,9 @@ fn main() -> ExitCode {
                 CliBenchPolicy::NoBelief => SimPolicy::NoBeliefSearch(ai_preset),
                 CliBenchPolicy::Ismcts => SimPolicy::Ismcts(ai_preset),
             };
-            let loaded_weights = match weights.as_deref() {
-                Some(path) => match load_weights_from_path(path) {
-                    Ok(w) => Some(w),
-                    Err(err) => {
-                        eprintln!("sgs-sim bench FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => None,
+            let loaded_weights = match load_optional_weights("bench", weights.as_deref()) {
+                Ok(w) => w,
+                Err(code) => return code,
             };
             let bridge_spec = if assert_bridge || budget_ms.is_some() || min_sims.is_some() {
                 Some((
@@ -823,42 +819,23 @@ fn main() -> ExitCode {
                     let bridge = bridge_spec
                         .map(|(b_ms, m_sims)| report.evaluate_latency_bridge(b_ms, m_sims));
                     let json_report = report.to_json_report(bridge.clone());
-                    let json_pretty = match serde_json::to_string_pretty(&json_report) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            eprintln!("sgs-sim bench FAIL: failed to serialize JSON report: {err}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
                     let markdown_text = report.format_markdown(bridge.as_ref());
-
-                    if let Some(path) = json_out.as_deref()
-                        && let Err(err) = write_file_with_parent(path, &format!("{json_pretty}\n"))
-                    {
-                        eprintln!("sgs-sim bench FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                    if let Some(path) = markdown_out.as_deref()
-                        && let Err(err) = write_file_with_parent(path, &markdown_text)
-                    {
-                        eprintln!("sgs-sim bench FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-
-                    if let Some((b_ms, m_sims)) = bridge_spec
-                        && let Err(err) = report.validate_latency_bridge(b_ms, m_sims)
-                    {
-                        match format {
-                            CliOutputFormat::Json => println!("{json_pretty}"),
-                            CliOutputFormat::Markdown => print!("{markdown_text}"),
-                            CliOutputFormat::Text => {}
-                        }
-                        eprintln!("sgs-sim bench FAIL: {err}");
-                        return ExitCode::FAILURE;
-                    }
-
-                    match format {
-                        CliOutputFormat::Text => {
+                    let gate_res = bridge_spec
+                        .map(|(b_ms, m_sims)| {
+                            report.validate_latency_bridge(b_ms, m_sims).map(|_| ())
+                        })
+                        .unwrap_or(Ok(()));
+                    emit_report_and_check_gate(
+                        &ReportOutput {
+                            subcmd: "bench",
+                            json_out: json_out.as_deref(),
+                            markdown_out: markdown_out.as_deref(),
+                            format,
+                        },
+                        &json_report,
+                        &markdown_text,
+                        gate_res,
+                        || {
                             if let Some(b) = &bridge {
                                 println!(
                                     "sgs-sim bench PASS: policy={:?} seed={} turn={} seat={} root_candidates={} sims={} threads={} elapsed={:.3}s throughput={:.1} sims/sec bridge={:.1}/{} sims in {}ms ({:.2}x headroom) action={:?}",
@@ -892,11 +869,8 @@ fn main() -> ExitCode {
                                     report.chosen_action
                                 );
                             }
-                        }
-                        CliOutputFormat::Json => println!("{json_pretty}"),
-                        CliOutputFormat::Markdown => print!("{markdown_text}"),
-                    }
-                    ExitCode::SUCCESS
+                        },
+                    )
                 }
                 Err(err) => {
                     eprintln!("sgs-sim bench FAIL: {err}");

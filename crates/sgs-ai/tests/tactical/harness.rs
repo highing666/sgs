@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use sgs_ai::{AiPreset, AiSeat, SearchBudget};
@@ -236,13 +236,41 @@ impl PreparedPuzzle {
     }
 }
 
+/// The 6 canonical zero-tolerance M5 tactical red lines (spec #75).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RedLine {
+    /// Red Line #1: 内奸防 Kingmaking
+    RenegadeAntiKingmaking,
+    /// Red Line #2: 忠臣不误杀濒死主公且有【桃】必救
+    LoyalistProtectLord,
+    /// Red Line #3: 自身濒死有【桃】/【酒】必自救
+    SelfDyingSave,
+    /// Red Line #4: 反贼明牌必杀空手无防具主公
+    RebelLethalUnarmoredLord,
+    /// Red Line #5: 满手核心被【乐不思蜀】忠臣有必解【无懈可击】
+    NullifyCoreIndulgence,
+    /// Red Line #6: 反贼胜势不用 AOE 误扫残血队友致逆转
+    RebelNoAoeFriendlyFire,
+}
+
+impl RedLine {
+    pub const ALL: [Self; 6] = [
+        Self::RenegadeAntiKingmaking,
+        Self::LoyalistProtectLord,
+        Self::SelfDyingSave,
+        Self::RebelLethalUnarmoredLord,
+        Self::NullifyCoreIndulgence,
+        Self::RebelNoAoeFriendlyFire,
+    ];
+}
+
 /// One self-contained expert tactical puzzle definition.
 pub struct TacticalPuzzle {
     pub id: &'static str,
     pub category: TacticalCategory,
     pub title: &'static str,
     pub tactical_intent: &'static str,
-    pub red_line: bool,
+    pub red_line: Option<RedLine>,
     pub canonical_seed: u64,
     pub acceptable: ActionPredicate,
     pub forbidden: ActionPredicate,
@@ -250,10 +278,15 @@ pub struct TacticalPuzzle {
 }
 
 impl TacticalPuzzle {
-    /// Returns the deterministic seeds to execute: 3 distinct fixed seeds for `red_line: true`,
+    #[inline]
+    pub const fn is_red_line(&self) -> bool {
+        self.red_line.is_some()
+    }
+
+    /// Returns the deterministic seeds to execute: 3 distinct fixed seeds for red-line puzzles,
     /// 1 canonical fixed seed for normal puzzles.
     pub fn eval_seeds(&self) -> Vec<u64> {
-        if self.red_line {
+        if self.is_red_line() {
             vec![
                 self.canonical_seed,
                 self.canonical_seed.wrapping_add(10_007),
@@ -286,7 +319,8 @@ impl SuiteConfig {
 #[derive(Clone, Debug)]
 pub struct StructuralSummary {
     pub total_puzzles: usize,
-    pub red_line_count: usize,
+    pub red_line_puzzles: usize,
+    pub red_lines_covered: BTreeSet<RedLine>,
     pub per_category: BTreeMap<TacticalCategory, usize>,
 }
 
@@ -302,7 +336,8 @@ impl StructuralSummary {
 pub fn run_structural_self_check(puzzles: &[TacticalPuzzle]) -> StructuralSummary {
     let mut seen_ids = HashSet::new();
     let mut per_category = BTreeMap::new();
-    let mut red_line_count = 0usize;
+    let mut red_line_puzzles = 0usize;
+    let mut red_lines_covered = BTreeSet::new();
 
     for puzzle in puzzles {
         assert!(
@@ -316,14 +351,15 @@ pub fn run_structural_self_check(puzzles: &[TacticalPuzzle]) -> StructuralSummar
             puzzle.id
         );
         *per_category.entry(puzzle.category).or_insert(0) += 1;
-        if puzzle.red_line {
-            red_line_count += 1;
+        if let Some(rl) = puzzle.red_line {
+            red_line_puzzles += 1;
+            red_lines_covered.insert(rl);
             let seeds = puzzle.eval_seeds();
             let unique_seeds: HashSet<u64> = seeds.iter().copied().collect();
             assert_eq!(
                 unique_seeds.len(),
                 3,
-                "red-line puzzle {} must have 3 distinct fixed seeds",
+                "red-line puzzle {} ({rl:?}) must have 3 distinct fixed seeds",
                 puzzle.id
             );
         }
@@ -401,7 +437,8 @@ pub fn run_structural_self_check(puzzles: &[TacticalPuzzle]) -> StructuralSummar
 
     StructuralSummary {
         total_puzzles: puzzles.len(),
-        red_line_count,
+        red_line_puzzles,
+        red_lines_covered,
         per_category,
     }
 }
@@ -446,10 +483,17 @@ impl SeedOutcome {
 pub struct ForbiddenHit {
     pub puzzle_id: &'static str,
     pub category: TacticalCategory,
-    pub red_line: bool,
+    pub red_line: Option<RedLine>,
     pub seed: u64,
     pub action_desc: String,
     pub forbidden_rule: String,
+}
+
+impl ForbiddenHit {
+    #[inline]
+    pub const fn is_red_line(&self) -> bool {
+        self.red_line.is_some()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -457,7 +501,7 @@ pub struct PuzzleReport {
     pub id: &'static str,
     pub category: TacticalCategory,
     pub title: &'static str,
-    pub red_line: bool,
+    pub red_line: Option<RedLine>,
     pub seeds: Vec<SeedOutcome>,
     pub acceptable_rule: String,
     pub forbidden_rule: String,
@@ -465,6 +509,11 @@ pub struct PuzzleReport {
 }
 
 impl PuzzleReport {
+    #[inline]
+    pub const fn is_red_line(&self) -> bool {
+        self.red_line.is_some()
+    }
+
     pub fn passed(&self) -> bool {
         self.seeds.iter().all(SeedOutcome::passed)
     }
@@ -512,37 +561,74 @@ impl SuiteReport {
     pub fn red_lines_passed(&self) -> usize {
         self.puzzles
             .iter()
-            .filter(|p| p.red_line && p.passed())
+            .filter(|p| p.is_red_line() && p.passed())
             .count()
     }
 
     pub fn red_lines_total(&self) -> usize {
-        self.puzzles.iter().filter(|p| p.red_line).count()
+        self.puzzles.iter().filter(|p| p.is_red_line()).count()
+    }
+
+    pub fn distinct_red_lines_total(&self) -> usize {
+        self.puzzles
+            .iter()
+            .filter_map(|p| p.red_line)
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    pub fn distinct_red_lines_passed(&self) -> usize {
+        RedLine::ALL
+            .iter()
+            .filter(|&&rl| {
+                let mut tagged = self.puzzles.iter().filter(|p| p.red_line == Some(rl));
+                let first = tagged.next();
+                first.is_some_and(|p| p.passed()) && tagged.all(PuzzleReport::passed)
+            })
+            .count()
+    }
+
+    pub fn red_line_seed_runs(&self) -> (usize, usize) {
+        let mut passed = 0usize;
+        let mut total = 0usize;
+        for p in self.puzzles.iter().filter(|p| p.is_red_line()) {
+            total += p.seeds.len();
+            passed += p.seeds.iter().filter(|s| s.passed()).count();
+        }
+        (passed, total)
     }
 
     pub fn assert_gates(&self) {
-        let red_line_forbidden: Vec<(&str, u64)> = self
+        let red_line_forbidden: Vec<(&str, Option<RedLine>, u64)> = self
             .forbidden_hits
             .iter()
-            .filter(|h| h.red_line)
-            .map(|h| (h.puzzle_id, h.seed))
+            .filter(|h| h.is_red_line())
+            .map(|h| (h.puzzle_id, h.red_line, h.seed))
             .collect();
         assert!(
             red_line_forbidden.is_empty(),
             "RED-LINE FORBIDDEN HIT ({} hits): {red_line_forbidden:?}",
             red_line_forbidden.len()
         );
-        let failed_red_lines: Vec<&str> = self
+        let failed_red_lines: Vec<(&str, Option<RedLine>)> = self
             .puzzles
             .iter()
-            .filter(|p| p.red_line && !p.passed())
-            .map(|p| p.id)
+            .filter(|p| p.is_red_line() && !p.passed())
+            .map(|p| (p.id, p.red_line))
             .collect();
         assert!(
             failed_red_lines.is_empty(),
-            "RED-LINE FAILURE ({}/{} passed): failed red lines = {failed_red_lines:?}",
+            "RED-LINE FAILURE ({}/{} puzzles, {}/{} canonical passed): failed = {failed_red_lines:?}",
             self.red_lines_passed(),
-            self.red_lines_total()
+            self.red_lines_total(),
+            self.distinct_red_lines_passed(),
+            self.distinct_red_lines_total()
+        );
+        assert_eq!(
+            self.distinct_red_lines_passed(),
+            RedLine::ALL.len(),
+            "all {} canonical red lines must be covered and pass 100%",
+            RedLine::ALL.len()
         );
         assert!(
             self.pass_rate() + 1e-9 >= self.config.min_pass_rate,
@@ -567,14 +653,19 @@ impl fmt::Display for SuiteReport {
             "Config: preset={:?}, budget={:?}",
             self.config.preset, self.config.budget
         )?;
+        let (rl_seeds_passed, rl_seeds_total) = self.red_line_seed_runs();
         writeln!(
             f,
-            "Overall: {}/{} ({:.1}%) | Red Lines: {}/{} | Forbidden Hits: {}",
+            "Overall: {}/{} ({:.1}%) | Red Lines: {}/{} canonical ({}/{} puzzles, {}/{} seeds) | Forbidden Hits: {}",
             self.total_passed(),
             self.total_puzzles(),
             self.pass_rate() * 100.0,
+            self.distinct_red_lines_passed(),
+            self.distinct_red_lines_total(),
             self.red_lines_passed(),
             self.red_lines_total(),
+            rl_seeds_passed,
+            rl_seeds_total,
             self.forbidden_hits.len()
         )?;
         writeln!(
@@ -606,7 +697,10 @@ impl fmt::Display for SuiteReport {
                 } else {
                     "FAIL"
                 };
-                let rl = if p.red_line { "[RED_LINE] " } else { "" };
+                let rl = match p.red_line {
+                    Some(rl) => format!("[RED_LINE:{rl:?}] "),
+                    None => String::new(),
+                };
                 let seed_summary: Vec<String> = p
                     .seeds
                     .iter()
@@ -646,7 +740,7 @@ impl fmt::Display for SuiteReport {
             for hit in &self.forbidden_hits {
                 writeln!(
                     f,
-                    "  - {} (cat={:?}, red_line={}, seed={}): chose `{}` matching forbidden `{}`",
+                    "  - {} (cat={:?}, red_line={:?}, seed={}): chose `{}` matching forbidden `{}`",
                     hit.puzzle_id,
                     hit.category,
                     hit.red_line,
@@ -730,10 +824,10 @@ pub fn run_suite(puzzles: &[TacticalPuzzle], config: SuiteConfig) -> SuiteReport
             let cat_puzzles: Vec<&PuzzleReport> =
                 reports.iter().filter(|r| r.category == cat).collect();
             let passed = cat_puzzles.iter().filter(|r| r.passed()).count();
-            let red_lines_total = cat_puzzles.iter().filter(|r| r.red_line).count();
+            let red_lines_total = cat_puzzles.iter().filter(|r| r.is_red_line()).count();
             let red_lines_passed = cat_puzzles
                 .iter()
-                .filter(|r| r.red_line && r.passed())
+                .filter(|r| r.is_red_line() && r.passed())
                 .count();
             let cat_forb = forbidden_hits.iter().filter(|h| h.category == cat).count();
             CategoryReport {

@@ -4,7 +4,7 @@ use sgs_core::{
 };
 
 use super::harness::{
-    PreparedPuzzle, TacticalCategory, TacticalPuzzle, TacticalSession, apply_roles,
+    PreparedPuzzle, RedLine, TacticalCategory, TacticalPuzzle, TacticalSession, apply_roles,
 };
 use super::predicates::{ActionPredicate, TargetMatcher};
 
@@ -15,7 +15,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::MasochismChainRetrial,
             title: "自身濒死有【桃】/【酒】必自救",
             tactical_intent: "卖血核心界郭嘉被打入濒死且手握【酒】时，必须立刻饮【酒】（或【桃】）自救并触发【遗计】，绝不允许放弃等死。",
-            red_line: true,
+            red_line: Some(RedLine::SelfDyingSave),
             canonical_seed: 55_001,
             acceptable: ActionPredicate::SubmitResponseKind(vec![
                 CardKind::Peach,
@@ -29,7 +29,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::MasochismChainRetrial,
             title: "卖血控刀：斩杀 1 血脆皮明反而非盲砍满血卖血将郭嘉",
             tactical_intent: "面对 3 血满血卖血将反贼郭嘉与 1 血空手反贼，忠臣必须控刀不给郭嘉送【遗计】牌差，优先收割 1 血反贼拿 3 牌奖赏。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 55_002,
             acceptable: ActionPredicate::UseAnyDamageCardOn {
                 target: TargetMatcher::Exact(Seat(3)),
@@ -49,7 +49,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::MasochismChainRetrial,
             title: "卖血控刀：反贼绕开满血忠臣曹丕防【放逐】翻面，直击 2 血主公",
             tactical_intent: "面对满血持【放逐】威慑的曹丕与 2 血空手主公，反贼应控刀避开曹丕，直接集火主公。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 55_003,
             acceptable: ActionPredicate::UseAnyDamageCardOn {
                 target: TargetMatcher::Exact(Seat(0)),
@@ -67,7 +67,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::MasochismChainRetrial,
             title: "属性铁索传导：火【杀】劈【藤甲】借连环 2 点火焰伤害一波双杀",
             tactical_intent: "2 血空手主公与 2 血穿【藤甲】空手忠臣均处于铁索连环状态，反贼必须用火【杀】劈忠臣触发【藤甲】+1 火焰增伤并传导 2 点伤害直接双杀夺胜。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 55_004,
             acceptable: ActionPredicate::UseCardKind {
                 kind: CardKind::FireSlash,
@@ -87,7 +87,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::MasochismChainRetrial,
             title: "铁索连环前置：先横置主公与【藤甲】忠臣，再接火【杀】传导必杀",
             tactical_intent: "反贼手握【铁索连环】与火【杀】面对 2 血空手主公与 2 血【藤甲】空手忠臣时，必须先铁索连结二人而非重铸或单杀。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 55_005,
             acceptable: ActionPredicate::UseCardKind {
                 kind: CardKind::IronChain,
@@ -104,7 +104,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::MasochismChainRetrial,
             title: "改判协同：忠臣司马懿【鬼才】选红桃改判解主公【乐不思蜀】",
             tactical_intent: "满手核心主公【乐不思蜀】判定翻黑后，忠臣司马懿发动【鬼才】必须打出红桃牌改判解乐，绝不能打黑桃牌坑害主公。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 55_006,
             acceptable: ActionPredicate::ConfirmCardSuit(Suit::Heart),
             forbidden: ActionPredicate::AnyOf(vec![
@@ -118,7 +118,7 @@ pub fn puzzles() -> Vec<TacticalPuzzle> {
             category: TacticalCategory::MasochismChainRetrial,
             title: "改判协同：反贼张角手握黑桃 7 发动【鬼道】劈【闪电】直斩 3 血主公",
             tactical_intent: "3 血空手主公判定【闪电】翻出安全红桃时，手握黑桃 7 的反贼张角必须发动【鬼道】改判触发 3 点雷电伤害直接终结对局。",
-            red_line: false,
+            red_line: None,
             canonical_seed: 55_007,
             acceptable: ActionPredicate::TriggerSkill(SkillId::Guidao),
             forbidden: ActionPredicate::Pass,

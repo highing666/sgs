@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
+use sgs_ai::Faction;
 use sgs_core::{GameState, GeneralId, MatchConfig, MatchResult, Role, SEAT_COUNT, TURN_LIMIT};
 
-use crate::report::GateCheck;
+use crate::report::{GateCheck, format_gate_failures};
 use crate::stats::{exact_mcnemar_one_sided_p, exact_mcnemar_regression_p};
 use crate::{GameSummary, MixedGameOptions, SeatAgentConfig, SmokeError, run_mixed_game_detailed};
 
@@ -59,27 +60,49 @@ pub enum TargetFaction {
 }
 
 impl TargetFaction {
+    /// Map any [`Role`] onto its logical [`TargetFaction`] via `sgs_ai::Faction`.
+    #[inline]
+    pub const fn from_role(role: Role) -> Self {
+        match Faction::from_role(role) {
+            Faction::LordTeam => Self::LordTeam,
+            Faction::Rebel => Self::Rebel,
+            Faction::Renegade => Self::Renegade,
+        }
+    }
+
+    /// Convert into `sgs_ai::Faction`.
+    #[inline]
+    pub const fn to_faction(self) -> Faction {
+        match self {
+            Self::LordTeam => Faction::LordTeam,
+            Self::Rebel => Faction::Rebel,
+            Self::Renegade => Faction::Renegade,
+        }
+    }
+
+    /// Return the winning `TargetFaction` for `result`, or `None` for `DrawByTurnLimit`.
+    #[inline]
+    pub const fn winning_faction(result: MatchResult) -> Option<Self> {
+        match result {
+            MatchResult::LordLoyalistWin => Some(Self::LordTeam),
+            MatchResult::RebelWin => Some(Self::Rebel),
+            MatchResult::RenegadeWin => Some(Self::Renegade),
+            MatchResult::DrawByTurnLimit => None,
+        }
+    }
+
     /// Return whether `role` belongs to this `Faction`.
     #[inline]
     pub const fn contains_role(self, role: Role) -> bool {
-        match self {
-            Self::LordTeam => matches!(role, Role::Lord | Role::Loyalist),
-            Self::Rebel => matches!(role, Role::Rebel),
-            Self::Renegade => matches!(role, Role::Renegade),
-        }
+        self.to_faction().index() == Faction::from_role(role).index()
     }
 
     /// Return whether `result` is a win for this `Faction` (`DrawByTurnLimit` is ALWAYS `false`).
     #[inline]
     pub const fn won_match(self, result: MatchResult) -> bool {
-        match (self, result) {
-            (Self::LordTeam, MatchResult::LordLoyalistWin)
-            | (Self::Rebel, MatchResult::RebelWin)
-            | (Self::Renegade, MatchResult::RenegadeWin) => true,
-            (_, MatchResult::DrawByTurnLimit)
-            | (Self::LordTeam, MatchResult::RebelWin | MatchResult::RenegadeWin)
-            | (Self::Rebel, MatchResult::LordLoyalistWin | MatchResult::RenegadeWin)
-            | (Self::Renegade, MatchResult::LordLoyalistWin | MatchResult::RebelWin) => false,
+        match Self::winning_faction(result) {
+            Some(winner) => winner.to_faction().index() == self.to_faction().index(),
+            None => false,
         }
     }
 
@@ -334,16 +357,7 @@ pub struct Tier2GateEvaluation {
 impl Tier2GateEvaluation {
     /// Human-readable descriptions of all failed gate checks.
     pub fn failure_messages(&self) -> Vec<String> {
-        self.checks
-            .iter()
-            .filter(|c| !c.passed)
-            .map(|c| {
-                format!(
-                    "{}: observed {} (required {})",
-                    c.name, c.observed, c.threshold
-                )
-            })
-            .collect()
+        format_gate_failures(&self.checks)
     }
 }
 
@@ -409,6 +423,18 @@ impl MatchupReport {
             passed: self.total_games > 0 && self.replays_verified == self.total_games,
             observed: format!("{}/{}", self.replays_verified, self.total_games),
             threshold: "100% of matches".to_string(),
+        });
+        checks.push(GateCheck {
+            name: "seat_proportional_3_4_1".to_string(),
+            passed: self.allocation.is_seat_proportional(),
+            observed: format!(
+                "LordTeam={}, Rebel={}, Renegade={} (total={})",
+                self.allocation.lord_team_pairs,
+                self.allocation.rebel_pairs,
+                self.allocation.renegade_pairs,
+                self.allocation.total_pairs()
+            ),
+            threshold: "exact 3:4:1 seat-proportional pair allocation".to_string(),
         });
 
         let target_p01_met = match mode {
