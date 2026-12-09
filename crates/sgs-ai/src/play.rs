@@ -107,8 +107,12 @@ fn collect_card_candidates(
                         skill_id: None,
                     },
                 );
-                // If single-target Slash has a close runner-up target, also expose it to Top-K!
-                if max_t == 1 && scored.len() >= 2 && scored[0].0 - scored[1].0 <= 12 {
+                // Expose runner-up target at Root so SO-ISMCTS can compare across factions/roles,
+                // or inside tree when scores are close.
+                if max_t == 1
+                    && scored.len() >= 2
+                    && (!breadth.is_tree() || scored[0].0 - scored[1].0 <= 12)
+                {
                     push_unique(
                         out,
                         Action::UseCard {
@@ -123,14 +127,16 @@ fn collect_card_candidates(
             }
         }
         CardKind::Indulgence | CardKind::SupplyShortage => {
-            if let Some((_, target)) = hint
+            let mut scored: Vec<(i32, Seat)> = hint
                 .valid_targets
                 .iter()
                 .copied()
                 .map(|t| (delayed_trick_target_score(ctx, view, t), t))
                 .filter(|&(sc, _)| sc > 15)
-                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.0.cmp(&a.1.0)))
-            {
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+            let target_cap = if breadth.is_tree() { 1 } else { 2 };
+            for &(_, target) in scored.iter().take(target_cap) {
                 push_unique(
                     out,
                     Action::UseCard {
@@ -144,14 +150,16 @@ fn collect_card_candidates(
             }
         }
         CardKind::Snatch | CardKind::Dismantlement => {
-            if let Some((_, target)) = hint
+            let mut scored: Vec<(i32, Seat)> = hint
                 .valid_targets
                 .iter()
                 .copied()
                 .map(|t| (control_trick_target_score(ctx, view, t), t))
                 .filter(|&(sc, _)| sc > 15)
-                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.0.cmp(&a.1.0)))
-            {
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+            let target_cap = if breadth.is_tree() { 1 } else { 2 };
+            for &(_, target) in scored.iter().take(target_cap) {
                 push_unique(
                     out,
                     Action::UseCard {
@@ -166,14 +174,16 @@ fn collect_card_candidates(
         }
         CardKind::Duel => {
             let my_sv = seat_view(view, me);
-            if let Some((_, target)) = hint
+            let mut scored: Vec<(i32, Seat)> = hint
                 .valid_targets
                 .iter()
                 .copied()
                 .map(|t| (duel_target_score(ctx, view, my_sv, t), t))
                 .filter(|&(sc, _)| sc > 20)
-                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.0.cmp(&a.1.0)))
-            {
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+            let target_cap = if breadth.is_tree() { 1 } else { 2 };
+            for &(_, target) in scored.iter().take(target_cap) {
                 push_unique(
                     out,
                     Action::UseCard {
@@ -639,13 +649,29 @@ pub(crate) fn score_play_phase_action(
             match kind {
                 CardKind::Peach => {
                     if my_sv.hp < my_sv.max_hp {
-                        if my_sv.hp <= 1 { 115 } else { 96 }
+                        let hold_for_critical_lord = ctx.my_role() == sgs_core::Role::Loyalist
+                            && seat_view(view, Seat::LORD).hp <= 2
+                            && my_sv.hp >= 3
+                            && view.my_hand.len() <= usize::from(my_sv.max_hand_size);
+                        if hold_for_critical_lord {
+                            -10
+                        } else if my_sv.hp <= 1 {
+                            115
+                        } else {
+                            96
+                        }
                     } else {
                         -20
                     }
                 }
                 CardKind::ExNihilo => 104,
                 CardKind::Alcohol => {
+                    let save_for_dying = matches!(
+                        ctx.my_role(),
+                        sgs_core::Role::Lord | sgs_core::Role::Renegade
+                    ) && my_sv.hp <= 2
+                        && ctx.hostile_low_count() == 0
+                        && view.my_hand.len() <= usize::from(my_sv.max_hand_size);
                     let has_playable_slash = playable_cards.iter().any(|h| {
                         card_def(h.card_id).kind.is_slash()
                             && h.valid_targets.iter().any(|&t| ctx.hostility(t) > 0)
@@ -655,7 +681,7 @@ pub(crate) fn score_play_phase_action(
                             SkillId::Wusheng | SkillId::Longdan | SkillId::Spear | SkillId::Jijiang
                         )
                     });
-                    if has_playable_slash && !my_sv.drunk {
+                    if !save_for_dying && has_playable_slash && !my_sv.drunk {
                         82
                     } else {
                         -10
@@ -865,7 +891,10 @@ pub(crate) fn score_play_phase_action(
             SkillId::Jieyin => score_jieyin_action(ctx, view, my_sv, cards, targets),
             SkillId::Lijian => score_lijian_action(ctx, view, my_sv, cards, targets),
             SkillId::Fanjian => 72,
-            SkillId::Yijue => 76,
+            SkillId::Yijue => {
+                let cost = cards.first().map_or(60, |&id| ctx.card_id_keep_value(id));
+                (108 - cost).clamp(18, 82)
+            }
             SkillId::Quhu => {
                 if ctx.my_max_hand_rank() >= 9 {
                     74
@@ -926,8 +955,20 @@ fn score_equip_play(
     };
     match current {
         None => match slot {
-            EquipSlot::Armor => 94,
-            EquipSlot::DefensiveHorse => 90,
+            EquipSlot::Armor => {
+                if ctx.my_role() == sgs_core::Role::Lord {
+                    100
+                } else {
+                    94
+                }
+            }
+            EquipSlot::DefensiveHorse => {
+                if ctx.my_role() == sgs_core::Role::Lord {
+                    96
+                } else {
+                    90
+                }
+            }
             EquipSlot::Weapon => 84,
             EquipSlot::OffensiveHorse => 82,
         },
@@ -1394,7 +1435,7 @@ fn score_zhiheng_action(
     let expected_gain = expected_draw * 60 + if empty_hand_bonus { 18 } else { 0 };
     let net = expected_gain - total_cost;
     if net >= -10 {
-        (78 + net / 4).clamp(40, 118)
+        (64 + net / 5).clamp(36, 86)
     } else {
         (net / 3).max(-60)
     }
@@ -1586,8 +1627,10 @@ fn score_rende_action(
 
     if h <= -30 {
         let ally_bonus = (-h) / 3;
-        let full_hand_penalty = if cards.len() == view.my_hand.len() && my_sv.hp <= 2 {
-            28
+        let full_hand_penalty = if cards.len() == view.my_hand.len()
+            && (my_sv.hp <= 2 || ctx.my_role() == sgs_core::Role::Lord)
+        {
+            30
         } else {
             0
         };

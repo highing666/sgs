@@ -173,7 +173,7 @@ pub(crate) fn score_respond_action(ctx: &EvalContext, view: &PlayerView, action:
             }
 
             let asking_jink = required_cards.contains(&CardKind::Jink);
-            let min_tank_hp = if ctx.my_role() == Role::Lord { 4 } else { 3 };
+            let min_tank_hp = if ctx.my_role() == Role::Lord { 5 } else { 3 };
             if asking_jink
                 && is_masochism_general(my_sv.general)
                 && my_sv.hp >= min_tank_hp

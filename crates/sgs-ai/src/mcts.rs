@@ -1045,8 +1045,10 @@ fn fold_deep_prompt(world: &SimWorld, prompt: &Prompt) -> Option<Action> {
                         || Faction::from_role(tr) == my_faction
                         || (my_role == Role::Renegade
                             && tr == Role::Lord
-                            && alive_rebel_count(world) > 0
-                            && world.player(Seat::LORD).hp <= 2)
+                            && world.alive_count() > 2
+                            && (world.player(Seat::LORD).hp <= 1
+                                || (alive_rebel_count(world) > 0
+                                    && world.player(Seat::LORD).hp <= 2)))
                 });
                 let hostile_target = target.is_some_and(|t| {
                     let tr = world.player(t).role;
@@ -1054,7 +1056,8 @@ fn fold_deep_prompt(world: &SimWorld, prompt: &Prompt) -> Option<Action> {
                         && Faction::from_role(tr) != my_faction
                         && !(my_role == Role::Renegade
                             && tr == Role::Lord
-                            && alive_rebel_count(world) > 0)
+                            && world.alive_count() > 2
+                            && (alive_rebel_count(world) > 0 || world.player(Seat::LORD).hp <= 2))
                 });
 
                 let should_nullify = should_use_nullification_core(NullifyDecisionInput {
@@ -1112,7 +1115,7 @@ fn fold_deep_prompt(world: &SimWorld, prompt: &Prompt) -> Option<Action> {
             let asking_jink = required_cards.contains(&CardKind::Jink);
             let is_masochist = !me.skills_sealed
                 && general_archetype_profile(me.general).has(GeneralArchetype::Masochism);
-            let masochist_safe_hp = if my_role == Role::Lord { 4 } else { 3 };
+            let masochist_safe_hp = if my_role == Role::Lord { 5 } else { 3 };
             if asking_jink && is_masochist && me.hp >= masochist_safe_hp && !me.chained {
                 // Healthy masochism general taking 1 non-lethal hit prefers converting damage to cards
                 // unless holding surplus Jinks.
