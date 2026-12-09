@@ -16,9 +16,9 @@ sgs/
 ├── Cargo.toml                        # Rust Cargo Workspace 根配置
 ├── crates/
 │   ├── sgs-core/                     # 纯同步零 I/O 核心规则引擎 + tests/golden/
-│   ├── sgs-ai/                       # 纯 Rust 高手 AI + tests/tactical/
+│   ├── sgs-ai/                       # 纯 Rust 高手 AI + tests/tactical/ & tests/tactical_puzzles.rs
 │   ├── sgs-server/                   # axum 单二进制服务（rust-embed 内嵌 web/dist）
-│   └── sgs-sim/                      # 无头自博弈压测、棋力对照、回放校验与样本导出 CLI
+│   └── sgs-sim/                      # 无头自博弈压测、棋力对照、权重消融与 Replay 校验 CLI（搜索轨迹样本导出推迟至 Phase 2）
 ├── web/                              # React 19 + TS + Vite + Tailwind v4 + Zustand (npm)
 │   └── src/generated/protocol.ts     # Rust ts-rs 导出的唯一真相源协议类型
 ├── tests/
@@ -30,18 +30,25 @@ sgs/
 └── .github/workflows/ci.yml          # Fast Gate CI
 ```
 
-### 1.2 统一门禁命令（`Makefile`）与 CI
+### 1.2 统一门禁命令（`Makefile`）与三层治理
 
-- **`make gen-ts`**：运行 `sgs-core` / `sgs-server` 的 `ts-rs` 导出测试生成 `web/src/generated/protocol.ts`（CI 中校验 `git diff --exit-code` 防止类型漂移）。
-- **`make check-fast`**（本地提交 & GitHub Actions PR/push 必跑）：
-  1. `cargo clippy --workspace --all-targets -- -D warnings`
-  2. `cargo test --workspace`（涵盖全量 ≥ 65 个 Golden Scenarios〔目标 `< 2 s`〕、全部 `tests/replays/` 回归集，以及 100 局固定种子快速无头冒烟〔校验零 `panic`、160 牌守恒、无死锁、`PlayerView` 零暗牌泄露〕）
-  3. `cd web && npm run typecheck && npm run build`
-- **`make check-deep`**（每个里程碑收口 / 合并关键规则与 AI 变更前运行）：
-  1. `sgs-sim` ≥ 1,000 局随机/启发式/混合 AI 无头自博弈压测（校验全部 32 将最低出场局数、零 `panic`、200 回合平局率 `< 5%`〔高手 AI 验收期 `< 1%`〕）
-  2. 全量 **Replay 往返复现校验**（录制 → 独立重放 → 终态 `state_hash` 100% 比特一致）
-  3. 40 题高手战术题库（M4/M5 阶段启用，固定种子 + `Standard` 等价模拟次数）
-- **`make build-release`**：先执行 `make gen-ts` 与 `cd web && npm run build` 产出 `web/dist`，再执行 `cargo build --release -p sgs-server`（由 `rust-embed` 打成单一可执行文件）。
+- **`make gen-ts`**：运行 `sgs-server` 的 `ts-rs` 导出二进制生成 `web/src/generated/protocol.ts`（CI 中校验 `git diff --exit-code` 防止类型漂移）。
+- **`make check-fast`**（本地提交 & GitHub Actions PR/push 必跑，秒级至分钟级轻量门禁；沙箱内可运行不依赖 loopback 套接字的子集 `make check-sandbox`）：
+  1. 格式与架构静态门禁（`cargo fmt --check`、零 `tokio` 污染 `sgs-core`、零 `GameState` / 硬编码 `GeneralId(n)` 污染 `sgs-ai`、UI 术语合 `GLOSSARY.md`、`room_core.rs` 纯同步等）；
+  2. `cargo clippy` 全工作区（含 `--all-features`）零警告；
+  3. `cargo test --workspace`（涵盖全量 ≥ 65 个 Golden Scenarios、全部 `tests/replays/` 回归集，以及 100 局固定种子快速无头冒烟〔校验零 `panic`、160 牌守恒、无死锁、`PlayerView` 零暗牌泄露〕；40 题高手战术题库在默认测试中标记 `#[ignore]` 以保持轻量）；
+  4. `cd web && npm run typecheck && npm run test && npm run build`。
+- **`make check-deep`**（常规分钟级深度回归，里程碑收口与关键规则/AI 变更前必跑）：
+  1. `cargo test --workspace --all-features`；
+  2. 40 题高手战术题库（`cargo test --release -p sgs-ai --test tactical_puzzles -- --ignored --nocapture`，固定种子 + `Standard` `512` 模拟）；
+  3. **Random 1,000 局规则压测**（`sgs-sim smoke`）：保留严格的 **32 `General` 最低出场硬下限**（保障全量 32 将规则引擎覆盖）、零 `panic`、200 回合平局率 `< 5%`、100% `Replay` 往返 `state_hash` 比特一致；
+  4. **Heuristic 100 局**与 **ISMCTS 32 局冒烟**（`Fast` 档位 `128` 模拟，校验 100% 不变量、零泄密与 `Replay` 往返一致）；
+  5. `make check-e2e`（Playwright 全栈端到端联机与复盘回归）。
+- **`make eval-m5`**（重型 M5 Holdout 终验签收门禁，独立于 `make check-deep`，仅在冻结权重与代码后的锁定 Holdout 种子段运行并输出 JSON / Markdown 终验报告至 `$(EVAL_M5_DIR)`）：
+  1. Tier 1 千局 `Standard=512` 生态健康度与第 2 `Round` 末隐藏 `Role` 推断终验（`--tier1-gate` + `--save-draws`）；
+  2. Tier 2 两组 `3:4:1` 400 镜像对（各 800 局，`Standard=512`）对照实验：vs `HeuristicOnly` 与 vs `NoBeliefSearch`（`--tier2-gate` + `--save-draws`）；
+  3. 联机吞吐桥接校验：`sgs-sim bench` 在 `Standard` 4 核下验证 `2500 ms` 联机时限内稳定完成 `>= 512` 次模拟。
+- **`make build-release`**：先执行 `make gen-ts` 与 `cd web && npm run typecheck && npm run test && npm run build` 产出 `web/dist`，再以 `SGS_REQUIRE_WEB_DIST=1 cargo build --release -p sgs-server` 打成内嵌静态资源的单一可执行文件（线上仅使用编译固化的 `EvalWeights::default()`，零外部运行期配置依赖）。
 
 ---
 
@@ -63,17 +70,35 @@ sgs/
 
 ### 2.2 高手 AI 四层量化验收基准（M5 终验）
 
-1. **千局无头自博弈生态健康度**（≥ 1,000 局同版本 8 AI 固定种子）：
-   - 200 回合安全阀平局率 **`< 1%`**；
-   - 阵营胜率区间：**主忠 40%–50%、反贼 45%–55%、内奸 5%–12%**；
-   - 第 2 `Round` 末隐藏身份 Top-1 准确率与忠反区分度显著高于随机基线。
-2. **控变量基线压制力**（同种子分组置换对照 400–1,000 局）：
-   - 相对纯规则启发式无搜索基线（Heuristic Baseline），单阵营综合胜率净提升 **≥ +10%（`p < 0.01`）**；
-   - 统计显著优于关闭身份推断的盲搜基线（No-Belief ISMCTS）。
-3. **高手战术题库（40 题）**：
-   - 六大类目：忠臣保主与协同（7）、反贼集火/补刀与防误收（7）、内奸控场与防 Kingmaking（7）、核心【无懈可击】留存与克制（6）、卖血将控刀/属性连环/改判协同（7）、32 武将招牌连招与必杀（6）；
-   - 每题定义 `AcceptableActions` 与 `ForbiddenActions`：**总通过率 ≥ 85%** 且 **6 条红线 100% 零容忍**（内奸防 Kingmaking、忠臣不误杀濒死主公且有桃必救、自身濒死有桃/酒必自救、反贼明牌必杀空手无防具主公、满手核心被乐忠臣有必解无懈、反贼胜势不用 AOE 误扫残血队友致逆转）。
-4. **人类高手实战盲测**：真人与 v1 AI 实战 5–10 局，杜绝低级战略失误，达到需算牌与身份伪装才能稳赢的对抗体验。
+所有离线终验（Tier 1 / Tier 2 / Tier 3）统一锁定确定性 `SearchBudget::FixedSimulations(512)`（`AiPreset::Standard`，禁用时间早停），并遵守严格的 **Dev / Holdout 种子段隔离纪律**（严禁在 Holdout 种子上调参）：
+
+- **常规冒烟段**：`2026_0100..`
+- **Dev 调参段**：`2026_10_0000..`（调参期可通过 `sgs-sim dump-weights` 与 `--weights <path>` 配合 `Fast=128` 迭代，最终收敛权重回写为 `EvalWeights::default()` 编译固化进单二进制）
+- **Holdout 锁定终验段**：Tier 1 `2026_90_0000..2026_90_0999`；Tier 2 vs `HeuristicOnly` `2026_91_0000..2026_91_0399`；Tier 2 vs `NoBeliefSearch` `2026_92_0000..2026_92_0399`
+
+四层验收与联机吞吐桥接口径如下：
+
+1. **Tier 1：千局无头自博弈生态健康度与第 2 `Round` 末身份推断**（Holdout `2026_90_0000..2026_90_0999`，1,000 局全 `FullSearch` `@ Standard=512`）：
+   - **不变量与平局门禁**：100% `Replay` 往返 `state_hash` 比特一致与零泄密；200 回合安全阀平局率 **`< 1%`**，命中 `DrawByTurnLimit` 的对局通过 `--save-draws` 自动落盘为 `Replay` JSON；
+   - **三 `Faction` 胜率区间**（分母统一取总完成对局数，含平局）：**`LordTeam` 40%–50%、`Rebel` 45%–55%、`Renegade` 5%–12%**；
+   - **32 `General` 覆盖口径**：高出场次数硬下限仅保留于 Random 1,000 局规则压测（`make check-deep`）；AI 自博弈不向理性身份感知选将注入噪声，改为强制 **全部 32 `General` 均非零出场（`> 0`）** 并输出逐将选率与胜率诊断表；
+   - **第 2 `Round` 末隐藏 `Role` 推断**：在首次观察到 `RoundStarted { round: 3 }` 时采样（跳过第 2 `Round` 结束前已完局的 `Match` 并单列提前终局局数），仅统计快照时刻仍存活且 `Role` 仍隐藏的 `Seat`（排除 `Seat::LORD` 与观测者自身）；主指标取 `Seat::LORD` 公开后验，辅指标同步报告存活非主公 `Seat` 私有 `role_marginals` 均值：
+     1. Top-1 准确率统计显著高于多数类反贼基线 **`57.14%`（`4/7`，单侧精确检验 `p < 0.01`）**，并同步报告相对 `42.86%` 均匀基线的净提升；
+     2. 忠反二分类 **AUROC `>= 0.72`（单侧 `p < 0.01`）**（仅在真实 `Role ∈ {Loyalist, Rebel}` 的未知存活 `Seat` 上以条件概率 `P(Rebel) / (P(Loyalist) + P(Rebel))` 计算，排除真实 `Renegade`）；
+     3. 105 维合法排列平均对数似然与 Brier 分数严格优于局前先验。
+2. **Tier 2：控变量阵营整队镜像置换对照**（每组固定 **400 镜像对 = 800 局** `@ Standard=512`，按席位 `3:4:1` 比例精确分配：`LordTeam` 150 对、`Rebel` 200 对、`Renegade` 50 对；同种子镜像互换天然产出完全一致的 8 `General` 选将；`DrawByTurnLimit` 对双方均记 `0` 胜；使用单侧精确配对 McNemar / 二项符号检验）：
+   - **vs `HeuristicOnly`**（Holdout `2026_91_0000..2026_91_0399`）：综合净胜率提升 **`>= +10%`（`p < 0.01`）**，且满足防偏科护栏 **`LordTeam >= +8%`、`Rebel >= +8%`、`Renegade >= 0%`**；
+   - **vs `NoBeliefSearch`**（Holdout `2026_92_0000..2026_92_0399`，双方同等 `Standard=512`）：综合净胜率提升 **`> 0`（单侧 `p < 0.05`，目标 `< 0.01`）**，且 `LordTeam` 与 `Rebel` 无统计显著倒退。
+3. **Tier 3：高手战术题库（40 题，嵌入 6 条红线）**：
+   - 六大类目：忠臣保主与协同（7）、反贼集火/补刀与防误收（7）、内奸控场与防 Kingmaking（7）、核心【无懈可击】留存与克制（6）、卖血将控刀/属性 `Chained`/改判 `Retrial` 协同（7）、32 武将招牌连招与必杀（6）；6 条零容忍红线直接作为对应类目内 `red_line: true` 题目（总计精确 40 题）；
+   - **零作弊信念构造**：严禁测试期信念注入后门，全部考题均通过 `ScenarioBuilder` + 真实合法公开前奏 `Action` 驱动 `project_events` → `AiSeat::observe` → `project_view` + `SeatDeterminizer` → `AiSeat::decide`，并对输出强制执行 `sgs_core::validate_action`；
+   - **语义谓词与多子种判定**：每题通过语义 `Acceptable` / `Forbidden` 谓词判定；统一运行于 `Standard`（`512` 模拟），普通题跑 1 个固定 canonical 种子、**6 条红线题跑 3 个独立固定种子且必须全部通过**；门禁要求 **总通过率 `>= 85%`（`>= 34/40`）**、**6 条红线 `100%` 零容忍**，且显式汇总 `forbidden_hits`（内奸防 Kingmaking、忠臣不误杀濒死主公且有【桃】必救、自身濒死有【桃】/【酒】必自救、反贼明牌必杀空手无防具主公、满手核心被【乐不思蜀】忠臣有必解【无懈可击】、反贼胜势不用 AOE 误扫残血队友致逆转）。
+4. **联机吞吐桥接校验（`make eval-m5` 内置）**：
+   - 通过 `sgs-sim bench` 在 `Standard` 4 核下实测单步吞吐，验证在联机默认上限 `ai_max_think_ms = 2500 ms` 内稳定完成 **`>= 512` 次模拟**，确保联机实时对弈棋力不低于离线 Tier 1–3 基准。
+5. **Tier 4：人类高手实战盲测**：
+   - 使用 `make build-release` 单二进制在 `Standard` 档位（`ai_max_think_ms = 2500`）完成 **`>= 5` 局**完整 8 `Player` 联机实战（至少覆盖 3 种 `Role`，每局自动落盘 `Replay`），以零 6 红线低级失误与流畅响应体感为退出线；若发现明显战略失误，须先沉淀为回归 `Replay` 或新增战术回归题、完成根因修复并复跑 Holdout 终验后再签收 v1。
+
+> **Phase 2 范围界定（Out of Scope for v1 M5）**：`AiSeat` 根访问分布诊断导出接口与 `sgs-sim` 搜索轨迹 JSONL 样本导出 CLI 均推迟至 Phase 2（`Bender` RTX 3060 蒸馏阶段），不阻塞 v1 交付。
 
 ---
 
@@ -88,7 +113,7 @@ sgs/
 | **M2：32 武将全量落地与规则终验** | 按势力分批实现全部 32 将技能（魏 8 / 蜀 9 / 吴 9 / 群 6），落实 6 项高危 OL 复合细则与选将两阶段流程 | 全量 Tier 1 + Tier 2 + Tier 3（≥ 65 场景，32 将 100% 覆盖）全绿；`make check-deep`（≥ 1,000 局随机自博弈、32 将均达标、100% `Replay` 往返一致、200 回合平局率 `< 5%`）通过 |
 | **M3：局域网联机服务与 Web 环形牌桌** | `sgs-server` 双栈 `[::]` + 四态房间 + `SessionToken` 重连/托管 + 完局 `Replay` 落盘 + 服务端原生复盘 HTTP API（LRU 缓存）；`web/` 经典环形牌桌（去 AI 化、桌面横屏优先、装备槽位主动技、纯点击交互）+ 复盘播放器；轻量 Heuristic AI 补满 8 席 | Mac 启动单二进制后，局域网多设备浏览器可无账号免配置完整打完 8 人局（含断线重连、房主切 AI 托管、终局上帝视角 ↔ 单席视角复盘与导出再上传），DevTools 抓包验证零暗牌/身份泄露 |
 | **M4：纯 Rust 高手 AI 核心上线** | `sgs-ai` 105 维联合逆向规划贝叶斯身份滤波 + `EvalWeights` 32 将原型估值 + 内奸两阶段控场效用 + Root Parallel SO-ISMCTS（4–6 核）+ 6 大核心/7 个中等组合窗口 Top-K 生成 + 深层响应折叠 + 手牌负证据衰减 + 身份感知选将 + 联机动态限时 / `sgs-sim` 固定模拟次数双模式与三档预设 | 联机三档预设（`Fast`/`Standard`/`Master`）可稳定流畅运行于 M1 Pro 且房主切托管无缝冷启动；`sgs-sim` 固定模拟次数模式 100% 确定性可复现，单步吞吐达标 |
-| **M5：棋力调优、四层验收与 v1 收口** | 补齐 40 题高手战术题库、通过 `sgs-sim` 批量消融调优 `EvalWeights`、完成千局生态健康度与控变量压制力对照实验、开展 5–10 局人类高手实战盲测、生产单二进制构建验收 | 四层棋力基准全部达标（平局 `< 1%`、三阵营胜率健康、vs Heuristic ≥ +10% `p < 0.01`、40 题 ≥ 85% 且 6 红线 100%、真人盲测通过）；`make check-fast`、`make check-deep` 与 `make build-release` 全绿 |
+| **M5：棋力调优、四层验收与 v1 收口** | 补齐 40 题高手战术题库与 6 条红线门禁、升级 `sgs-sim` 四层评测/对照/权重消融平台、实行 Dev/Holdout 隔离的根因修复与 `EvalWeights` 调优并固化为默认权重、完成 Holdout `make eval-m5` 终验与 4 核吞吐桥接校验、开展 ≥ 5 局人类高手实战盲测与生产单二进制构建验收 | 四层棋力基准与联机吞吐桥接全部达标（Tier 1 生态与第 2 `Round` 末身份推断全过、Tier 2 两组 `3:4:1` 400 镜像对全过、40 题 `>= 85%` 且 6 红线 3 种子 `100%`、4 核 `2500 ms >= 512` 模拟、真人盲测闭环通过）；`make check-fast`、`make check-deep`、`make eval-m5` 与 `make build-release` 全绿 |
 
 ---
 
