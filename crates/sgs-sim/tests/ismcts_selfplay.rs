@@ -21,6 +21,7 @@ fn ismcts_and_no_belief_fixed_seed_selfplay_enforces_invariants_zero_leakage_and
             max_draw_rate_percent: None,
             sims_override: Some(16),
             threads: Some(2),
+            ..SmokeConfig::default()
         };
         let report = run_smoke_suite(cfg)
             .unwrap_or_else(|err| panic!("fixed-seed self-play failed for {policy:?}: {err}"));
@@ -79,10 +80,11 @@ fn ismcts_fixed_simulations_is_bit_exact_identical_across_1_vs_4_worker_threads(
         max_draw_rate_percent: None,
         sims_override: Some(24),
         threads: Some(1),
+        ..SmokeConfig::default()
     };
     let cfg_t4 = SmokeConfig {
         threads: Some(4),
-        ..cfg_t1
+        ..cfg_t1.clone()
     };
     let r1 = run_smoke_suite(cfg_t1).expect("suite t=1 must pass");
     let r4 = run_smoke_suite(cfg_t4).expect("suite t=4 must pass");

@@ -12,7 +12,7 @@
 公开 GameEvent 流 + 自身私有 PlayerView
          │
          ├──► [105 维联合逆向规划贝叶斯身份滤波器] ──► P(π | H)  (π ∈ 105 种合法排列)
-         ├──► [手牌负证据追踪器 (6 类乘子)]        ──► HandNegEvidence
+         ├──► [手牌负证据追踪器 (7 类乘子)]        ──► HandNegEvidence
          │
          ▼
 ┌─────────────────────────────────────────────────────────────────────┐
@@ -147,4 +147,4 @@ $$\frac{7!}{2!\,4!\,1!} = 105$$
   - `Standard`（默认高手，联机默认上限 `2.5 s` / `4` 核，`RoomSettings::default().ai_max_think_ms = 2500`；离线默认 `512` 模拟）
   - `Master`（深度过招，联机默认上限 `5.0 s` / `6` 核；离线默认 `1536` 模拟）
 - **身份与座次感知选将（`Drafting`）**：主公 5 选 1 按主公适配度与生存先验决策；其余 7 席 3 选 1 结合自身隐藏 `Role`、明置主公 `General` 与相对主公座次距离综合评分选将。
-- **Phase 2 轻量网络预留（Out of Scope for v1）**：通过 `Evaluator` / `PolicyPrior` Trait 与 `sgs-sim` 搜索轨迹样本导出（`PlayerView` + 根访问分布 + 终局胜负 + 特权全局真值）为后续 `Bender` RTX 3060 蒸馏预留接口，v1 不阻塞上线。
+- **Phase 2 轻量网络预留（Out of Scope for v1）**：v1 仅在 `sgs-ai` 预留 `Evaluator` / `PolicyPrior`（及 `BeliefUpdater` / `MindsetAdvisor`）Trait 接口；`AiSeat` 根访问分布诊断导出接口与 `sgs-sim` 搜索轨迹 JSONL 样本导出 CLI（`PlayerView` + 根访问分布 + 终局胜负 + 特权全局真值 `GodView`）均推迟至 Phase 2（`Bender` RTX 3060 蒸馏阶段），不阻塞 v1 上线。

@@ -9,7 +9,7 @@ use sgs_core::{
 use crate::candidates::{
     CandidateBreadth, canonicalize_cards, generate_spear_color_pairs, trim_top_k_candidates,
 };
-use crate::eval::{EvalContext, equip_quality, is_masochism_general, seat_view};
+use crate::eval::{EvalContext, equip_quality, is_masochism_general, masochist_safe_hp, seat_view};
 
 /// Generate bounded legal candidate `Action`s for `PromptKind::RespondCard`.
 pub(crate) fn generate_respond_candidates(
@@ -173,7 +173,11 @@ pub(crate) fn score_respond_action(ctx: &EvalContext, view: &PlayerView, action:
             }
 
             let asking_jink = required_cards.contains(&CardKind::Jink);
-            if asking_jink && is_masochism_general(my_sv.general) && my_sv.hp >= 3 && cost >= 95 {
+            if asking_jink
+                && is_masochism_general(my_sv.general)
+                && my_sv.hp >= masochist_safe_hp(ctx.my_role())
+                && cost >= 95
+            {
                 return -50 - cost;
             }
 

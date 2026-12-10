@@ -293,7 +293,7 @@ mod tests {
                 admin_passcode: "TEST-1234".to_owned(),
                 fixed_seed: Some(2026_0501),
                 ai_min_step_delay_override_ms: Some(0),
-                ai_max_think_override_ms: None,
+                ai_max_think_override_ms: Some(15),
                 human_turn_timeout_override: None,
             },
         );
@@ -410,7 +410,7 @@ mod tests {
                 admin_passcode: "TEST-5678".to_owned(),
                 fixed_seed: Some(2026_0520),
                 ai_min_step_delay_override_ms: Some(0),
-                ai_max_think_override_ms: None,
+                ai_max_think_override_ms: Some(15),
                 human_turn_timeout_override: None,
             },
         );

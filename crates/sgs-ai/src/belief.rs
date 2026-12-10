@@ -2081,7 +2081,13 @@ fn update_from_counterfactuals(
             lord_alive,
             renegade_alive,
         );
-        let base_lord_danger = lord_danger_score(lord_hp, lord_hand_len, alive_rebels, weights);
+        let base_lord_danger = lord_danger_score(
+            lord_hp,
+            lord_hand_len,
+            alive_rebels,
+            alive_loyalists,
+            weights,
+        );
         let base_imbalance = (s_lord_team - s_rebel).abs();
         let base_lord_hp_val = effective_hp_value(lord_hp.max(0), lord_max_hp, weights);
 
@@ -2149,8 +2155,13 @@ fn update_from_counterfactuals(
                     if phase_b {
                         d_renegade - (eff_d_lord_team + d_rebel)
                     } else {
-                        let new_danger =
-                            lord_danger_score(new_lord_hp, lord_hand_len, alive_rebels, weights);
+                        let new_danger = lord_danger_score(
+                            new_lord_hp,
+                            lord_hand_len,
+                            alive_rebels,
+                            alive_loyalists,
+                            weights,
+                        );
                         let new_imbalance =
                             ((s_lord_team + d_lord_team) - (s_rebel + d_rebel)).abs();
                         -(new_danger - base_lord_danger)

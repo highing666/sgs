@@ -46,6 +46,17 @@ fn draft_prefers_role_appropriate_generals_and_is_deterministic() {
     assert_eq!(pick1, pick2);
     assert_eq!(pick1, GeneralId(17));
 
+    // Among 8-player Lord generals, defensive multi-target Lord `jie_caocao` (0) ranks above
+    // single-target `jie_sunquan` (17) and `jie_liubei` (8).
+    let base_caocao = sgs_ai::draft_general_base_score(Seat::LORD, Role::Lord, GeneralId(0), None);
+    let base_sunquan =
+        sgs_ai::draft_general_base_score(Seat::LORD, Role::Lord, GeneralId(17), None);
+    let base_liubei = sgs_ai::draft_general_base_score(Seat::LORD, Role::Lord, GeneralId(8), None);
+    assert!(
+        base_caocao > base_sunquan && base_sunquan > base_liubei,
+        "Expected 8-player Lord draft ordering jie_caocao > jie_sunquan > jie_liubei, got ({base_caocao}, {base_sunquan}, {base_liubei})"
+    );
+
     // Through full PlayerView DraftLord prompt
     let mut state = sgs_core::GameState::new_match(MatchConfig::standard_eight_player(), 12345);
     let mut sink = NoopSink;
@@ -986,5 +997,480 @@ fn play_phase_ai_uses_server_range_bypass_and_hand_ban_options() {
             targets: vec![Seat(0)],
             option: Some(1),
         }
+    );
+}
+
+#[test]
+fn kurou_with_zhaxiang_prefers_preserving_red_slash_and_exposes_alternative_discard() {
+    let mut runner = ScenarioBuilder::new(7046)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(17)) // Lord Sun Quan
+        .seat_general(Seat(1), GeneralId(19)) // Rebel Jie Huang Gai (Kurou + Zhaxiang)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 2, 5)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::with_suit(CardKind::Slash, Suit::Heart),
+                CardSpec::with_suit(CardKind::Jink, Suit::Diamond),
+            ],
+        )
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(1));
+    let hand = runner.state().zones.hand(Seat(1));
+    let red_slash = hand[0];
+    let jink = hand[1];
+    assert_eq!(sgs_core::card_def(red_slash).kind, CardKind::Slash);
+    assert_eq!(sgs_core::card_def(jink).kind, CardKind::Jink);
+
+    let view = sgs_core::project_view(runner.state(), sgs_core::ViewerScope::Seat(Seat(1)));
+    let seat = sgs_ai::AiSeat::new(Seat(1), sgs_ai::AiPreset::Standard);
+    let cands = seat.top_k_candidates(&view, sgs_ai::SearchBudget::FixedSimulations(64), 46);
+    assert!(
+        cands.iter().any(|sc| matches!(
+            &sc.action,
+            Action::UseActiveSkill {
+                skill_id: SkillId::Kurou,
+                cards,
+                ..
+            } if cards == &vec![jink]
+        )),
+        "Kurou root candidates must include discarding Jink to preserve red Slash for Zhaxiang, got: {cands:?}"
+    );
+
+    let chosen = assert_legal_heuristic_action(runner.state(), &prompt, 46);
+    assert_eq!(
+        chosen,
+        Action::UseActiveSkill {
+            skill_id: SkillId::Kurou,
+            cards: vec![jink],
+            targets: Vec::new(),
+            option: None,
+        },
+        "Healthy Jie Huang Gai using Kurou must discard Jink rather than throwing away the red Slash buffed by Zhaxiang"
+    );
+}
+
+#[test]
+fn renegade_heuristic_prioritizes_rebels_when_rebels_outnumber_lord_team() {
+    // Alive: Lord(0, 3 HP), Loyalist(1, 2 HP), Rebels(2, 3, 4, 5 at 3 HP each), Renegade(7, 4 HP).
+    // Dead: Loyalist(6) -> leaves 1 Loyalist vs 4 Rebels; Renegade with Slash & weapon must focus a
+    // Rebel rather than slashing the low-HP Loyalist and causing Kingmaking!
+    let mut runner = ScenarioBuilder::new(7047)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Loyalist)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_general(Seat(0), GeneralId(17))
+        .seat_general(Seat(1), GeneralId(26)) // Hua Tuo
+        .seat_general(Seat(2), GeneralId(10))
+        .seat_general(Seat(3), GeneralId(11))
+        .seat_general(Seat(4), GeneralId(12))
+        .seat_general(Seat(5), GeneralId(18))
+        .seat_general(Seat(6), GeneralId(19))
+        .seat_general(Seat(7), GeneralId(9))
+        .enable_all_general_skills()
+        .seat_dead(Seat(6))
+        .seat_hp(Seat(0), 3, 5)
+        .seat_hp(Seat(1), 2, 3)
+        .seat_hp(Seat(2), 3, 4)
+        .seat_hp(Seat(3), 3, 4)
+        .seat_hp(Seat(4), 3, 4)
+        .seat_hp(Seat(5), 3, 4)
+        .seat_hp(Seat(7), 4, 4)
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .seat_hand(Seat(7), &[CardSpec::kind(CardKind::Slash)])
+        .seat_equip(Seat(7), CardSpec::kind(CardKind::KylinBow))
+        .start_at(Seat(1), Phase::Play)
+        .build();
+
+    // Prelude: Loyalist Hua Tuo (Seat 1) heals Lord Seat(0) via Qingnang, exposing Seat(1) as the
+    // sole surviving Loyalist -> Seats(2..=5) are deduced as the 4 Rebels!
+    let _ = runner.expect_prompt(Seat(1));
+    let mut ai = sgs_ai::AiSeat::new(Seat(7), sgs_ai::AiPreset::Standard)
+        .with_engine_mode(sgs_ai::AiEngineMode::HeuristicOnly);
+    let cost = runner.state().zones.hand(Seat(1))[0];
+    runner.act(
+        Seat(1),
+        Action::UseActiveSkill {
+            skill_id: SkillId::Qingnang,
+            cards: vec![cost],
+            targets: vec![Seat(0)],
+            option: None,
+        },
+    );
+    let raw_prelude = runner.take_events();
+    for ev in sgs_core::project_events(
+        runner.state(),
+        sgs_core::ViewerScope::Seat(Seat(7)),
+        &raw_prelude,
+    ) {
+        ai.observe(&ev);
+    }
+    loop {
+        match runner.step() {
+            sgs_core::StepOutcome::NeedDecision(p) => {
+                let raw = runner.take_events();
+                for ev in sgs_core::project_events(
+                    runner.state(),
+                    sgs_core::ViewerScope::Seat(Seat(7)),
+                    &raw,
+                ) {
+                    ai.observe(&ev);
+                }
+                if p.seat == Seat(7) && matches!(p.kind, sgs_core::PromptKind::PlayPhase { .. }) {
+                    let view = sgs_core::project_view(
+                        runner.state(),
+                        sgs_core::ViewerScope::Seat(Seat(7)),
+                    );
+                    let action =
+                        ai.decide(&view, None, sgs_ai::SearchBudget::FixedSimulations(64), 47);
+                    sgs_core::validate_action(runner.state(), &p, &action)
+                        .expect("Renegade action must be legal");
+                    match action {
+                        Action::UseCard { targets, .. } => {
+                            assert!(
+                                !targets.contains(&Seat(1)) && !targets.contains(&Seat(0)),
+                                "Renegade must attack a Rebel when 4 Rebels dominate 1 Loyalist, not Loyalist Seat(1) or Lord Seat(0); got {targets:?}"
+                            );
+                        }
+                        other => panic!("expected Renegade Slash on a Rebel, got {other:?}"),
+                    }
+                    break;
+                }
+                let pass = if matches!(p.kind, sgs_core::PromptKind::PlayPhase { .. }) {
+                    Action::EndPlayPhase
+                } else {
+                    Action::Pass
+                };
+                runner.act(p.seat, pass);
+            }
+            sgs_core::StepOutcome::Finished(r) => panic!("unexpected finish: {r:?}"),
+        }
+    }
+}
+
+#[test]
+fn renegade_in_3p_endgame_with_healthy_lord_considers_pressuring_lord() {
+    let mut runner = ScenarioBuilder::new(7048)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_general(Seat(0), GeneralId(17))
+        .seat_general(Seat(1), GeneralId(11))
+        .seat_general(Seat(7), GeneralId(9))
+        .enable_all_general_skills()
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hp(Seat(1), 3, 4)
+        .seat_hp(Seat(7), 4, 4)
+        .seat_equip(Seat(0), CardSpec::kind(CardKind::EightDiagram))
+        .seat_hand(Seat(7), &[CardSpec::kind(CardKind::Dismantlement)])
+        .start_at(Seat(7), Phase::Play)
+        .build();
+    let _ = runner.expect_prompt(Seat(7));
+    let view = sgs_core::project_view(runner.state(), sgs_core::ViewerScope::Seat(Seat(7)));
+    let ai = sgs_ai::AiSeat::new(Seat(7), sgs_ai::AiPreset::Standard);
+    let cands = ai.top_k_candidates(&view, sgs_ai::SearchBudget::FixedSimulations(64), 48);
+    assert!(
+        cands.iter().any(|sc| matches!(
+            &sc.action,
+            Action::UseCard { targets, .. } if targets.contains(&Seat(0))
+        )),
+        "In 3p Lord(4HP)+Loyalist+Renegade endgame, Renegade candidates must allow pressuring/stripping healthy Lord, got: {cands:?}"
+    );
+}
+
+#[test]
+fn renegade_attacks_last_loyalist_when_no_rebels_remain_even_when_lord_is_low_hp() {
+    // 3p endgame: Lord (1 HP) + last Loyalist (2 HP) + Renegade (3 HP), all 4 Rebels dead.
+    // Even though Lord is at 1 HP, zero Rebels remain — the Loyalist MUST be Renegade's primary
+    // target, never treated as an ally!
+    let mut runner = ScenarioBuilder::new(7049)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Rebel)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_general(Seat(0), GeneralId(17))
+        .seat_general(Seat(1), GeneralId(11))
+        .seat_general(Seat(7), GeneralId(9))
+        .enable_all_general_skills()
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_dead(Seat(6))
+        .seat_hp(Seat(0), 1, 5)
+        .seat_hp(Seat(1), 2, 4)
+        .seat_hp(Seat(7), 3, 4)
+        .seat_equip(Seat(7), CardSpec::kind(CardKind::QinggangSword))
+        .seat_hand(Seat(7), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(7), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(7));
+    let action = assert_legal_heuristic_action(runner.state(), &prompt, 49);
+    match action {
+        Action::UseCard { targets, .. } => {
+            assert_eq!(
+                targets,
+                vec![Seat(1)],
+                "With 0 Rebels alive and 1-HP Lord, Renegade must attack the remaining Loyalist Seat(1), got {targets:?}"
+            );
+        }
+        other => panic!(
+            "With 0 Rebels alive and 1-HP Lord, Renegade must Slash the last Loyalist Seat(1) rather than passing: got {other:?}"
+        ),
+    }
+}
+
+#[test]
+fn root_play_phase_exposes_top_two_targets_for_single_target_tricks_and_slash() {
+    // 4-player game: Lord + Loyalist + Rebel + Renegade. Renegade holding Indulgence should
+    // expose BOTH the Loyalist and Rebel as Root Top-K candidates so SO-ISMCTS can compare
+    // controlling either side rather than being forced onto a single heuristic target.
+    let mut runner = ScenarioBuilder::new(7050)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Rebel)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_general(Seat(0), GeneralId(17))
+        .seat_general(Seat(1), GeneralId(11))
+        .seat_general(Seat(6), GeneralId(10))
+        .seat_general(Seat(7), GeneralId(20))
+        .enable_all_general_skills()
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hp(Seat(1), 3, 4)
+        .seat_hp(Seat(6), 3, 4)
+        .seat_hp(Seat(7), 3, 3)
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(
+            Seat(6),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(Seat(7), &[CardSpec::kind(CardKind::Indulgence)])
+        .start_at(Seat(7), Phase::Play)
+        .build();
+    let _ = runner.expect_prompt(Seat(7));
+    let view = project_view(runner.state(), ViewerScope::Seat(Seat(7)));
+    let ai = AiSeat::new(Seat(7), AiPreset::Standard);
+    let cands = ai.top_k_candidates(&view, SearchBudget::FixedSimulations(64), 50);
+    let targets: Vec<Seat> = cands
+        .iter()
+        .filter_map(|sc| match &sc.action {
+            Action::UseCard { targets, .. } => targets.first().copied(),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        targets.contains(&Seat(1)) && targets.contains(&Seat(6)),
+        "Root Indulgence candidates must expose top-2 hostile targets (both Seat(1) and Seat(6)), got: {targets:?}"
+    );
+}
+
+#[test]
+fn zhiheng_general_plays_ex_nihilo_and_armor_before_zhiheng() {
+    // Jie Sun Quan holding ExNihilo + EightDiagram + 4 weak cards should play ExNihilo / Armor
+    // before activating Zhiheng rather than discarding/delaying them behind Zhiheng.
+    let mut runner = ScenarioBuilder::new(7051)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_general(Seat(0), GeneralId(17)) // jie_sunquan
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::ExNihilo),
+                CardSpec::kind(CardKind::EightDiagram),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Lightning),
+                CardSpec::kind(CardKind::Collateral),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(0));
+    let action = assert_legal_heuristic_action(runner.state(), &prompt, 51);
+    assert!(
+        !matches!(
+            action,
+            Action::UseActiveSkill {
+                skill_id: SkillId::Zhiheng,
+                ..
+            }
+        ),
+        "Jie Sun Quan should play ExNihilo/EightDiagram before triggering Zhiheng, got: {action:?}"
+    );
+}
+
+#[test]
+fn yijue_does_not_discard_dismantlement_ahead_of_clearing_lords_indulgence() {
+    let mut runner = ScenarioBuilder::new(7052)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_general(Seat(0), GeneralId(17))
+        .seat_general(Seat(1), GeneralId(19))
+        .seat_general(Seat(2), GeneralId(9)) // jie_guanyu (Yijue)
+        .enable_all_general_skills()
+        .seat_judge(Seat(0), CardSpec::kind(CardKind::Indulgence), None)
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .seat_hand(
+            Seat(2),
+            &[
+                CardSpec::kind(CardKind::Dismantlement),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(2));
+    let action = assert_legal_heuristic_action(runner.state(), &prompt, 52);
+    assert!(
+        matches!(
+            &action,
+            Action::UseCard { targets, .. } if targets == &vec![Seat(0)]
+        ),
+        "Loyalist Jie Guan Yu should use Dismantlement to clear Lord's Indulgence instead of discarding it to Yijue, got: {action:?}"
+    );
+}
+
+#[test]
+fn four_hp_masochism_lord_jinks_instead_of_tanking_down_to_three_hp() {
+    // 4-HP Lord Jie Cao Cao (with 1 Jink via Qingguo/Jink) should dodge a Slash instead of
+    // tanking down to 3 HP against a full table of Rebels.
+    let mut runner = ScenarioBuilder::new(7053)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_general(Seat(0), GeneralId(0)) // jie_caocao (Masochism)
+        .seat_general(Seat(1), GeneralId(10))
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Jink)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Slash)])
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let slash = runner.state().zones.hand(Seat(1))[0];
+    runner.act(
+        Seat(1),
+        Action::UseCard {
+            cards: vec![slash],
+            targets: vec![Seat(0)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+    );
+    let prompt = runner
+        .pass_until(|p| p.seat == Seat(0) && matches!(p.kind, PromptKind::RespondCard { .. }));
+    let action = assert_legal_heuristic_action(runner.state(), &prompt, 53);
+    assert!(
+        matches!(action, Action::SubmitResponse { .. }),
+        "4-HP masochism Lord should Jink instead of tanking to 3 HP, got: {action:?}"
+    );
+}
+
+#[test]
+fn loyalist_holds_peach_for_critical_lord_instead_of_healing_self_from_three_to_four() {
+    // 3/4 HP Loyalist with a 1-HP Lord should preserve Peach for the critical Lord rather
+    // than spending it to heal self from 3 -> 4 HP.
+    let mut runner = ScenarioBuilder::new(7054)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_general(Seat(0), GeneralId(17))
+        .seat_general(Seat(1), GeneralId(11))
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 1, 5)
+        .seat_hp(Seat(1), 3, 4)
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Peach)])
+        .start_at(Seat(1), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(1));
+    let action = assert_legal_heuristic_action(runner.state(), &prompt, 54);
+    assert_eq!(
+        action,
+        Action::EndPlayPhase,
+        "Healthy 3/4 Loyalist should hold Peach when Lord is at 1 HP, got: {action:?}"
+    );
+}
+
+#[test]
+fn low_hp_renegade_saves_alcohol_for_dying_instead_of_non_lethal_slash() {
+    // 2-HP Renegade holding Alcohol + Slash facing a healthy 4-HP enemy should NOT burn
+    // their only dying-save Alcohol on a non-lethal burst.
+    let mut runner = ScenarioBuilder::new(7055)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(6), Role::Rebel)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_general(Seat(0), GeneralId(17))
+        .seat_general(Seat(6), GeneralId(10))
+        .seat_general(Seat(7), GeneralId(9))
+        .enable_all_general_skills()
+        .seat_dead(Seat(1))
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_dead(Seat(5))
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hp(Seat(6), 4, 4)
+        .seat_hp(Seat(7), 2, 4)
+        .seat_equip(Seat(6), CardSpec::kind(CardKind::EightDiagram))
+        .seat_hand(
+            Seat(7),
+            &[
+                CardSpec::kind(CardKind::Alcohol),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .start_at(Seat(7), Phase::Play)
+        .build();
+    let prompt = runner.expect_prompt(Seat(7));
+    let action = assert_legal_heuristic_action(runner.state(), &prompt, 55);
+    assert!(
+        !matches!(
+            &action,
+            Action::UseCard { cards, .. } if cards.first().is_some_and(|&c| card_def(c).kind == CardKind::Alcohol)
+        ),
+        "2-HP Renegade should save Alcohol for dying survival rather than non-lethal burst on 4-HP enemy, got: {action:?}"
     );
 }
