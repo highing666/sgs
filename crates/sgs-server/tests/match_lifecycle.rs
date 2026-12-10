@@ -91,6 +91,7 @@ async fn ws_full_match_runs_spawn_blocking_ai_persists_replay_before_replay_read
         replays_dir: tmp.path().to_path_buf(),
         fixed_seed: Some(2026_0501),
         ai_min_step_delay_override_ms: Some(0),
+        ai_max_think_override_ms: Some(15),
         ..Default::default()
     });
     let url = format!("ws://127.0.0.1:{port}/ws");

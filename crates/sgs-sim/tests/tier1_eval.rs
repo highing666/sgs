@@ -4,10 +4,10 @@ use sgs_ai::{AiPreset, EvalWeights, ROLE_PERM_COUNT, perm_full_roles};
 use sgs_core::{MatchResult, Replay, Role, SEAT_COUNT};
 use sgs_sim::{
     DEFAULT_MAX_ACTIONS_PER_GAME, MAJORITY_REBEL_BASELINE, Round2MatchBeliefInput, SimPolicy,
-    SmokeConfig, SmokeError, UNIFORM_ROLE_BASELINE, aggregate_round2_beliefs, compute_binary_auroc,
-    default_min_general_appearances, default_weights_json, evaluate_round2_snapshot,
-    exact_binomial_upper_tail_p, load_weights_from_path, parse_weights_json,
-    perm_105_log_likelihood_and_brier, run_smoke_suite,
+    SmokeConfig, SmokeDiagnostics, SmokeError, UNIFORM_ROLE_BASELINE, aggregate_round2_beliefs,
+    compute_binary_auroc, default_min_general_appearances, default_weights_json,
+    evaluate_round2_snapshot, exact_binomial_upper_tail_p, load_weights_from_path,
+    parse_weights_json, perm_105_log_likelihood_and_brier, run_smoke_suite, wilson_ci_95,
 };
 
 #[test]
@@ -506,6 +506,7 @@ fn tier1_gate_evaluation_enforces_exact_m5_ecology_and_belief_boundaries() {
             secondary_non_lord: passing_observer,
         }),
         saved_draw_replays: Vec::new(),
+        diagnostics: SmokeDiagnostics::default(),
         summaries: Vec::new(),
     };
 
@@ -883,4 +884,178 @@ fn ismcts_selfplay_captures_round2_belief_with_weights_override() {
     assert_eq!(belief.matches_evaluated + belief.early_finish_matches, 2);
     assert!(belief.primary_lord.mean_log_likelihood.is_finite());
     assert!(belief.primary_lord.mean_brier.is_finite());
+}
+
+#[test]
+fn wilson_ci_95_matches_analytic_bounds_and_handles_edge_cases() {
+    let empty = wilson_ci_95(0, 0);
+    assert_eq!(empty.low_pct, 0.0);
+    assert_eq!(empty.high_pct, 0.0);
+
+    // 11 / 200 = 5.5% -> 95% Wilson CI is approximately [3.10%, 9.58%]
+    let ren = wilson_ci_95(11, 200);
+    assert!((ren.low_pct - 3.10).abs() < 0.05, "got {:?}", ren);
+    assert!((ren.high_pct - 9.58).abs() < 0.05, "got {:?}", ren);
+    assert!(ren.low_pct < 5.5 && 5.5 < ren.high_pct);
+
+    // 500 / 1000 = 50% -> symmetric around 50% (~[46.91%, 53.09%])
+    let half = wilson_ci_95(500, 1_000);
+    assert!((half.low_pct + half.high_pct - 100.0).abs() < 1e-9);
+    assert!((half.low_pct - 46.91).abs() < 0.05, "got {:?}", half);
+
+    // Boundary proportions stay clamped in [0, 100] with non-zero width for n > 0
+    let zero = wilson_ci_95(0, 100);
+    assert_eq!(zero.low_pct, 0.0);
+    assert!(zero.high_pct > 3.0 && zero.high_pct < 4.5);
+
+    let full = wilson_ci_95(100, 100);
+    assert_eq!(full.high_pct, 100.0);
+    assert!(full.low_pct > 95.5 && full.low_pct < 97.0);
+}
+
+#[test]
+fn smoke_diagnostics_tracks_kills_early_finishes_and_cli_renders_cis_and_forensics() {
+    let cfg = SmokeConfig {
+        games: 4,
+        base_seed: 2026_7690,
+        policy: SimPolicy::Heuristic(AiPreset::Fast),
+        checkpoint_interval: Some(50),
+        max_actions_per_game: DEFAULT_MAX_ACTIONS_PER_GAME,
+        min_general_appearances: None,
+        max_draw_rate_percent: None,
+        sims_override: None,
+        threads: Some(2),
+        weights: None,
+        save_draws_dir: None,
+        turn_limit: None,
+        enforce_tier1_gates: false,
+    };
+    let report = run_smoke_suite(cfg).expect("4-game heuristic suite must pass");
+    assert_eq!(report.diagnostics.games_run, 4);
+
+    let belief = report
+        .round2_belief
+        .as_ref()
+        .expect("heuristic suite has round2 belief");
+    assert_eq!(
+        report.diagnostics.early_finishes_total, belief.early_finish_matches,
+        "diagnostics early finishes must match Round2BeliefReport early_finish_matches"
+    );
+    assert_eq!(
+        report.diagnostics.early_finishes_lord_team
+            + report.diagnostics.early_finishes_rebel
+            + report.diagnostics.early_finishes_renegade
+            + report.diagnostics.early_finishes_draw,
+        report.diagnostics.early_finishes_total
+    );
+
+    let total_kills: u32 = report
+        .diagnostics
+        .kills_by_role_pair
+        .iter()
+        .flat_map(|row| row.iter())
+        .sum();
+    assert!(
+        total_kills >= 4,
+        "4 completed matches must record at least 4 player deaths, got {total_kills}"
+    );
+    assert!(
+        report.diagnostics.renegade_1v1_wins <= report.diagnostics.renegade_1v1_entries,
+        "1v1 wins cannot exceed 1v1 entries"
+    );
+    assert!(
+        report
+            .diagnostics
+            .renegade_killed_by_lord_team_while_rebels_alive
+            <= report.diagnostics.renegade_killed_while_rebels_alive
+    );
+
+    let cis = report.faction_win_rate_cis();
+    let rates = report.faction_win_rates();
+    assert!(
+        cis.lord_team.low_pct <= rates.lord_team_pct
+            && rates.lord_team_pct <= cis.lord_team.high_pct
+    );
+    assert!(cis.rebel.low_pct <= rates.rebel_pct && rates.rebel_pct <= cis.rebel.high_pct);
+    assert!(
+        cis.renegade.low_pct <= rates.renegade_pct && rates.renegade_pct <= cis.renegade.high_pct
+    );
+
+    let bin = env!("CARGO_BIN_EXE_sgs-sim");
+    let text_out = std::process::Command::new(bin)
+        .args([
+            "smoke",
+            "--games",
+            "2",
+            "--base-seed",
+            "20267690",
+            "--policy",
+            "heuristic",
+            "--preset",
+            "fast",
+            "--max-draw-rate-percent",
+            "0",
+            "--diagnostics",
+        ])
+        .output()
+        .expect("run sgs-sim smoke --diagnostics");
+    assert!(text_out.status.success());
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text.contains("95% Wilson CI"), "missing CI in text: {text}");
+    assert!(
+        text.contains("match_diagnostics (games=2):"),
+        "missing diagnostics block in text: {text}"
+    );
+    assert!(
+        text.contains("kills_by_role_pair"),
+        "missing kill matrix in text: {text}"
+    );
+
+    let md_out = std::process::Command::new(bin)
+        .args([
+            "smoke",
+            "--games",
+            "2",
+            "--base-seed",
+            "20267690",
+            "--policy",
+            "heuristic",
+            "--preset",
+            "fast",
+            "--max-draw-rate-percent",
+            "0",
+            "--diagnostics",
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .expect("run sgs-sim smoke --diagnostics --format markdown");
+    assert!(md_out.status.success());
+    let md = String::from_utf8_lossy(&md_out.stdout);
+    assert!(md.contains("95% Wilson CI"));
+    assert!(md.contains("## Match Forensics & Role Diagnostics"));
+
+    let json_out = std::process::Command::new(bin)
+        .args([
+            "smoke",
+            "--games",
+            "2",
+            "--base-seed",
+            "20267690",
+            "--policy",
+            "heuristic",
+            "--preset",
+            "fast",
+            "--max-draw-rate-percent",
+            "0",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run sgs-sim smoke --format json");
+    assert!(json_out.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid JSON output");
+    assert!(parsed["faction_win_rate_cis"]["renegade"]["low_pct"].is_number());
+    assert_eq!(parsed["diagnostics"]["games_run"], 2);
 }

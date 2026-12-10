@@ -155,6 +155,10 @@ enum Command {
         /// `Renegade 5–12%`), 32-general (`> 0`), and Round-2-end hidden Role inference gates.
         #[arg(long)]
         tier1_gate: bool,
+        /// Include forensic role-pair kill matrix, Renegade 1v1 entry/conversion, and early-finish
+        /// breakdown in text and Markdown output (always present in JSON).
+        #[arg(long)]
+        diagnostics: bool,
         /// Optional path to write the structured Tier 1 JSON report.
         #[arg(long)]
         json_out: Option<PathBuf>,
@@ -380,10 +384,12 @@ fn print_text_smoke_report(
     sims: Option<u32>,
     threads: Option<usize>,
     elapsed_secs: f64,
+    include_diagnostics: bool,
 ) {
     let (min_gen, min_cnt) = report.min_general_appearances();
     let (max_gen, max_cnt) = report.max_general_appearances();
     let rates = report.faction_win_rates();
+    let cis = report.faction_win_rate_cis();
     println!(
         "sgs-sim smoke PASS: policy={sim_policy:?} sims={sims:?} threads={threads:?} seats={SEAT_COUNT} games={} actions={} replays_verified={}/{} \
          (lord_loyalist={} rebel={} renegade={} draw_limit={} [{:.2}%]) \
@@ -404,9 +410,24 @@ fn print_text_smoke_report(
         elapsed_secs
     );
     println!(
-        "faction_win_rates (of total={}): LordTeam={:.2}% Rebel={:.2}% Renegade={:.2}% Draw={:.2}%",
-        report.games_run, rates.lord_team_pct, rates.rebel_pct, rates.renegade_pct, rates.draw_pct
+        "faction_win_rates (of total={}, 95% Wilson CI): LordTeam={:.2}% [{:.2}%–{:.2}%] Rebel={:.2}% [{:.2}%–{:.2}%] Renegade={:.2}% [{:.2}%–{:.2}%] Draw={:.2}% [{:.2}%–{:.2}%]",
+        report.games_run,
+        rates.lord_team_pct,
+        cis.lord_team.low_pct,
+        cis.lord_team.high_pct,
+        rates.rebel_pct,
+        cis.rebel.low_pct,
+        cis.rebel.high_pct,
+        rates.renegade_pct,
+        cis.renegade.low_pct,
+        cis.renegade.high_pct,
+        rates.draw_pct,
+        cis.draw.low_pct,
+        cis.draw.high_pct,
     );
+    if include_diagnostics {
+        print!("{}", report.format_diagnostics_text());
+    }
     if !report.saved_draw_replays.is_empty() {
         println!(
             "saved_draw_replays: {} file(s)",
@@ -591,6 +612,7 @@ fn main() -> ExitCode {
             save_draws,
             turn_limit,
             tier1_gate,
+            diagnostics,
             json_out,
             markdown_out,
             format,
@@ -641,7 +663,8 @@ fn main() -> ExitCode {
                 Ok(report) => {
                     let elapsed = started.elapsed();
                     let json_report = report.to_json_report(sim_policy, sims);
-                    let markdown_text = report.format_markdown(sim_policy, sims);
+                    let markdown_text =
+                        report.format_markdown_with_diagnostics(sim_policy, sims, diagnostics);
                     emit_report_and_check_gate(
                         &ReportOutput {
                             subcmd: "smoke",
@@ -659,6 +682,7 @@ fn main() -> ExitCode {
                                 sims,
                                 threads,
                                 elapsed.as_secs_f64(),
+                                diagnostics,
                             );
                         },
                     )

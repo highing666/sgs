@@ -9,6 +9,7 @@ use crate::belief_eval::{
     BeliefObserverMetrics, M5_BELIEF_ALPHA, M5_MIN_AUROC, MAJORITY_REBEL_BASELINE,
     Round2BeliefReport, UNIFORM_ROLE_BASELINE,
 };
+use crate::stats::{WilsonInterval, wilson_ci_95};
 use crate::{SimPolicy, SingleStepBenchReport, SmokeReport};
 
 /// M5 Tier 1 strict upper bound on `DrawByTurnLimit` percentage (`< 1.0%`).
@@ -40,6 +41,86 @@ pub struct FactionWinRates {
     pub rebel_pct: f64,
     pub renegade_pct: f64,
     pub draw_pct: f64,
+}
+
+/// Two-sided 95% Wilson score confidence intervals for three-`Faction` win rates and draw rate.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FactionWinRateCis {
+    pub lord_team: WilsonInterval,
+    pub rebel: WilsonInterval,
+    pub renegade: WilsonInterval,
+    pub draw: WilsonInterval,
+}
+
+/// Per-match forensic diagnostics capturing kills by role pair, Renegade 1v1 progression,
+/// premature LordTeam-on-Renegade focus, Renegade Kingmaking, and pre-Round-3 finishes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchDiagnostics {
+    /// True if the match concluded before observing `RoundStarted { round: 3 }`.
+    pub early_finish_before_round3: bool,
+    /// True if the match ever reached a 2-player state consisting of `Seat::LORD` + `Role::Renegade`.
+    pub entered_renegade_1v1: bool,
+    /// True if `Role::Renegade` died while at least one `Role::Rebel` remained alive.
+    pub renegade_killed_while_rebels_alive: bool,
+    /// True if `Role::Lord` or `Role::Loyalist` killed `Role::Renegade` while at least one `Role::Rebel` remained alive.
+    pub renegade_killed_by_lord_team_while_rebels_alive: bool,
+    /// True if `Role::Renegade` killed `Seat::LORD` while at least one non-Lord/non-Renegade seat remained alive.
+    pub renegade_kingmade_lord: bool,
+    /// Kill matrix `[killer_idx][victim_idx]` where `0=Lord, 1=Loyalist, 2=Rebel, 3=Renegade, 4=NoSource`.
+    pub kills_by_role_pair: [[u32; 4]; 5],
+}
+
+/// Aggregated forensic diagnostics across a batch of Tier 1 / smoke matches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmokeDiagnostics {
+    pub games_run: usize,
+    pub early_finishes_total: usize,
+    pub early_finishes_lord_team: usize,
+    pub early_finishes_rebel: usize,
+    pub early_finishes_renegade: usize,
+    pub early_finishes_draw: usize,
+    pub renegade_1v1_entries: usize,
+    pub renegade_1v1_wins: usize,
+    pub renegade_killed_while_rebels_alive: usize,
+    pub renegade_killed_by_lord_team_while_rebels_alive: usize,
+    pub renegade_kingmade_lord: usize,
+    /// Kill matrix `[killer_idx][victim_idx]` where `0=Lord, 1=Loyalist, 2=Rebel, 3=Renegade, 4=NoSource`.
+    pub kills_by_role_pair: [[u32; 4]; 5],
+}
+
+impl SmokeDiagnostics {
+    pub(crate) fn record_match(&mut self, result: sgs_core::MatchResult, diag: &MatchDiagnostics) {
+        self.games_run += 1;
+        if diag.early_finish_before_round3 {
+            self.early_finishes_total += 1;
+            match result {
+                sgs_core::MatchResult::LordLoyalistWin => self.early_finishes_lord_team += 1,
+                sgs_core::MatchResult::RebelWin => self.early_finishes_rebel += 1,
+                sgs_core::MatchResult::RenegadeWin => self.early_finishes_renegade += 1,
+                sgs_core::MatchResult::DrawByTurnLimit => self.early_finishes_draw += 1,
+            }
+        }
+        if diag.entered_renegade_1v1 {
+            self.renegade_1v1_entries += 1;
+            if result == sgs_core::MatchResult::RenegadeWin {
+                self.renegade_1v1_wins += 1;
+            }
+        }
+        if diag.renegade_killed_while_rebels_alive {
+            self.renegade_killed_while_rebels_alive += 1;
+        }
+        if diag.renegade_killed_by_lord_team_while_rebels_alive {
+            self.renegade_killed_by_lord_team_while_rebels_alive += 1;
+        }
+        if diag.renegade_kingmade_lord {
+            self.renegade_kingmade_lord += 1;
+        }
+        for k in 0..5 {
+            for v in 0..4 {
+                self.kills_by_role_pair[k][v] += diag.kills_by_role_pair[k][v];
+            }
+        }
+    }
 }
 
 /// Per-`General` appearance, win, pick-rate, and win-rate diagnostic entry.
@@ -105,10 +186,21 @@ pub struct Tier1JsonReport {
     pub renegade_wins: usize,
     pub draws_by_turn_limit: usize,
     pub faction_win_rates: FactionWinRates,
+    pub faction_win_rate_cis: FactionWinRateCis,
     pub saved_draw_replays: Vec<String>,
     pub round2_belief: Option<Round2BeliefReport>,
     pub general_diagnostics: Vec<GeneralDiagnostic>,
+    pub diagnostics: SmokeDiagnostics,
     pub tier1_gates: Tier1GateEvaluation,
+}
+
+pub(crate) fn compute_faction_win_rate_cis(report: &SmokeReport) -> FactionWinRateCis {
+    FactionWinRateCis {
+        lord_team: wilson_ci_95(report.lord_loyalist_wins, report.games_run),
+        rebel: wilson_ci_95(report.rebel_wins, report.games_run),
+        renegade: wilson_ci_95(report.renegade_wins, report.games_run),
+        draw: wilson_ci_95(report.draws_by_turn_limit, report.games_run),
+    }
 }
 
 pub(crate) fn compute_faction_win_rates(report: &SmokeReport) -> FactionWinRates {
@@ -314,6 +406,7 @@ pub(crate) fn build_json_report(
         renegade_wins: report.renegade_wins,
         draws_by_turn_limit: report.draws_by_turn_limit,
         faction_win_rates: compute_faction_win_rates(report),
+        faction_win_rate_cis: compute_faction_win_rate_cis(report),
         saved_draw_replays: report
             .saved_draw_replays
             .iter()
@@ -321,6 +414,7 @@ pub(crate) fn build_json_report(
             .collect(),
         round2_belief: report.round2_belief.clone(),
         general_diagnostics: compute_general_diagnostics(report),
+        diagnostics: report.diagnostics,
         tier1_gates: evaluate_tier1_gates(report, policy),
     }
 }
@@ -370,12 +464,128 @@ fn append_observer_markdown(out: &mut String, label: &str, m: &BeliefObserverMet
     );
 }
 
+pub(crate) fn format_diagnostics_text(diag: &SmokeDiagnostics) -> String {
+    let pct = |num: usize, den: usize| -> f64 {
+        if den == 0 {
+            0.0
+        } else {
+            (num as f64) * 100.0 / (den as f64)
+        }
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "match_diagnostics (games={}):", diag.games_run);
+    let _ = writeln!(
+        out,
+        "  early_finish_before_round3: {}/{} ({:.2}%) [LordTeam={} Rebel={} Renegade={} Draw={}]",
+        diag.early_finishes_total,
+        diag.games_run,
+        pct(diag.early_finishes_total, diag.games_run),
+        diag.early_finishes_lord_team,
+        diag.early_finishes_rebel,
+        diag.early_finishes_renegade,
+        diag.early_finishes_draw,
+    );
+    let _ = writeln!(
+        out,
+        "  renegade_1v1: entries={}/{} ({:.2}%) wins={}/{} ({:.2}% conversion)",
+        diag.renegade_1v1_entries,
+        diag.games_run,
+        pct(diag.renegade_1v1_entries, diag.games_run),
+        diag.renegade_1v1_wins,
+        diag.renegade_1v1_entries,
+        pct(diag.renegade_1v1_wins, diag.renegade_1v1_entries),
+    );
+    let _ = writeln!(
+        out,
+        "  renegade_forensics: killed_while_rebels_alive={} (by_lord_team={}) kingmade_lord={}",
+        diag.renegade_killed_while_rebels_alive,
+        diag.renegade_killed_by_lord_team_while_rebels_alive,
+        diag.renegade_kingmade_lord,
+    );
+    let _ = writeln!(
+        out,
+        "  kills_by_role_pair (row=killer -> col=victim: Lord, Loyalist, Rebel, Renegade):"
+    );
+    const KILLER_LABELS: [&str; 5] = ["Lord    ", "Loyalist", "Rebel   ", "Renegade", "NoSource"];
+    for (k, label) in KILLER_LABELS.iter().enumerate() {
+        let row = diag.kills_by_role_pair[k];
+        let _ = writeln!(
+            out,
+            "    {label}: Lord={:>4} Loyalist={:>4} Rebel={:>4} Renegade={:>4}",
+            row[0], row[1], row[2], row[3]
+        );
+    }
+    out
+}
+
+pub(crate) fn format_diagnostics_markdown(diag: &SmokeDiagnostics) -> String {
+    let pct = |num: usize, den: usize| -> f64 {
+        if den == 0 {
+            0.0
+        } else {
+            (num as f64) * 100.0 / (den as f64)
+        }
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "## Match Forensics & Role Diagnostics");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "- **Early Finishes (before Round 3)**: {}/{} ({:.2}%) — `LordTeam` {}, `Rebel` {}, `Renegade` {}, `Draw` {}",
+        diag.early_finishes_total,
+        diag.games_run,
+        pct(diag.early_finishes_total, diag.games_run),
+        diag.early_finishes_lord_team,
+        diag.early_finishes_rebel,
+        diag.early_finishes_renegade,
+        diag.early_finishes_draw,
+    );
+    let _ = writeln!(
+        out,
+        "- **Renegade 1v1 Progression**: entries {}/{} ({:.2}%), 1v1 wins {}/{} ({:.2}% conversion)",
+        diag.renegade_1v1_entries,
+        diag.games_run,
+        pct(diag.renegade_1v1_entries, diag.games_run),
+        diag.renegade_1v1_wins,
+        diag.renegade_1v1_entries,
+        pct(diag.renegade_1v1_wins, diag.renegade_1v1_entries),
+    );
+    let _ = writeln!(
+        out,
+        "- **Renegade Forensics**: killed while Rebels alive = {} (by `LordTeam` = {}), `Renegade` Kingmaking kills on `Lord` = {}",
+        diag.renegade_killed_while_rebels_alive,
+        diag.renegade_killed_by_lord_team_while_rebels_alive,
+        diag.renegade_kingmade_lord,
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "| Killer \\ Victim | Lord | Loyalist | Rebel | Renegade |"
+    );
+    let _ = writeln!(
+        out,
+        "|:----------------|-----:|---------:|------:|---------:|"
+    );
+    const KILLER_LABELS: [&str; 5] = ["Lord", "Loyalist", "Rebel", "Renegade", "NoSource"];
+    for (k, label) in KILLER_LABELS.iter().enumerate() {
+        let row = diag.kills_by_role_pair[k];
+        let _ = writeln!(
+            out,
+            "| {label} | {} | {} | {} | {} |",
+            row[0], row[1], row[2], row[3]
+        );
+    }
+    out
+}
+
 pub(crate) fn format_markdown(
     report: &SmokeReport,
     policy: SimPolicy,
     sims_override: Option<u32>,
+    include_diagnostics: bool,
 ) -> String {
     let rates = compute_faction_win_rates(report);
+    let cis = compute_faction_win_rate_cis(report);
     let gates = evaluate_tier1_gates(report, policy);
     let mut out = String::new();
 
@@ -406,34 +616,58 @@ pub(crate) fn format_markdown(
     let _ = writeln!(out);
     let _ = writeln!(out, "## Three-Faction Win Rates & Draw Rate");
     let _ = writeln!(out);
-    let _ = writeln!(out, "| Outcome | Count | Rate (of Total) | M5 Gate |");
-    let _ = writeln!(out, "|:--------|------:|----------------:|:--------|");
     let _ = writeln!(
         out,
-        "| LordTeam | {} | {:.2}% | {:.0}%–{:.0}% |",
+        "| Outcome | Count | Rate (of Total) | 95% Wilson CI | M5 Gate |"
+    );
+    let _ = writeln!(
+        out,
+        "|:--------|------:|----------------:|:--------------|:--------|"
+    );
+    let _ = writeln!(
+        out,
+        "| LordTeam | {} | {:.2}% | [{:.2}%–{:.2}%] | {:.0}%–{:.0}% |",
         report.lord_loyalist_wins,
         rates.lord_team_pct,
+        cis.lord_team.low_pct,
+        cis.lord_team.high_pct,
         M5_LORD_TEAM_WIN_RATE_MIN_PCT,
         M5_LORD_TEAM_WIN_RATE_MAX_PCT
     );
     let _ = writeln!(
         out,
-        "| Rebel | {} | {:.2}% | {:.0}%–{:.0}% |",
-        report.rebel_wins, rates.rebel_pct, M5_REBEL_WIN_RATE_MIN_PCT, M5_REBEL_WIN_RATE_MAX_PCT
+        "| Rebel | {} | {:.2}% | [{:.2}%–{:.2}%] | {:.0}%–{:.0}% |",
+        report.rebel_wins,
+        rates.rebel_pct,
+        cis.rebel.low_pct,
+        cis.rebel.high_pct,
+        M5_REBEL_WIN_RATE_MIN_PCT,
+        M5_REBEL_WIN_RATE_MAX_PCT
     );
     let _ = writeln!(
         out,
-        "| Renegade | {} | {:.2}% | {:.0}%–{:.0}% |",
+        "| Renegade | {} | {:.2}% | [{:.2}%–{:.2}%] | {:.0}%–{:.0}% |",
         report.renegade_wins,
         rates.renegade_pct,
+        cis.renegade.low_pct,
+        cis.renegade.high_pct,
         M5_RENEGADE_WIN_RATE_MIN_PCT,
         M5_RENEGADE_WIN_RATE_MAX_PCT
     );
     let _ = writeln!(
         out,
-        "| DrawByTurnLimit | {} | {:.2}% | < {:.1}% |",
-        report.draws_by_turn_limit, rates.draw_pct, M5_MAX_DRAW_RATE_PCT
+        "| DrawByTurnLimit | {} | {:.2}% | [{:.2}%–{:.2}%] | < {:.1}% |",
+        report.draws_by_turn_limit,
+        rates.draw_pct,
+        cis.draw.low_pct,
+        cis.draw.high_pct,
+        M5_MAX_DRAW_RATE_PCT
     );
+
+    if include_diagnostics {
+        let _ = writeln!(out);
+        out.push_str(&format_diagnostics_markdown(&report.diagnostics));
+    }
 
     if let Some(belief) = &report.round2_belief {
         let _ = writeln!(out);

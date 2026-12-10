@@ -1,4 +1,4 @@
-.PHONY: gen-ts check-sandbox check-fast test-e2e check-e2e check-deep eval-m5 build-release worktree-setup worktree-add
+.PHONY: gen-ts check-sandbox check-fast test-e2e check-e2e check-deep eval-dev eval-m5 build-release worktree-setup worktree-add
 
 # Default macOS CommandLineTools paths when running inside a sandbox where
 # /var/db/xcode_select_link is unreadable. No-op on Linux CI or custom toolchains.
@@ -77,6 +77,32 @@ build-release:
 	$(MAKE) gen-ts
 	cd web && npm run typecheck && npm run test && npm run build
 	SGS_REQUIRE_WEB_DIST=1 cargo build --release -p sgs-server
+
+# High-power Dev-seed evaluation harness (500 Tier 1 games with 95% Wilson CIs & --diagnostics,
+# plus 120-pair Tier 2 matchups on Dev seeds 202610..202612_* — never touches Holdout seeds).
+EVAL_DEV_DIR ?= target/eval-dev
+eval-dev:
+	@mkdir -p "$(EVAL_DEV_DIR)"
+	cargo build --release -p sgs-sim
+	@status=0; \
+	target/release/sgs-sim smoke \
+		--games 500 --base-seed 2026100000 --policy ismcts --preset standard --sims 512 \
+		--save-draws "$(EVAL_DEV_DIR)/draws-tier1" --tier1-gate --diagnostics \
+		--json-out "$(EVAL_DEV_DIR)/tier1-dev.json" \
+		--markdown-out "$(EVAL_DEV_DIR)/tier1-dev.md" || status=1; \
+	target/release/sgs-sim matchup \
+		--candidate ismcts --baseline heuristic --preset standard --sims 512 \
+		--seed-start 2026110000 --pairs 120 \
+		--save-draws "$(EVAL_DEV_DIR)/draws-tier2-heuristic" --tier2-gate heuristic \
+		--json-out "$(EVAL_DEV_DIR)/tier2-dev-vs-heuristic.json" \
+		--markdown-out "$(EVAL_DEV_DIR)/tier2-dev-vs-heuristic.md" || status=1; \
+	target/release/sgs-sim matchup \
+		--candidate ismcts --baseline no-belief --preset standard --sims 512 \
+		--seed-start 2026120000 --pairs 120 \
+		--save-draws "$(EVAL_DEV_DIR)/draws-tier2-no-belief" --tier2-gate no-belief \
+		--json-out "$(EVAL_DEV_DIR)/tier2-dev-vs-no-belief.json" \
+		--markdown-out "$(EVAL_DEV_DIR)/tier2-dev-vs-no-belief.md" || status=1; \
+	exit $$status
 
 # M5 Holdout Final Acceptance Suite (locked Holdout seeds: Tier 1 + Tier 2 vs HeuristicOnly +
 # Tier 2 vs NoBeliefSearch + Standard 4-thread 2500ms online throughput bridge).

@@ -36,14 +36,16 @@ pub use matchup::{
     TargetFaction, Tier2GateEvaluation, Tier2GateMode, run_matchup_suite,
 };
 pub use report::{
-    BenchJsonReport, BenchLatencyBridge, FactionWinRates, GateCheck, GeneralDiagnostic,
-    M5_LORD_TEAM_WIN_RATE_MAX_PCT, M5_LORD_TEAM_WIN_RATE_MIN_PCT, M5_MAX_DRAW_RATE_PCT,
-    M5_REBEL_WIN_RATE_MAX_PCT, M5_REBEL_WIN_RATE_MIN_PCT, M5_RENEGADE_WIN_RATE_MAX_PCT,
-    M5_RENEGADE_WIN_RATE_MIN_PCT, Tier1GateEvaluation, Tier1JsonReport,
+    BenchJsonReport, BenchLatencyBridge, FactionWinRateCis, FactionWinRates, GateCheck,
+    GeneralDiagnostic, M5_LORD_TEAM_WIN_RATE_MAX_PCT, M5_LORD_TEAM_WIN_RATE_MIN_PCT,
+    M5_MAX_DRAW_RATE_PCT, M5_REBEL_WIN_RATE_MAX_PCT, M5_REBEL_WIN_RATE_MIN_PCT,
+    M5_RENEGADE_WIN_RATE_MAX_PCT, M5_RENEGADE_WIN_RATE_MIN_PCT, MatchDiagnostics, SmokeDiagnostics,
+    Tier1GateEvaluation, Tier1JsonReport,
 };
 pub use stats::{
-    AurocResult, compute_binary_auroc, exact_binomial_upper_tail_p, exact_mcnemar_one_sided_p,
-    exact_mcnemar_regression_p, perm_105_log_likelihood_and_brier,
+    AurocResult, WilsonInterval, compute_binary_auroc, exact_binomial_upper_tail_p,
+    exact_mcnemar_one_sided_p, exact_mcnemar_regression_p, perm_105_log_likelihood_and_brier,
+    wilson_ci_95,
 };
 
 /// Default number of games run by the M2 32-general headless deep smoke gate.
@@ -340,6 +342,8 @@ pub struct GameSummary {
     pub round2_belief: Option<Round2MatchBeliefSample>,
     /// Path of the saved `Replay` JSON archive if this match hit `DrawByTurnLimit` with `--save-draws`.
     pub saved_draw_replay: Option<PathBuf>,
+    /// Per-match forensic diagnostics (kills by role pair, Renegade 1v1 entry, Kingmaking, early finish).
+    pub diagnostics: MatchDiagnostics,
 }
 
 /// Aggregate report across a batch of smoke / Tier 1 matches.
@@ -356,6 +360,7 @@ pub struct SmokeReport {
     pub general_wins: [u32; GENERAL_COUNT],
     pub round2_belief: Option<Round2BeliefReport>,
     pub saved_draw_replays: Vec<PathBuf>,
+    pub diagnostics: SmokeDiagnostics,
     pub summaries: Vec<GameSummary>,
 }
 
@@ -401,6 +406,21 @@ impl SmokeReport {
         report::compute_faction_win_rates(self)
     }
 
+    /// Return two-sided 95% Wilson score confidence intervals for three-`Faction` win rates and draw rate.
+    pub fn faction_win_rate_cis(&self) -> FactionWinRateCis {
+        report::compute_faction_win_rate_cis(self)
+    }
+
+    /// Render a text forensic summary (role-pair kill matrix, Renegade 1v1 entry/conversion, early finishes).
+    pub fn format_diagnostics_text(&self) -> String {
+        report::format_diagnostics_text(&self.diagnostics)
+    }
+
+    /// Render a Markdown forensic diagnostics section.
+    pub fn format_diagnostics_markdown(&self) -> String {
+        report::format_diagnostics_markdown(&self.diagnostics)
+    }
+
     /// Return per-`General` appearance, pick-rate, win-count, and win-rate diagnostics for all 32 generals.
     pub fn general_diagnostics(&self) -> Vec<GeneralDiagnostic> {
         report::compute_general_diagnostics(self)
@@ -421,10 +441,20 @@ impl SmokeReport {
         report::format_general_table(self)
     }
 
-    /// Render a full Markdown Tier 1 evaluation report (three-faction win rates, Round-2-end belief
-    /// inference, M5 gate checklist, and 32-general diagnostic table).
+    /// Render a full Markdown Tier 1 evaluation report (three-faction win rates with 95% Wilson CIs,
+    /// Round-2-end belief inference, M5 gate checklist, and 32-general diagnostic table).
     pub fn format_markdown(&self, policy: SimPolicy, sims_override: Option<u32>) -> String {
-        report::format_markdown(self, policy, sims_override)
+        report::format_markdown(self, policy, sims_override, false)
+    }
+
+    /// Render a full Markdown Tier 1 evaluation report with optional match-forensics diagnostics section.
+    pub fn format_markdown_with_diagnostics(
+        &self,
+        policy: SimPolicy,
+        sims_override: Option<u32>,
+        include_diagnostics: bool,
+    ) -> String {
+        report::format_markdown(self, policy, sims_override, include_diagnostics)
     }
 
     /// Enforce configured DoD assertions (100% replay verification, 32-general appearance floor,
@@ -844,6 +874,7 @@ pub fn run_mixed_game_detailed(options: &MixedGameOptions) -> Result<GameSummary
             .with_worker_threads(options.worker_threads)
     });
     let mut round2_belief: Option<Round2MatchBeliefSample> = None;
+    let mut diag_tracker = DiagnosticsTracker::new(&state);
     let mut step = 0usize;
 
     let result = loop {
@@ -864,6 +895,7 @@ pub fn run_mixed_game_detailed(options: &MixedGameOptions) -> Result<GameSummary
                     &mut rec_sink,
                     &mut ai_seats,
                     Some(&mut round2_belief),
+                    Some(&mut diag_tracker),
                     seed,
                     step,
                 )?;
@@ -904,6 +936,7 @@ pub fn run_mixed_game_detailed(options: &MixedGameOptions) -> Result<GameSummary
                     &mut rec_sink,
                     &mut ai_seats,
                     Some(&mut round2_belief),
+                    Some(&mut diag_tracker),
                     seed,
                     step,
                 )?;
@@ -918,6 +951,7 @@ pub fn run_mixed_game_detailed(options: &MixedGameOptions) -> Result<GameSummary
                     &mut rec_sink,
                     &mut ai_seats,
                     Some(&mut round2_belief),
+                    Some(&mut diag_tracker),
                     seed,
                     step,
                 )?;
@@ -926,29 +960,125 @@ pub fn run_mixed_game_detailed(options: &MixedGameOptions) -> Result<GameSummary
         }
     };
 
-    finalize_game_summary(
-        &state,
+    finalize_game_summary(FinalizeGameInput {
+        state: &state,
         recorder,
         seed,
         step,
         result,
         round2_belief,
-        options
+        diagnostics: diag_tracker.finish(),
+        draw_save: options
             .save_draws_dir
             .as_deref()
             .map(|dir| (dir, options.draw_replay_tag.as_deref())),
-    )
+    })
 }
 
-fn finalize_game_summary(
-    state: &GameState,
+#[inline]
+const fn diag_role_index(role: Role) -> usize {
+    match role {
+        Role::Lord => 0,
+        Role::Loyalist => 1,
+        Role::Rebel => 2,
+        Role::Renegade => 3,
+    }
+}
+
+struct DiagnosticsTracker {
+    roles: [Role; SEAT_COUNT as usize],
+    alive: [bool; SEAT_COUNT as usize],
+    saw_round3: bool,
+    diag: MatchDiagnostics,
+}
+
+impl DiagnosticsTracker {
+    fn new(state: &GameState) -> Self {
+        Self {
+            roles: core::array::from_fn(|s| state.players[s].role),
+            alive: [true; SEAT_COUNT as usize],
+            saw_round3: false,
+            diag: MatchDiagnostics::default(),
+        }
+    }
+
+    fn observe_events(&mut self, events: &[GameEvent]) {
+        for ev in events {
+            match *ev {
+                GameEvent::RoundStarted { round } if round >= 3 => {
+                    self.saw_round3 = true;
+                }
+                GameEvent::PlayerDied { seat, killer, role } => {
+                    let v_idx = diag_role_index(role);
+                    let k_idx = killer
+                        .map(|ks| diag_role_index(self.roles[ks.index()]))
+                        .unwrap_or(4);
+                    self.diag.kills_by_role_pair[k_idx][v_idx] += 1;
+                    self.alive[seat.index()] = false;
+
+                    let mut alive_total = 0usize;
+                    let mut alive_rebels = 0usize;
+                    let mut alive_loyalists = 0usize;
+                    let mut alive_renegade = false;
+                    for s in 0..usize::from(SEAT_COUNT) {
+                        if self.alive[s] {
+                            alive_total += 1;
+                            match self.roles[s] {
+                                Role::Rebel => alive_rebels += 1,
+                                Role::Loyalist => alive_loyalists += 1,
+                                Role::Renegade => alive_renegade = true,
+                                Role::Lord => {}
+                            }
+                        }
+                    }
+
+                    if role == Role::Renegade && alive_rebels > 0 {
+                        self.diag.renegade_killed_while_rebels_alive = true;
+                        if matches!(k_idx, 0 | 1) {
+                            self.diag.renegade_killed_by_lord_team_while_rebels_alive = true;
+                        }
+                    }
+                    if role == Role::Lord && k_idx == 3 && (alive_rebels > 0 || alive_loyalists > 0)
+                    {
+                        self.diag.renegade_kingmade_lord = true;
+                    }
+                    if alive_total == 2 && self.alive[Seat::LORD.index()] && alive_renegade {
+                        self.diag.entered_renegade_1v1 = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn finish(mut self) -> MatchDiagnostics {
+        self.diag.early_finish_before_round3 = !self.saw_round3;
+        self.diag
+    }
+}
+
+struct FinalizeGameInput<'a> {
+    state: &'a GameState,
     recorder: ReplayRecorder,
     seed: u64,
     step: usize,
     result: MatchResult,
     round2_belief: Option<Round2MatchBeliefSample>,
-    draw_save: Option<(&Path, Option<&str>)>,
-) -> Result<GameSummary, SmokeError> {
+    diagnostics: MatchDiagnostics,
+    draw_save: Option<(&'a Path, Option<&'a str>)>,
+}
+
+fn finalize_game_summary(input: FinalizeGameInput<'_>) -> Result<GameSummary, SmokeError> {
+    let FinalizeGameInput {
+        state,
+        recorder,
+        seed,
+        step,
+        result,
+        round2_belief,
+        diagnostics,
+        draw_save,
+    } = input;
     let final_state_hash = state.state_hash();
     let turns = state.turn_count;
     let generals = core::array::from_fn(|s| state.players[s].general);
@@ -1009,6 +1139,7 @@ fn finalize_game_summary(
         roles,
         round2_belief,
         saved_draw_replay,
+        diagnostics,
     })
 }
 
@@ -1159,15 +1290,19 @@ pub fn run_single_game_detailed(options: &SingleGameOptions) -> Result<GameSumma
         }
     };
 
-    finalize_game_summary(
-        &state,
+    finalize_game_summary(FinalizeGameInput {
+        state: &state,
         recorder,
         seed,
         step,
         result,
-        None,
-        options.save_draws_dir.as_deref().map(|dir| (dir, None)),
-    )
+        round2_belief: None,
+        diagnostics: MatchDiagnostics {
+            early_finish_before_round3: state.round < 3,
+            ..MatchDiagnostics::default()
+        },
+        draw_save: options.save_draws_dir.as_deref().map(|dir| (dir, None)),
+    })
 }
 
 /// Deterministically advance an 8-player match via `HeuristicOnly` until a rich mid-game
@@ -1217,6 +1352,7 @@ pub fn run_single_step_bench_with_weights(
                     &state,
                     &mut rec_sink,
                     &mut ai_seats,
+                    None,
                     None,
                     config.seed,
                     step,
@@ -1300,6 +1436,7 @@ pub fn run_single_step_bench_with_weights(
                     &mut rec_sink,
                     &mut ai_seats,
                     None,
+                    None,
                     config.seed,
                     step,
                 )?;
@@ -1359,6 +1496,7 @@ fn audit_and_observe_events(
     rec_sink: &mut RecordingSink,
     ai_seats: &mut [AiSeat; SEAT_COUNT as usize],
     round2_slot: Option<&mut Option<Round2MatchBeliefSample>>,
+    diag_tracker: Option<&mut DiagnosticsTracker>,
     seed: u64,
     step: usize,
 ) -> Result<(), SmokeError> {
@@ -1369,6 +1507,9 @@ fn audit_and_observe_events(
         error,
     })?;
     if !raw.is_empty() {
+        if let Some(tracker) = diag_tracker {
+            tracker.observe_events(raw);
+        }
         // Split observation cleanly at the first `RoundStarted { round: 3 }` so the Round-2-end
         // snapshot sees every Round 1-2 event and zero Round 3 events.
         if let Some(slot) = round2_slot
@@ -1497,6 +1638,7 @@ pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
         general_wins: [0u32; GENERAL_COUNT],
         round2_belief: None,
         saved_draw_replays: Vec::new(),
+        diagnostics: SmokeDiagnostics::default(),
         summaries: Vec::with_capacity(config.games),
     };
 
@@ -1507,6 +1649,9 @@ pub fn run_smoke_suite(config: SmokeConfig) -> Result<SmokeReport, SmokeError> {
         report.games_run += 1;
         report.total_actions += summary.actions;
         report.replays_verified += 1;
+        report
+            .diagnostics
+            .record_match(summary.result, &summary.diagnostics);
         for s in 0..usize::from(SEAT_COUNT) {
             let gen_idx = summary.generals[s].index();
             report.general_appearances[gen_idx] += 1;
@@ -1554,6 +1699,7 @@ mod tests {
             general_wins: [0; GENERAL_COUNT],
             round2_belief: None,
             saved_draw_replays: Vec::new(),
+            diagnostics: SmokeDiagnostics::default(),
             summaries: Vec::new(),
         }
     }

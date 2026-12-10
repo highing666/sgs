@@ -232,6 +232,42 @@ pub fn exact_mcnemar_one_sided_p(n10: usize, n01: usize) -> f64 {
     exact_binomial_upper_tail_p(n10, discordant, 0.5)
 }
 
+/// Two-sided 95% Wilson score confidence interval for a binomial proportion (in percentage `0.0..=100.0`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WilsonInterval {
+    pub low_pct: f64,
+    pub high_pct: f64,
+}
+
+/// Compute the two-sided 95% Wilson score confidence interval for `successes / trials`
+/// returned as percentages in `0.0..=100.0`. Returns `(0.0, 0.0)` when `trials == 0`.
+pub fn wilson_ci_95(successes: usize, trials: usize) -> WilsonInterval {
+    if trials == 0 {
+        return WilsonInterval {
+            low_pct: 0.0,
+            high_pct: 0.0,
+        };
+    }
+    const Z_95: f64 = 1.959_963_984_540_054;
+    let n = trials as f64;
+    let p = (successes.min(trials) as f64) / n;
+    let z2 = Z_95 * Z_95;
+    let denom = 1.0 + z2 / n;
+    let center = (p + z2 / (2.0 * n)) / denom;
+    let half = (Z_95 / denom) * ((p * (1.0 - p) / n) + z2 / (4.0 * n * n)).sqrt();
+    let low_pct = if successes == 0 {
+        0.0
+    } else {
+        (center - half).clamp(0.0, 1.0) * 100.0
+    };
+    let high_pct = if successes >= trials {
+        100.0
+    } else {
+        (center + half).clamp(0.0, 1.0) * 100.0
+    };
+    WilsonInterval { low_pct, high_pct }
+}
+
 /// Exact one-sided paired McNemar regression p-value testing `H1: baseline > candidate`
 /// (i.e. Candidate regressed relative to Baseline):
 ///
