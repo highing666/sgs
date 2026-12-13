@@ -947,3 +947,618 @@ fn fixed_simulations_supports_six_workers_and_stays_bit_identical_across_1_4_6_t
     assert_eq!(act_t1, act_t4, "1 vs 4 threads must be bit-identical");
     assert_eq!(act_t1, act_t6, "1 vs 6 threads must be bit-identical");
 }
+
+fn general_by_code(code: &str) -> GeneralId {
+    (0..32u8)
+        .map(GeneralId)
+        .find(|&id| sgs_core::general_def(id).code == code)
+        .unwrap_or_else(|| panic!("unknown general code {code}"))
+}
+
+#[test]
+fn issue86_yiji_at_low_hp_with_lifesaving_cards_triggers_and_preserves_peach() {
+    use sgs_core::{SkillId, Timing};
+
+    // Mirrors #82/#86 match-3 frame 100: Rebel `jie_guojia` at 1/3 HP after taking AOE damage
+    // from Lord while holding lifesaving defense (`Peach`, `Alcohol`, `RenwangShield`) plus
+    // offensive/surplus cards. SO-ISMCTS must trigger `Yiji` (not `Pass`) and must not hand away
+    // its lifesaving `Peach` to a healthier ally.
+    let runner = ScenarioBuilder::new(9861)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Loyalist)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Loyalist)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_general(Seat(0), general_by_code("yuanshao"))
+        .seat_general(Seat(2), general_by_code("jie_guojia"))
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 5, 5)
+        .seat_hp(Seat(1), 3, 4)
+        .seat_hp(Seat(2), 2, 3)
+        .seat_hp(Seat(3), 3, 4)
+        .seat_hp(Seat(4), 3, 4)
+        .seat_hp(Seat(5), 3, 4)
+        .seat_hp(Seat(6), 3, 4)
+        .seat_hp(Seat(7), 3, 4)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::ArcheryAttack),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .seat_hand(
+            Seat(2),
+            &[
+                CardSpec::kind(CardKind::VineArmor),
+                CardSpec::kind(CardKind::RenwangShield),
+                CardSpec::kind(CardKind::Alcohol),
+                CardSpec::kind(CardKind::Duel),
+                CardSpec::kind(CardKind::Peach),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .seat_hand(
+            Seat(3),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(
+            Seat(4),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(
+            Seat(5),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(
+            Seat(6),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .seat_hand(
+            Seat(7),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+
+    let mut state = *runner.state();
+    let mut sink = RecordingSink::new();
+    let _ = step_until_decision(&mut state, &mut sink);
+    let aoe = state.zones.hand(Seat(0))[0];
+    apply_action(
+        &mut state,
+        Action::UseCard {
+            cards: vec![aoe],
+            targets: vec![],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        &mut sink,
+    )
+    .unwrap();
+    let trig_prompt = loop {
+        match step_until_decision(&mut state, &mut sink) {
+            StepOutcome::NeedDecision(p)
+                if p.seat == Seat(2)
+                    && matches!(
+                        p.kind,
+                        PromptKind::ChooseTriggerSkill {
+                            timing: Timing::Damaged,
+                            ..
+                        }
+                    ) =>
+            {
+                break p;
+            }
+            StepOutcome::NeedDecision(_) => {
+                apply_action(&mut state, Action::Pass, &mut sink).unwrap();
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    };
+    assert_eq!(state.players[2].hp, 1, "jie_guojia must be at 1/3 HP");
+
+    let view = project_view(&state, ViewerScope::Seat(Seat(2)));
+    let det = SeatDeterminizer::from_state(&state, Seat(2));
+    for seed in [1001u64, 2002, 3003, 4004, 5005] {
+        let mut ai = AiSeat::new(Seat(2), AiPreset::Standard).with_worker_threads(Some(1));
+        let act = ai.decide(&view, Some(det), SearchBudget::FixedSimulations(512), seed);
+        assert!(validate_action(&state, &trig_prompt, &act).is_ok());
+        assert_eq!(
+            act,
+            Action::TriggerSkill {
+                skill_id: SkillId::Yiji
+            },
+            "low-HP jie_guojia must trigger Yiji across seeds (seed={seed})"
+        );
+    }
+
+    // Verify follow-up DistributeCards at 1/3 HP preserves own Peach (does not suicide-gift it).
+    apply_action(
+        &mut state,
+        Action::TriggerSkill {
+            skill_id: SkillId::Yiji,
+        },
+        &mut sink,
+    )
+    .unwrap();
+    let dist_prompt = match step_until_decision(&mut state, &mut sink) {
+        StepOutcome::NeedDecision(p) => p,
+        other => panic!("expected DistributeCards prompt, got {other:?}"),
+    };
+    assert!(matches!(
+        dist_prompt.kind,
+        PromptKind::DistributeCards { .. }
+    ));
+    let dist_view = project_view(&state, ViewerScope::Seat(Seat(2)));
+    let dist_det = SeatDeterminizer::from_state(&state, Seat(2));
+    let mut ai = AiSeat::new(Seat(2), AiPreset::Standard)
+        .with_engine_mode(AiEngineMode::HeuristicOnly)
+        .with_worker_threads(Some(1));
+    let dist_act = ai.decide(
+        &dist_view,
+        Some(dist_det),
+        SearchBudget::FixedSimulations(64),
+        1001,
+    );
+    if let Action::SubmitDistribution { assignments } = &dist_act {
+        assert!(
+            assignments
+                .iter()
+                .all(|a| card_def(a.card_id).kind != CardKind::Peach),
+            "1/3 HP jie_guojia must not give away lifesaving Peach to a healthier ally: {dist_act:?}"
+        );
+    }
+}
+
+#[test]
+fn issue86_jieming_triggers_when_non_hostile_target_eligible_and_avoids_lord() {
+    use sgs_core::{SkillId, Timing};
+
+    // Mirrors #82/#86 match-3 frame 110: Rebel `xunyu` at full hand (4/3) damaged by Lord
+    // (`hand=2/5`, draw=3) while unknown/ally `Seat(1)` (`hand=3/4`, draw=1) is also eligible.
+    // SO-ISMCTS must trigger `Jieming` (without depth-1 UCB1 poisoning from feeding Lord 3 cards).
+    let runner = ScenarioBuilder::new(9862)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Loyalist)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Loyalist)
+        .seat_role(Seat(7), Role::Renegade)
+        .seat_general(Seat(0), general_by_code("yuanshao"))
+        .seat_general(Seat(1), general_by_code("jie_sunquan"))
+        .seat_general(Seat(3), general_by_code("xunyu"))
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 5, 5)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hp(Seat(2), 2, 3)
+        .seat_hp(Seat(3), 2, 3)
+        .seat_hp(Seat(4), 2, 3)
+        .seat_hp(Seat(5), 3, 4)
+        .seat_hp(Seat(6), 3, 3)
+        .seat_hp(Seat(7), 3, 4)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::ArcheryAttack),
+                CardSpec::with_suit(CardKind::Slash, Suit::Heart),
+                CardSpec::with_suit(CardKind::Jink, Suit::Heart),
+            ],
+        )
+        .seat_hand(Seat(1), &[])
+        .seat_hand(
+            Seat(2),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .seat_hand(
+            Seat(3),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .seat_hand(
+            Seat(4),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .seat_hand(
+            Seat(5),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(
+            Seat(6),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(
+            Seat(7),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .start_at(Seat(0), Phase::Play)
+        .build();
+
+    let mut state = *runner.state();
+    let mut sink = RecordingSink::new();
+    let _ = step_until_decision(&mut state, &mut sink);
+    let aoe = state.zones.hand(Seat(0))[0];
+    apply_action(
+        &mut state,
+        Action::UseCard {
+            cards: vec![aoe],
+            targets: vec![],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        &mut sink,
+    )
+    .unwrap();
+    let trig_prompt = loop {
+        match step_until_decision(&mut state, &mut sink) {
+            StepOutcome::NeedDecision(p)
+                if p.seat == Seat(3)
+                    && matches!(
+                        p.kind,
+                        PromptKind::ChooseTriggerSkill {
+                            timing: Timing::Damaged,
+                            ..
+                        }
+                    ) =>
+            {
+                break p;
+            }
+            StepOutcome::NeedDecision(_) => {
+                apply_action(&mut state, Action::Pass, &mut sink).unwrap();
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    };
+
+    let view = project_view(&state, ViewerScope::Seat(Seat(3)));
+    let det = SeatDeterminizer::from_state(&state, Seat(3));
+    for seed in [1001u64, 2002, 3003, 4004, 5005] {
+        let mut ai = AiSeat::new(Seat(3), AiPreset::Standard).with_worker_threads(Some(1));
+        // Seat(1) previously attacked Lord -> Bayesian belief identifies Seat(1) as a Rebel ally,
+        // while Lord Seat(0) (hand=2/5, draw=3) is still eligible in `SelectTargets(Jieming)`.
+        // `Action::Pass` is NOT pruned here because Seat(1)'s role is unrevealed in `PlayerView`,
+        // so this specifically verifies that depth-1 `SelectTargets` search is not poisoned by
+        // exploring feeding Lord 3 cards.
+        ai.observe(&sgs_core::ViewEvent::CardUsed {
+            seat: Seat(1),
+            kind: CardKind::Slash,
+            cards: vec![sgs_core::CardId(0)],
+            targets: vec![Seat::LORD],
+        });
+        let act = ai.decide(&view, Some(det), SearchBudget::FixedSimulations(512), seed);
+        assert!(validate_action(&state, &trig_prompt, &act).is_ok());
+        assert_eq!(
+            act,
+            Action::TriggerSkill {
+                skill_id: SkillId::Jieming
+            },
+            "Rebel xunyu with believed-Rebel eligible Seat(1) must trigger Jieming (seed={seed})"
+        );
+    }
+
+    // Also verify follow-up `SelectTargets(Jieming)` targets Seat(1), never Lord Seat(0).
+    apply_action(
+        &mut state,
+        Action::TriggerSkill {
+            skill_id: SkillId::Jieming,
+        },
+        &mut sink,
+    )
+    .unwrap();
+    let target_prompt = match step_until_decision(&mut state, &mut sink) {
+        StepOutcome::NeedDecision(p) => p,
+        other => panic!("expected SelectTargets(Jieming), got {other:?}"),
+    };
+    let target_view = project_view(&state, ViewerScope::Seat(Seat(3)));
+    let target_det = SeatDeterminizer::from_state(&state, Seat(3));
+    let mut ai = AiSeat::new(Seat(3), AiPreset::Standard).with_worker_threads(Some(1));
+    ai.observe(&sgs_core::ViewEvent::CardUsed {
+        seat: Seat(1),
+        kind: CardKind::Slash,
+        cards: vec![sgs_core::CardId(0)],
+        targets: vec![Seat::LORD],
+    });
+    let target_act = ai.decide(
+        &target_view,
+        Some(target_det),
+        SearchBudget::FixedSimulations(256),
+        1001,
+    );
+    assert!(validate_action(&state, &target_prompt, &target_act).is_ok());
+    assert_eq!(
+        target_act,
+        Action::ConfirmTargets {
+            targets: vec![Seat(1)]
+        },
+        "Rebel xunyu Jieming must target believed-Rebel Seat(1), never Lord Seat(0)"
+    );
+}
+
+#[test]
+fn issue86_jieming_multi_point_damage_triggers_repeats_for_allies_and_passes_when_only_enemy_eligible()
+ {
+    use sgs_core::{SkillId, Timing};
+
+    // Part A: Loyalist `xunyu` takes 2-point drunk `Slash` damage with `hand = 0/3`, while
+    // Lord `Seat(0)` also has `hand = 2/5`. Both repeat #1 (self 0->3) and repeat #2 (Lord 2->5)
+    // must trigger `Jieming` consistently across seeds.
+    let runner_a = ScenarioBuilder::new(9863)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_general(Seat(2), general_by_code("xunyu"))
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hp(Seat(2), 3, 3)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::kind(CardKind::Alcohol),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .seat_hand(Seat(2), &[])
+        .start_at(Seat(1), Phase::Play)
+        .build();
+
+    let mut state = *runner_a.state();
+    let mut sink = RecordingSink::new();
+    let _ = step_until_decision(&mut state, &mut sink);
+    let alc = state.zones.hand(Seat(1))[0];
+    apply_action(
+        &mut state,
+        Action::UseCard {
+            cards: vec![alc],
+            targets: vec![],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        &mut sink,
+    )
+    .unwrap();
+    let _ = step_until_decision(&mut state, &mut sink);
+    let slash = state.zones.hand(Seat(1))[0];
+    apply_action(
+        &mut state,
+        Action::UseCard {
+            cards: vec![slash],
+            targets: vec![Seat(2)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        &mut sink,
+    )
+    .unwrap();
+
+    for repeat in 1..=2 {
+        let trig_prompt = loop {
+            match step_until_decision(&mut state, &mut sink) {
+                StepOutcome::NeedDecision(p)
+                    if p.seat == Seat(2)
+                        && matches!(
+                            p.kind,
+                            PromptKind::ChooseTriggerSkill {
+                                timing: Timing::Damaged,
+                                ..
+                            }
+                        ) =>
+                {
+                    break p;
+                }
+                StepOutcome::NeedDecision(_) => {
+                    apply_action(&mut state, Action::Pass, &mut sink).unwrap();
+                }
+                other => panic!("unexpected outcome on repeat {repeat}: {other:?}"),
+            }
+        };
+        let view = project_view(&state, ViewerScope::Seat(Seat(2)));
+        let det = SeatDeterminizer::from_state(&state, Seat(2));
+        for seed in [1001u64, 2002, 3003] {
+            let mut ai = AiSeat::new(Seat(2), AiPreset::Standard).with_worker_threads(Some(1));
+            let act = ai.decide(&view, Some(det), SearchBudget::FixedSimulations(512), seed);
+            assert!(validate_action(&state, &trig_prompt, &act).is_ok());
+            assert_eq!(
+                act,
+                Action::TriggerSkill {
+                    skill_id: SkillId::Jieming
+                },
+                "Loyalist xunyu must trigger Jieming on repeat #{repeat} (seed={seed})"
+            );
+        }
+        apply_action(
+            &mut state,
+            Action::TriggerSkill {
+                skill_id: SkillId::Jieming,
+            },
+            &mut sink,
+        )
+        .unwrap();
+        let target_prompt = match step_until_decision(&mut state, &mut sink) {
+            StepOutcome::NeedDecision(p) => p,
+            other => panic!("expected SelectTargets(Jieming), got {other:?}"),
+        };
+        let target = if repeat == 1 { Seat(2) } else { Seat(0) };
+        let pick = Action::ConfirmTargets {
+            targets: vec![target],
+        };
+        assert!(validate_action(&state, &target_prompt, &pick).is_ok());
+        apply_action(&mut state, pick, &mut sink).unwrap();
+    }
+
+    // Part B: When ONLY a hostile seat (Lord for Rebel `xunyu`) has `hand < max_hp.min(5)` and
+    // every other seat is at/above cap, triggering `Jieming` forces feeding the enemy Lord.
+    // Both `HeuristicOnly` and `Standard` SO-ISMCTS must choose `Action::Pass`.
+    let make4 = || {
+        vec![
+            CardSpec::kind(CardKind::Slash),
+            CardSpec::kind(CardKind::Jink),
+            CardSpec::kind(CardKind::Slash),
+            CardSpec::kind(CardKind::Jink),
+        ]
+    };
+    let runner_b = ScenarioBuilder::new(9864)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_general(Seat(1), general_by_code("xunyu"))
+        .enable_all_general_skills()
+        .seat_hp(Seat(1), 2, 3)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(Seat(1), &make4())
+        .seat_hand(Seat(2), &make4())
+        .seat_hand(Seat(3), &make4())
+        .seat_hand(Seat(4), &make4())
+        .seat_hand(Seat(5), &make4())
+        .seat_hand(Seat(6), &make4())
+        .seat_hand(Seat(7), &make4())
+        .start_at(Seat(0), Phase::Play)
+        .build();
+    let mut state_b = *runner_b.state();
+    let mut sink_b = RecordingSink::new();
+    let _ = step_until_decision(&mut state_b, &mut sink_b);
+    let sl = state_b.zones.hand(Seat(0))[0];
+    apply_action(
+        &mut state_b,
+        Action::UseCard {
+            cards: vec![sl],
+            targets: vec![Seat(1)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        &mut sink_b,
+    )
+    .unwrap();
+    let trig_b = loop {
+        match step_until_decision(&mut state_b, &mut sink_b) {
+            StepOutcome::NeedDecision(p)
+                if p.seat == Seat(1)
+                    && matches!(
+                        p.kind,
+                        PromptKind::ChooseTriggerSkill {
+                            timing: Timing::Damaged,
+                            ..
+                        }
+                    ) =>
+            {
+                break p;
+            }
+            StepOutcome::NeedDecision(_) => {
+                apply_action(&mut state_b, Action::Pass, &mut sink_b).unwrap();
+            }
+            other => panic!("unexpected outcome in Part B: {other:?}"),
+        }
+    };
+    let view_b = project_view(&state_b, ViewerScope::Seat(Seat(1)));
+    let det_b = SeatDeterminizer::from_state(&state_b, Seat(1));
+    let mut h_ai = AiSeat::new(Seat(1), AiPreset::Standard)
+        .with_engine_mode(AiEngineMode::HeuristicOnly)
+        .with_worker_threads(Some(1));
+    assert_eq!(
+        h_ai.decide(
+            &view_b,
+            Some(det_b),
+            SearchBudget::FixedSimulations(64),
+            1001
+        ),
+        Action::Pass,
+        "HeuristicOnly must pass Jieming when only hostile Lord can draw"
+    );
+    let mut s_ai = AiSeat::new(Seat(1), AiPreset::Standard).with_worker_threads(Some(1));
+    let s_act = s_ai.decide(
+        &view_b,
+        Some(det_b),
+        SearchBudget::FixedSimulations(256),
+        1001,
+    );
+    assert!(validate_action(&state_b, &trig_b, &s_act).is_ok());
+    assert_eq!(
+        s_act,
+        Action::Pass,
+        "SO-ISMCTS must pass Jieming when only hostile Lord can draw"
+    );
+}

@@ -6,7 +6,7 @@
 
 use sgs_core::{
     Action, CardAssignment, CardColor, CardId, CardKind, CardView, ChooseOptionReason, EquipSlot,
-    Phase, PlayerView, PromptKind, PromptOption, PromptOptionKey, SEAT_COUNT, Seat,
+    Phase, PlayerView, PromptKind, PromptOption, PromptOptionKey, Role, SEAT_COUNT, Seat,
     SelectCardsReason, SelectTargetsReason, SkillId, Suit, ZoneCardPick, card_def,
 };
 
@@ -807,8 +807,47 @@ pub(crate) fn generate_distribute_candidates(
         }
     };
 
-    // 1. All (`max_n`) top cards to each selected ally, plus surplus/lowest `max_n` to primary ally.
+    // 1. Survival-aware gift candidates + top/surplus bundles for each selected ally.
     for (idx, &t) in selected_targets.iter().enumerate() {
+        let mut gift_ranked: Vec<(i32, CardView)> = cards
+            .iter()
+            .copied()
+            .map(|c| {
+                let single = Action::SubmitDistribution {
+                    assignments: vec![CardAssignment {
+                        card_id: c.id,
+                        target: t,
+                    }],
+                };
+                (score_distribute_action(ctx, view, &single), c)
+            })
+            .collect();
+        gift_ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.0.cmp(&b.1.id.0)));
+
+        let best_gift_bundle: Vec<CardAssignment> = gift_ranked
+            .iter()
+            .filter(|&&(sc, _)| sc > 0)
+            .take(max_n)
+            .map(|&(_, c)| CardAssignment {
+                card_id: c.id,
+                target: t,
+            })
+            .collect();
+        if !best_gift_bundle.is_empty() {
+            push_dist(&mut out, best_gift_bundle);
+        }
+        if let Some(&(sc, c)) = gift_ranked.first()
+            && sc > 0
+        {
+            push_dist(
+                &mut out,
+                vec![CardAssignment {
+                    card_id: c.id,
+                    target: t,
+                }],
+            );
+        }
+
         let top_assign: Vec<CardAssignment> = scored_desc
             .iter()
             .take(max_n)
@@ -953,25 +992,176 @@ pub(crate) fn generate_distribute_candidates(
 
 pub(crate) fn score_distribute_action(
     ctx: &EvalContext,
-    _view: &PlayerView,
+    view: &PlayerView,
     action: &Action,
 ) -> i32 {
+    let min_assign = match view.my_prompt.as_ref().map(|p| &p.kind) {
+        Some(PromptKind::DistributeCards { min_assign, .. }) => *min_assign,
+        _ => 0,
+    };
+
     match action {
         Action::SubmitDistribution { assignments } => {
             if assignments.is_empty() {
                 return 0;
             }
+            if min_assign > 0 {
+                // Mandatory give-away (e.g. `Haoshi`): compare relative value of gifted cards.
+                let mut total = 0i32;
+                for a in assignments {
+                    let h = ctx.hostility(a.target);
+                    let val = ctx.card_id_keep_value(a.card_id);
+                    if h <= -30 {
+                        total += (-h) + val / 2;
+                    } else if h <= 0 {
+                        total += (-h) / 2 - val / 4;
+                    } else {
+                        total -= h + val;
+                    }
+                }
+                return total;
+            }
+
+            // Optional distribution (`min_assign == 0`, e.g. `Yiji`): baseline `keep_all` is `0`.
+            // Weigh recipient benefit against the actor's own survival need to retain key defense
+            // (`Peach` / `Alcohol` / `Jink` / unequipped `Armor`), avoiding suicidal giveaways at low HP.
+            let my_sv = ctx.me().map(|s| seat_view(view, s));
+            let my_hp = my_sv.map_or(3, |s| s.hp);
+            let my_has_armor = my_sv.is_some_and(|s| s.equips.armor.is_some());
+            let my_hand_len = view.my_hand.len();
+            let hand_overflow = my_hand_len > usize::try_from(my_hp.max(0)).unwrap_or(0);
+
+            let mut total_peaches = 0usize;
+            let mut total_alcohols = 0usize;
+            let mut total_jinks = 0usize;
+            let mut total_armors = 0usize;
+            for c in &view.my_hand {
+                match c.kind {
+                    CardKind::Peach => total_peaches += 1,
+                    CardKind::Alcohol => total_alcohols += 1,
+                    CardKind::Jink => total_jinks += 1,
+                    k if k.equip_slot() == Some(EquipSlot::Armor) => total_armors += 1,
+                    _ => {}
+                }
+            }
+
+            let mut given_peaches = 0usize;
+            let mut given_alcohols = 0usize;
+            let mut given_jinks = 0usize;
+            let mut given_armors = 0usize;
+            for a in assignments {
+                match card_def(a.card_id).kind {
+                    CardKind::Peach => given_peaches += 1,
+                    CardKind::Alcohol => given_alcohols += 1,
+                    CardKind::Jink => given_jinks += 1,
+                    k if k.equip_slot() == Some(EquipSlot::Armor) => given_armors += 1,
+                    _ => {}
+                }
+            }
+            let kept_peaches = total_peaches.saturating_sub(given_peaches);
+            let kept_alcohols = total_alcohols.saturating_sub(given_alcohols);
+            let kept_jinks = total_jinks.saturating_sub(given_jinks);
+            let kept_armors = total_armors.saturating_sub(given_armors);
+
             let mut total = 0i32;
             for a in assignments {
                 let h = ctx.hostility(a.target);
                 let val = ctx.card_id_keep_value(a.card_id);
-                if h <= -30 {
-                    total += (-h) + val / 2;
-                } else if h <= 0 {
-                    total += (-h) / 2 - val / 4;
-                } else {
+                if h > 0 {
                     total -= h + val;
+                    continue;
                 }
+                if h > -30 {
+                    // Uncertain seat: prefer keeping optional cards rather than risking feeding enemies.
+                    total -= 25 + val / 2;
+                    continue;
+                }
+
+                let tv = seat_view(view, a.target);
+                let kind = card_def(a.card_id).kind;
+                let loy_saving_lord = ctx.my_role() == Role::Loyalist
+                    && a.target == Seat::LORD
+                    && (tv.hp <= 2 || tv.hand_count == 0);
+                let target_endangered = tv.hp <= 1 || loy_saving_lord;
+
+                let delta = match kind {
+                    CardKind::Peach => {
+                        if target_endangered
+                            && (my_hp >= 2 || kept_peaches >= 1 || (loy_saving_lord && tv.hp <= 1))
+                        {
+                            (-h) + 55
+                        } else if my_hp <= 1 && kept_peaches == 0 {
+                            -140
+                        } else if my_hp <= 2 && tv.hp > my_hp && kept_peaches == 0 {
+                            -50
+                        } else {
+                            (-h) / 2 + 15
+                        }
+                    }
+                    CardKind::Alcohol => {
+                        if my_hp <= 1 && kept_peaches == 0 && kept_alcohols == 0 {
+                            -120
+                        } else if my_hp <= 1 && tv.hp > my_hp && !loy_saving_lord {
+                            -45
+                        } else if my_hp <= 2
+                            && tv.hp > my_hp
+                            && !loy_saving_lord
+                            && kept_peaches == 0
+                        {
+                            -35
+                        } else {
+                            (-h) / 2 + 20
+                        }
+                    }
+                    CardKind::Jink | CardKind::Nullification => {
+                        if target_endangered
+                            && (my_hp >= 2 || (loy_saving_lord && tv.hand_count == 0))
+                        {
+                            (-h) + 35
+                        } else if my_hp <= 1 && tv.hp > my_hp {
+                            -110
+                        } else if my_hp <= 2
+                            && tv.hp > my_hp
+                            && kind == CardKind::Jink
+                            && kept_jinks == 0
+                        {
+                            -55
+                        } else {
+                            (-h) / 2 + 15
+                        }
+                    }
+                    k if k.equip_slot() == Some(EquipSlot::Armor) && !my_has_armor => {
+                        if target_endangered && (my_hp >= 2 || kept_armors >= 1) {
+                            (-h) + 30
+                        } else if my_hp <= 1 && tv.hp > my_hp && kept_armors == 0 {
+                            -105
+                        } else if my_hp <= 2 && tv.hp > my_hp && kept_armors == 0 {
+                            -50
+                        } else {
+                            (-h) / 2 + 20
+                        }
+                    }
+                    _ => {
+                        let overflow_bonus = if hand_overflow { 25 } else { 0 };
+                        let need_bonus = if tv.hand_count <= 2 { 20 } else { 0 };
+                        let off_bonus = if kind.is_slash()
+                            || matches!(
+                                kind,
+                                CardKind::Duel
+                                    | CardKind::ExNihilo
+                                    | CardKind::Snatch
+                                    | CardKind::Dismantlement
+                                    | CardKind::Indulgence
+                                    | CardKind::SupplyShortage
+                            ) {
+                            20
+                        } else {
+                            10
+                        };
+                        (-h) / 2 + off_bonus + overflow_bonus + need_bonus
+                    }
+                };
+                total += delta;
             }
             total
         }
@@ -1652,8 +1842,45 @@ pub(crate) fn generate_select_targets_candidates(
     let cap = breadth.window_cap(8);
     let mut out = Vec::new();
     if max_n == 1 {
-        for &t in eligible_targets {
-            out.push(Action::ConfirmTargets { targets: vec![t] });
+        let mut scored: Vec<(i32, Seat)> = eligible_targets
+            .iter()
+            .copied()
+            .map(|t| {
+                (
+                    select_target_unit_score(ctx, view, *reason, eligible_targets, t),
+                    t,
+                )
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+
+        let is_beneficial_gift = matches!(
+            *reason,
+            SelectTargetsReason::Jieming
+                | SelectTargetsReason::YajiaoGive
+                | SelectTargetsReason::Lianying
+        );
+        if breadth.is_tree() && !*allow_pass && is_beneficial_gift {
+            // Inside `depth > 0` interior search / rollouts for beneficial gift/draw prompts,
+            // avoid polluting UCB1 with strictly harmful negative-score targets (e.g., feeding
+            // cards to an enemy Lord via `Jieming`) when at least one non-negative target exists;
+            // if every eligible target is hostile, keep only the least-harmful option.
+            let has_non_neg = scored.iter().any(|&(sc, _)| sc >= 0);
+            if has_non_neg {
+                for &(sc, t) in &scored {
+                    if sc >= 0 {
+                        out.push(Action::ConfirmTargets { targets: vec![t] });
+                    }
+                }
+            } else if let Some(&(_, best_t)) = scored.first() {
+                out.push(Action::ConfirmTargets {
+                    targets: vec![best_t],
+                });
+            }
+        } else {
+            for &(_, t) in &scored {
+                out.push(Action::ConfirmTargets { targets: vec![t] });
+            }
         }
     } else {
         let mut scored: Vec<(i32, Seat)> = eligible_targets
@@ -1772,8 +1999,13 @@ fn select_target_unit_score(
         | SelectTargetsReason::SkillTarget => h,
 
         SelectTargetsReason::Jieming => {
-            let missing = i32::from((tv.max_hp as i16 - tv.hand_count as i16).max(0));
-            if h <= 0 { -h + missing * 15 } else { -h - 60 }
+            let cap = tv.max_hp.min(5);
+            let missing = i32::from((cap as i16 - tv.hand_count as i16).max(0));
+            if h <= 0 {
+                -h + missing * 18
+            } else {
+                -h - 60 - missing * 25
+            }
         }
         SelectTargetsReason::YajiaoGive | SelectTargetsReason::Lianying => -h,
 
@@ -1950,6 +2182,52 @@ fn is_qiaobian_moving_judge_card(
 // 6. ChooseTriggerSkill (including IceSword & Retrial trigger fixes)
 // =============================================================================
 
+fn jieming_has_provably_friendly_target(ctx: &EvalContext, view: &PlayerView) -> bool {
+    let me = ctx.me();
+    let my_role = ctx.my_role();
+    view.seats.iter().any(|sv| {
+        if !sv.alive {
+            return false;
+        }
+        let cap = usize::from(sv.max_hp.clamp(0, 5) as u8);
+        if usize::from(sv.hand_count) >= cap {
+            return false;
+        }
+        if Some(sv.seat) == me {
+            return true;
+        }
+        sv.role.is_some_and(|r| {
+            matches!(
+                (my_role, r),
+                (Role::Lord | Role::Loyalist, Role::Lord | Role::Loyalist)
+                    | (Role::Rebel, Role::Rebel)
+            )
+        })
+    })
+}
+
+/// Whether triggering `skill_id` has provably zero downside across all continuations from `view`,
+/// making `Action::Pass` strictly dominated.
+fn is_provably_zero_downside_trigger(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    skill_id: SkillId,
+) -> bool {
+    match skill_id {
+        SkillId::Yiji
+        | SkillId::Tiandu
+        | SkillId::Jizhi
+        | SkillId::Yingzi
+        | SkillId::Biyue
+        | SkillId::Xiaoji
+        | SkillId::Xingshang
+        | SkillId::Jianxiong
+        | SkillId::SilverLion => true,
+        SkillId::Jieming => jieming_has_provably_friendly_target(ctx, view),
+        _ => false,
+    }
+}
+
 pub(crate) fn generate_trigger_skill_candidates(
     ctx: &EvalContext,
     view: &PlayerView,
@@ -1970,11 +2248,20 @@ pub(crate) fn generate_trigger_skill_candidates(
             out.push(act);
         }
     }
-    out.push(Action::Pass);
+    let pass_strictly_dominated = !options.is_empty()
+        && options
+            .iter()
+            .all(|opt| is_provably_zero_downside_trigger(ctx, view, opt.skill_id));
+    if !pass_strictly_dominated {
+        out.push(Action::Pass);
+    }
 
-    trim_top_k_candidates(out, max_candidates, Some(Action::Pass), |a| {
-        score_trigger_skill_action(ctx, view, a)
-    })
+    trim_top_k_candidates(
+        out,
+        max_candidates,
+        (!pass_strictly_dominated).then_some(Action::Pass),
+        |a| score_trigger_skill_action(ctx, view, a),
+    )
 }
 
 pub(crate) fn score_trigger_skill_action(
@@ -1996,7 +2283,6 @@ pub(crate) fn score_trigger_skill_action(
             | SkillId::Tiandu
             | SkillId::Yiji
             | SkillId::Luoshen
-            | SkillId::Jieming
             | SkillId::Xingshang
             | SkillId::Guanxing
             | SkillId::Jizhi
@@ -2013,6 +2299,18 @@ pub(crate) fn score_trigger_skill_action(
             | SkillId::Leiji
             | SkillId::Hujia
             | SkillId::Jijiang => 90,
+
+            SkillId::Jieming => {
+                if jieming_has_provably_friendly_target(ctx, view) {
+                    return 90;
+                }
+                let has_non_hostile_target = view.seats.iter().any(|sv| {
+                    sv.alive
+                        && usize::from(sv.hand_count) < usize::from(sv.max_hp.clamp(0, 5) as u8)
+                        && ctx.hostility(sv.seat) <= 15
+                });
+                if has_non_hostile_target { 90 } else { -40 }
+            }
 
             SkillId::Fangzhu | SkillId::Fankui | SkillId::Tuxi | SkillId::Liyu => 82,
 

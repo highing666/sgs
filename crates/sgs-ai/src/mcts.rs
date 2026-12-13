@@ -881,9 +881,16 @@ fn select_or_expand_interior(
 
     let is_viewer = acting_seat == ctx.viewer;
     // Map concrete actions to `EdgeKey`, deduplicating canonical keys (keeping highest prior).
+    // Deck-drawn prompts (`SubmitDistribution` / `SubmitGuanxing`) at `depth > 0` contain freshly
+    // sampled `CardId`s that differ in every determinization, so canonicalizing them prevents
+    // `MAX_INTERIOR_EDGES` saturation and preserves subtree depth even for `acting_seat == viewer`.
     let mut legal_entries: Vec<(EdgeKey, Action, f32)> = Vec::with_capacity(scored.len());
     for (idx, sc) in scored.into_iter().enumerate() {
-        let key = if is_viewer {
+        let key = if is_viewer
+            && !matches!(
+                sc.action,
+                Action::SubmitDistribution { .. } | Action::SubmitGuanxing { .. }
+            ) {
             EdgeKey::Exact(sc.action.clone())
         } else {
             EdgeKey::Canonical(canonicalize_action(&sc.action))
@@ -1134,6 +1141,32 @@ fn fold_deep_prompt(world: &SimWorld, prompt: &Prompt) -> Option<Action> {
             if options.is_empty() {
                 return Some(Action::Pass);
             }
+            // `Jieming` requires picking a seat with `hand < max_hp.min(5)` (`allow_pass = false`).
+            // Only auto-trigger inside `depth > 0` rollouts when a same-faction seat actually
+            // benefits; otherwise fold to `Pass` so simulated `xunyu` never feeds cards to enemies.
+            if options.len() == 1 && options[0].skill_id == SkillId::Jieming {
+                let my_role = world.player(seat).role;
+                let my_faction = Faction::from_role(my_role);
+                let renegade_help_lord = my_role == Role::Renegade
+                    && world.alive_count() > 2
+                    && alive_rebel_count(world) > 0
+                    && world.player(Seat::LORD).hp <= 2;
+                let has_ally_needing_cards = (0..SEAT_COUNT).any(|s| {
+                    let ps = world.player(Seat(s));
+                    let friendly = Faction::from_role(ps.role) == my_faction
+                        || (renegade_help_lord && ps.role == Role::Lord);
+                    ps.alive
+                        && friendly
+                        && world.hand(Seat(s)).len() < usize::from(ps.max_hp.clamp(0, 5) as u8)
+                });
+                return Some(if has_ally_needing_cards {
+                    Action::TriggerSkill {
+                        skill_id: SkillId::Jieming,
+                    }
+                } else {
+                    Action::Pass
+                });
+            }
             // Explicit allowlist of strictly passive, always-beneficial triggers safe to fold at `depth > 0`.
             // Tactical active triggers (`Guanxing`, `Qiaobian`, `Liuli`, `Fenwei`, `Blade`, `Axe`,
             // `IceSword`, `Fan`, `Guicai`, `Guidao`, `Fangzhu`, `Hujia`, `Jijiang`, `Songwei`,
@@ -1163,7 +1196,6 @@ fn is_strictly_passive_trigger_skill(skill: SkillId) -> bool {
             | SkillId::Fankui
             | SkillId::Tiandu
             | SkillId::Yiji
-            | SkillId::Jieming
             | SkillId::Luoshen
             | SkillId::Xingshang
             | SkillId::Tieqi
