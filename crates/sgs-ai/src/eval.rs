@@ -299,6 +299,7 @@ pub struct EvalContext {
     has_peach_in_hand: bool,
     has_elemental_damage: bool,
     my_max_hand_rank: u8,
+    my_min_hand_rank: u8,
     my_wounded: bool,
     my_low_hp: bool,
     my_equip_empty_mask: u8,
@@ -522,6 +523,7 @@ impl EvalContext {
         let mut has_peach_in_hand = false;
         let mut has_elemental_damage = false;
         let mut my_max_hand_rank = 0u8;
+        let mut my_min_hand_rank = u8::MAX;
 
         for c in &view.my_hand {
             if c.kind == CardKind::Jink {
@@ -540,6 +542,10 @@ impl EvalContext {
                 has_elemental_damage = true;
             }
             my_max_hand_rank = my_max_hand_rank.max(c.rank.value());
+            my_min_hand_rank = my_min_hand_rank.min(c.rank.value());
+        }
+        if my_min_hand_rank == u8::MAX {
+            my_min_hand_rank = 0;
         }
 
         let my_wounded = my_sv.is_some_and(|s| s.hp < s.max_hp);
@@ -573,6 +579,7 @@ impl EvalContext {
             has_peach_in_hand,
             has_elemental_damage,
             my_max_hand_rank,
+            my_min_hand_rank,
             my_wounded,
             my_low_hp,
             my_equip_empty_mask,
@@ -650,6 +657,11 @@ impl EvalContext {
     #[inline]
     pub const fn my_max_hand_rank(&self) -> u8 {
         self.my_max_hand_rank
+    }
+
+    #[inline]
+    pub const fn my_min_hand_rank(&self) -> u8 {
+        self.my_min_hand_rank
     }
 
     #[inline]
@@ -1067,4 +1079,174 @@ pub(crate) fn equip_quality(kind: CardKind) -> i32 {
         CardKind::GudingBlade => 39,
         _ => 20,
     }
+}
+
+/// Publicly observable seat distance derived directly from `PlayerView`
+/// (circular alive seat distance + horses + active `Mashu`), matching `sgs-core` semantics.
+pub(crate) fn view_distance(view: &PlayerView, from: Seat, to: Seat) -> Option<u8> {
+    let from_sv = seat_view(view, from);
+    let to_sv = seat_view(view, to);
+    if !from_sv.alive || !to_sv.alive {
+        return None;
+    }
+    if from == to {
+        return Some(0);
+    }
+    let mut len = 0usize;
+    let mut pos_from = 0usize;
+    let mut pos_to = 0usize;
+    for s in 0..SEAT_COUNT {
+        if view.seats[usize::from(s)].alive {
+            if s == from.0 {
+                pos_from = len;
+            }
+            if s == to.0 {
+                pos_to = len;
+            }
+            len += 1;
+        }
+    }
+    if len <= 1 {
+        return Some(0);
+    }
+    let diff = pos_from.abs_diff(pos_to);
+    let mut dist = diff.min(len - diff) as i32;
+    if from_sv.equips.offensive_horse.is_some() {
+        dist -= 1;
+    }
+    if seat_has_active_skill(from_sv, SkillId::Mashu) {
+        dist -= 1;
+    }
+    if to_sv.equips.defensive_horse.is_some() {
+        dist += 1;
+    }
+    Some(dist.max(1) as u8)
+}
+
+/// Publicly observable attack range of `seat` from `PlayerView` (weapon range or 1).
+#[inline]
+pub(crate) fn view_attack_range(view: &PlayerView, seat: Seat) -> u8 {
+    seat_view(view, seat)
+        .equips
+        .weapon
+        .and_then(|w| w.kind.weapon_range())
+        .unwrap_or(1)
+}
+
+/// Whether `to` is publicly inside `from`'s attack range in `PlayerView`.
+#[inline]
+pub(crate) fn view_in_attack_range(view: &PlayerView, from: Seat, to: Seat) -> bool {
+    from != to && view_distance(view, from, to).is_some_and(|d| d <= view_attack_range(view, from))
+}
+
+/// Whether taking 1 Normal `Damage` from a `Quhu` `Pindian` loss is safe (does not enter Dying
+/// before `Jieming` resolves, with an extra survival buffer for `Role::Lord`).
+#[inline]
+pub(crate) const fn quhu_jieming_safe_hp(role: Role, hp: i8) -> bool {
+    if matches!(role, Role::Lord) {
+        hp >= 3
+    } else {
+        hp >= 2
+    }
+}
+
+/// Maximum friendly `Jieming` card-refill headroom (cards drawn) for `my_sv`, optionally
+/// accounting for `my_sv` and/or `spend_target` each spending 1 hand card in `Pindian`.
+fn jieming_best_friendly_draw(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &SeatPublicView,
+    spend_me: bool,
+    spend_target: Option<Seat>,
+) -> usize {
+    if !seat_has_active_skill(my_sv, SkillId::Jieming) {
+        return 0;
+    }
+    let Some(me) = ctx.me() else {
+        return 0;
+    };
+    let mut best_draw = 0usize;
+    for s in 0..SEAT_COUNT {
+        let seat = Seat(s);
+        let sv = seat_view(view, seat);
+        if !sv.alive {
+            continue;
+        }
+        if seat != me && ctx.hostility(seat) > -20 {
+            continue;
+        }
+        let post_hand = if seat == me {
+            if spend_me {
+                view.my_hand.len().saturating_sub(1)
+            } else {
+                view.my_hand.len()
+            }
+        } else if spend_target == Some(seat) {
+            usize::from(sv.hand_count.saturating_sub(1))
+        } else {
+            usize::from(sv.hand_count)
+        };
+        let cap = usize::from(sv.max_hp.clamp(0, 5) as u8);
+        best_draw = best_draw.max(cap.saturating_sub(post_hand));
+    }
+    best_draw
+}
+
+/// Maximum friendly `Jieming` card-refill headroom (cards drawn) after both actor and optional
+/// `pindian_target` spend 1 hand card in `Pindian`. Returns `0` if `Jieming` is not active.
+pub(crate) fn jieming_post_pindian_refill_draw(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &SeatPublicView,
+    pindian_target: Option<Seat>,
+) -> usize {
+    jieming_best_friendly_draw(ctx, view, my_sv, true, pindian_target)
+}
+
+/// Shared valuation of dealing 1 Normal `Damage` to `victim` via `SelectTargetsReason::QuhuDamage`.
+/// Used by both `PlayPhase` (`Quhu` target evaluation) and `SelectTargets(QuhuDamage)`.
+pub(crate) fn quhu_damage_victim_score(ctx: &EvalContext, view: &PlayerView, victim: Seat) -> i32 {
+    let h = ctx.hostility(victim);
+    let vv = seat_view(view, victim);
+    if h > 0 {
+        let mut sc = h;
+        if vv.hp <= 1 {
+            sc += 50;
+        } else if vv.hp == 2 {
+            sc += 15;
+        }
+        if is_masochism_general(vv.general) && !vv.skills_sealed && vv.hp >= 2 {
+            sc -= 20;
+        }
+        return sc.max(10);
+    }
+    if ctx.me() == Some(victim) {
+        if quhu_jieming_safe_hp(ctx.my_role(), vv.hp)
+            && jieming_best_friendly_draw(ctx, view, vv, false, None) >= 2
+        {
+            return 5;
+        }
+        return if vv.hp <= 1 { -260 } else { -150 };
+    }
+    if h == 0 {
+        return if vv.hp <= 1 { -15 } else { 0 };
+    }
+    let mut sc = h;
+    if vv.hp <= 1 {
+        sc -= 90;
+    } else if vv.hp == 2 {
+        sc -= 35;
+    }
+    let victim_role = if victim == Seat::LORD || vv.role == Some(Role::Lord) {
+        Role::Lord
+    } else {
+        Role::Rebel
+    };
+    if is_masochism_general(vv.general)
+        && !vv.skills_sealed
+        && vv.hp >= masochist_safe_hp(victim_role)
+    {
+        sc += 35;
+    }
+    sc
 }

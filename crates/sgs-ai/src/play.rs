@@ -9,7 +9,11 @@ use sgs_core::{
 use crate::candidates::{
     CandidateBreadth, canonicalize_cards, generate_spear_color_pairs, trim_top_k_candidates,
 };
-use crate::eval::{EvalContext, equip_cards, equip_quality, seat_has_active_skill, seat_view};
+use crate::eval::{
+    EvalContext, equip_cards, equip_quality, jieming_post_pindian_refill_draw,
+    quhu_damage_victim_score, quhu_jieming_safe_hp, seat_has_active_skill, seat_view,
+    view_in_attack_range,
+};
 
 /// Push a deduplicated candidate `Action` into `out`.
 #[inline]
@@ -364,17 +368,7 @@ fn collect_skill_candidates(
             }
         }
         SkillId::Quhu => {
-            if let Some(target) = best_hostile_in(ctx, &skill.valid_targets, |_| true) {
-                push_unique(
-                    out,
-                    Action::UseActiveSkill {
-                        skill_id: SkillId::Quhu,
-                        cards: Vec::new(),
-                        targets: vec![target],
-                        option: None,
-                    },
-                );
-            }
+            collect_quhu_candidates(ctx, view, my_sv, skill, breadth, out);
         }
         SkillId::Tianyi => {
             if let Some(target) = best_hostile_in(ctx, &skill.valid_targets, |_| true) {
@@ -888,13 +882,7 @@ pub(crate) fn score_play_phase_action(
                 let cost = cards.first().map_or(60, |&id| ctx.card_id_keep_value(id));
                 (108 - cost).clamp(18, 82)
             }
-            SkillId::Quhu => {
-                if ctx.my_max_hand_rank() >= 9 {
-                    74
-                } else {
-                    -10
-                }
-            }
+            SkillId::Quhu => score_quhu_action(ctx, view, my_sv, targets),
             SkillId::Tianyi => {
                 if ctx.my_max_hand_rank() >= 9 && ctx.hand_slash_count() > 0 {
                     75
@@ -2506,4 +2494,295 @@ fn score_iron_chain_action(
     } else {
         -10
     }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct QuhuTargetEval {
+    combined: i32,
+    win_score: i32,
+    jieming_score: i32,
+}
+
+/// Inspect dying-save (`Peach`/`Alcohol`) headroom after spending 1 card in `Pindian` without
+/// double-counting a single save card as both high-rank Pindian ammo and post-Pindian recovery.
+fn pindian_save_profile(view: &PlayerView) -> (bool, u8) {
+    let mut save_count = 0usize;
+    let mut max_non_save_rank = 0u8;
+    for c in &view.my_hand {
+        if matches!(c.kind, CardKind::Peach | CardKind::Alcohol) {
+            save_count += 1;
+        } else {
+            max_non_save_rank = max_non_save_rank.max(c.rank.value());
+        }
+    }
+    if save_count >= 2 {
+        let max_all = view
+            .my_hand
+            .iter()
+            .map(|c| c.rank.value())
+            .max()
+            .unwrap_or(0);
+        (true, max_all)
+    } else if save_count == 1 && max_non_save_rank > 0 {
+        (true, max_non_save_rank)
+    } else {
+        (false, 0)
+    }
+}
+
+fn eval_quhu_target(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    target: Seat,
+) -> QuhuTargetEval {
+    let tv = seat_view(view, target);
+    let h_t = ctx.hostility(target);
+    let max_r = ctx.my_max_hand_rank();
+    let min_r = ctx.my_min_hand_rank();
+    let (has_save_after_lose, max_rank_keeping_save) = pindian_save_profile(view);
+    // At 1 HP, only treat a save as backing our win attempt if we actually keep a save card
+    // when pitching a strong card (avoid double-counting a single high-rank Peach/Alcohol).
+    let has_backed_save_for_win = has_save_after_lose && max_rank_keeping_save >= max_r.min(10);
+    let effective_win_rank = if my_sv.hp <= 1 && has_backed_save_for_win {
+        max_rank_keeping_save
+    } else {
+        max_r
+    };
+
+    let mut best_victim_score: Option<i32> = None;
+    let mut best_hostile_victim: Option<i32> = None;
+    for s in 0..SEAT_COUNT {
+        let victim = Seat(s);
+        if victim == target || !view_in_attack_range(view, target, victim) {
+            continue;
+        }
+        let v_sc = quhu_damage_victim_score(ctx, view, victim);
+        best_victim_score = Some(best_victim_score.map_or(v_sc, |cur| cur.max(v_sc)));
+        if ctx.hostility(victim) > 0 {
+            best_hostile_victim = Some(best_hostile_victim.map_or(v_sc, |cur| cur.max(v_sc)));
+        }
+    }
+
+    let jieming_draw = jieming_post_pindian_refill_draw(ctx, view, my_sv, Some(target));
+    let safe_for_loss = quhu_jieming_safe_hp(ctx.my_role(), my_sv.hp);
+
+    // 1-HP survival guard: losing Pindian at 1 HP triggers Dying before Jieming resolves.
+    if my_sv.hp <= 1
+        && !has_backed_save_for_win
+        && (max_r < 12 || (tv.hand_count >= 2 && max_r < 13) || best_hostile_victim.is_none())
+    {
+        return QuhuTargetEval {
+            combined: -60,
+            win_score: -60,
+            jieming_score: -60,
+        };
+    }
+
+    // Channel A: Win Pindian -> strip 1 card from `target` + redirect 1 Normal Damage in `target`'s range.
+    let win_outcome = if let Some(v_sc) = best_hostile_victim {
+        let damage_val = 40 + (v_sc / 4).clamp(5, 42);
+        let strip_val = if h_t > 0 {
+            if tv.hand_count <= 2 { 18 } else { 12 }
+        } else if h_t < -20 {
+            -16
+        } else {
+            0
+        };
+        damage_val + strip_val
+    } else if best_victim_score.is_none() {
+        if h_t > 0 { 16 } else { -35 }
+    } else if best_victim_score.is_some_and(|sc| sc > 0) {
+        20 + if h_t > 0 { 10 } else { 0 }
+    } else {
+        -45
+    };
+
+    let rank_adj = match effective_win_rank {
+        12..=13 => 16,
+        10..=11 => 8,
+        9 => 2,
+        7..=8 => {
+            if tv.hand_count >= 3 {
+                -18
+            } else {
+                -10
+            }
+        }
+        _ => -35,
+    };
+    let opp_cards_pen = -((i32::from(tv.hand_count).clamp(1, 5) - 1) * 4);
+    let loss_risk = if my_sv.hp <= 1 {
+        if has_backed_save_for_win { -28 } else { -55 }
+    } else if safe_for_loss && jieming_draw >= 2 {
+        10
+    } else if effective_win_rank <= 7 {
+        -22
+    } else if effective_win_rank <= 9 {
+        -12
+    } else {
+        0
+    };
+    let win_score = win_outcome + rank_adj + opp_cards_pen + loss_risk;
+
+    // Channel B: Intentional Pindian loss -> 1 Normal Damage -> Jieming card refill for self or ally.
+    let jieming_score = if safe_for_loss && jieming_draw >= 2 {
+        let base_draw = match jieming_draw {
+            2 => 42,
+            3 => 62,
+            _ => 74,
+        };
+        let target_adj = if h_t > 0 {
+            12
+        } else if h_t < -20 {
+            let t_cap = usize::from(tv.max_hp.clamp(0, 5) as u8);
+            if usize::from(tv.hand_count) < t_cap {
+                6
+            } else if tv.hand_count >= 3 {
+                -6
+            } else {
+                -18
+            }
+        } else {
+            2
+        };
+        let hp_adj = if my_sv.hp >= 3 {
+            10
+        } else if jieming_draw >= 3 || has_save_after_lose {
+            -4
+        } else {
+            -26
+        };
+        let lose_rank_adj = if min_r <= 5 {
+            8
+        } else if min_r <= 8 {
+            2
+        } else if min_r >= 10 {
+            -18
+        } else {
+            -6
+        };
+        let opp_beat_bonus = if tv.hand_count >= 2 { 6 } else { 0 };
+        let accidental_win_pen = if best_hostile_victim.is_none()
+            && best_victim_score.is_some_and(|sc| sc < 0)
+            && min_r >= 6
+        {
+            -15
+        } else {
+            0
+        };
+        base_draw + target_adj + hp_adj + lose_rank_adj + opp_beat_bonus + accidental_win_pen
+    } else {
+        -60
+    };
+
+    let mut combined = win_score.max(jieming_score);
+    if win_score > 20 && jieming_score > 20 {
+        combined += 8;
+    }
+    QuhuTargetEval {
+        combined: combined.clamp(-60, 92),
+        win_score,
+        jieming_score,
+    }
+}
+
+/// Generate bounded `SkillId::Quhu` target candidates covering both high-rank damage redirects
+/// (including neutral/allied higher-HP seats whose attack range covers hostile seats) and
+/// safe intentional-loss `Jieming` refill targets.
+fn collect_quhu_candidates(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    skill: &UsableSkillHint,
+    breadth: CandidateBreadth,
+    out: &mut Vec<Action>,
+) {
+    if skill.valid_targets.is_empty() {
+        return;
+    }
+    let mut scored: Vec<(QuhuTargetEval, Seat)> = skill
+        .valid_targets
+        .iter()
+        .copied()
+        .map(|t| (eval_quhu_target(ctx, view, my_sv, t), t))
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.combined
+            .cmp(&a.0.combined)
+            .then_with(|| a.1.0.cmp(&b.1.0))
+    });
+
+    let make_action = |t: Seat| Action::UseActiveSkill {
+        skill_id: SkillId::Quhu,
+        cards: Vec::new(),
+        targets: vec![t],
+        option: None,
+    };
+
+    if breadth.is_tree() {
+        if let Some(&(ev0, t0)) = scored.first()
+            && ev0.combined > 0
+        {
+            push_unique(out, make_action(t0));
+            if breadth.max_candidates() >= 2
+                && let Some(&(ev1, t1)) = scored.get(1)
+                && ev1.combined > 0
+                && ev0.combined - ev1.combined <= 12
+            {
+                push_unique(out, make_action(t1));
+            }
+        }
+        return;
+    }
+
+    let mut chosen: Vec<Seat> = Vec::with_capacity(3);
+    for &(ev, t) in scored.iter().take(2) {
+        if ev.combined > -20 && !chosen.contains(&t) {
+            chosen.push(t);
+        }
+    }
+    if chosen.len() < 3
+        && let Some(&(_, best_win_t)) =
+            scored
+                .iter()
+                .filter(|&&(ev, _)| ev.win_score > 0)
+                .max_by(|a, b| {
+                    a.0.win_score
+                        .cmp(&b.0.win_score)
+                        .then_with(|| b.1.0.cmp(&a.1.0))
+                })
+        && !chosen.contains(&best_win_t)
+    {
+        chosen.push(best_win_t);
+    }
+    if chosen.len() < 3
+        && let Some(&(_, best_jm_t)) = scored
+            .iter()
+            .filter(|&&(ev, _)| ev.jieming_score > 0)
+            .max_by(|a, b| {
+                a.0.jieming_score
+                    .cmp(&b.0.jieming_score)
+                    .then_with(|| b.1.0.cmp(&a.1.0))
+            })
+        && !chosen.contains(&best_jm_t)
+    {
+        chosen.push(best_jm_t);
+    }
+
+    for t in chosen {
+        push_unique(out, make_action(t));
+    }
+}
+
+fn score_quhu_action(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: &sgs_core::SeatPublicView,
+    targets: &[Seat],
+) -> i32 {
+    let Some(&target) = targets.first() else {
+        return -50;
+    };
+    eval_quhu_target(ctx, view, my_sv, target).combined
 }

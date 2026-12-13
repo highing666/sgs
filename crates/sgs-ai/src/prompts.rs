@@ -12,7 +12,9 @@ use sgs_core::{
 
 use crate::candidates::{CandidateBreadth, canonicalize_cards, trim_top_k_candidates};
 use crate::eval::{
-    EvalContext, equip_cards, equip_quality, is_masochism_general, seat_has_active_skill, seat_view,
+    EvalContext, equip_cards, equip_quality, is_masochism_general,
+    jieming_post_pindian_refill_draw, quhu_damage_victim_score, quhu_jieming_safe_hp,
+    seat_has_active_skill, seat_view,
 };
 use crate::observed::JudgeSource;
 
@@ -1205,6 +1207,9 @@ pub(crate) fn generate_select_cards_candidates(
     if *reason == SelectCardsReason::DiscardPhase && min_n >= 1 {
         return generate_discard_phase_candidates(ctx, view, selectable_cards, min_n, breadth);
     }
+    if *reason == SelectCardsReason::Pindian && min_n == 1 {
+        return generate_pindian_candidates(ctx, view, selectable_cards, breadth);
+    }
     if *reason == SelectCardsReason::AxeForceHit && min_n == 2 {
         return generate_axe_force_hit_candidates(
             ctx,
@@ -1246,6 +1251,170 @@ pub(crate) fn generate_select_cards_candidates(
         allow_pass.then_some(Action::Pass),
         |a| score_select_cards_action(ctx, view, a),
     )
+}
+
+#[inline]
+fn pindian_win_score(ctx: &EvalContext, id: CardId) -> i32 {
+    let def = card_def(id);
+    i32::from(def.rank.value()) * 14 - ctx.card_id_keep_value(id) / 2
+}
+
+#[inline]
+fn pindian_lose_score(ctx: &EvalContext, id: CardId) -> i32 {
+    let def = card_def(id);
+    i32::from(14u8.saturating_sub(def.rank.value())) * 14 - ctx.card_id_keep_value(id) / 2
+}
+
+/// Whether `my_sv` is initiating `Quhu` on its own turn with low-rank cards and safe HP so
+/// intentionally losing `Pindian` into `Jieming` card refill is the primary tactical intent.
+fn quhu_prefers_intentional_loss(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: Option<&sgs_core::SeatPublicView>,
+) -> bool {
+    let Some(sv) = my_sv else {
+        return false;
+    };
+    ctx.me() == Some(view.active_turn_seat)
+        && seat_has_active_skill(sv, SkillId::Quhu)
+        && seat_has_active_skill(sv, SkillId::Jieming)
+        && quhu_jieming_safe_hp(ctx.my_role(), sv.hp)
+        && ctx.my_max_hand_rank() <= 8
+        && jieming_post_pindian_refill_draw(ctx, view, sv, None) >= 2
+}
+
+fn score_pindian_card(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    my_sv: Option<&sgs_core::SeatPublicView>,
+    id: CardId,
+) -> i32 {
+    if quhu_prefers_intentional_loss(ctx, view, my_sv) {
+        return pindian_lose_score(ctx, id);
+    }
+    if my_sv.is_some_and(|sv| {
+        ctx.me() == Some(view.active_turn_seat)
+            && seat_has_active_skill(sv, SkillId::Quhu)
+            && sv.hp <= 1
+    }) {
+        let def = card_def(id);
+        return i32::from(def.rank.value()) * 20 - ctx.card_id_keep_value(id) / 6;
+    }
+    pindian_win_score(ctx, id)
+}
+
+/// Depth-aware `SelectCardsReason::Pindian` candidate generator preserving BOTH high-rank win
+/// anchors and low-rank lose/cheap-concede anchors even under tight `Tree(2..=3)` caps so
+/// SO-ISMCTS can compare high-rank damage redirects against intentional `Quhu` -> `Jieming` lines.
+fn generate_pindian_candidates(
+    ctx: &EvalContext,
+    view: &PlayerView,
+    selectable_cards: &[CardId],
+    breadth: CandidateBreadth,
+) -> Vec<Action> {
+    let cap = breadth.max_candidates();
+    let my_sv = ctx.me().map(|s| seat_view(view, s));
+    let mut unique: Vec<CardId> = Vec::with_capacity(selectable_cards.len());
+    for &id in selectable_cards {
+        if !unique.contains(&id) {
+            unique.push(id);
+        }
+    }
+    if unique.is_empty() {
+        return vec![Action::Pass];
+    }
+
+    let mut by_prior: Vec<(i32, CardId)> = unique
+        .iter()
+        .copied()
+        .map(|id| (score_pindian_card(ctx, view, my_sv, id), id))
+        .collect();
+    by_prior.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+
+    if unique.len() <= cap || cap == 1 {
+        return by_prior
+            .into_iter()
+            .take(cap)
+            .map(|(_, id)| Action::ConfirmCards { cards: vec![id] })
+            .collect();
+    }
+
+    let best_win = unique
+        .iter()
+        .copied()
+        .max_by(|&a, &b| {
+            pindian_win_score(ctx, a)
+                .cmp(&pindian_win_score(ctx, b))
+                .then_with(|| b.0.cmp(&a.0))
+        })
+        .expect("unique non-empty");
+    let best_lose = unique
+        .iter()
+        .copied()
+        .max_by(|&a, &b| {
+            pindian_lose_score(ctx, a)
+                .cmp(&pindian_lose_score(ctx, b))
+                .then_with(|| b.0.cmp(&a.0))
+        })
+        .expect("unique non-empty");
+    let pure_high = unique
+        .iter()
+        .copied()
+        .max_by(|&a, &b| {
+            card_def(a)
+                .rank
+                .value()
+                .cmp(&card_def(b).rank.value())
+                .then_with(|| ctx.card_id_keep_value(b).cmp(&ctx.card_id_keep_value(a)))
+                .then_with(|| b.0.cmp(&a.0))
+        })
+        .expect("unique non-empty");
+    let pure_low = unique
+        .iter()
+        .copied()
+        .min_by(|&a, &b| {
+            card_def(a)
+                .rank
+                .value()
+                .cmp(&card_def(b).rank.value())
+                .then_with(|| ctx.card_id_keep_value(a).cmp(&ctx.card_id_keep_value(b)))
+                .then_with(|| a.0.cmp(&b.0))
+        })
+        .expect("unique non-empty");
+
+    let mut chosen: Vec<CardId> = Vec::with_capacity(cap);
+    let prefer_lose = quhu_prefers_intentional_loss(ctx, view, my_sv);
+    let anchors = if prefer_lose {
+        [best_lose, best_win, pure_low, pure_high]
+    } else {
+        [best_win, best_lose, pure_high, pure_low]
+    };
+    for id in anchors {
+        if chosen.len() >= cap {
+            break;
+        }
+        if !chosen.contains(&id) {
+            chosen.push(id);
+        }
+    }
+    for &(_, id) in &by_prior {
+        if chosen.len() >= cap {
+            break;
+        }
+        if !chosen.contains(&id) {
+            chosen.push(id);
+        }
+    }
+
+    chosen.sort_by(|&a, &b| {
+        score_pindian_card(ctx, view, my_sv, b)
+            .cmp(&score_pindian_card(ctx, view, my_sv, a))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    chosen
+        .into_iter()
+        .map(|id| Action::ConfirmCards { cards: vec![id] })
+        .collect()
 }
 
 /// Core Window 3: Generic `Discard` `Phase` Top-6..8 tactical anchor generator.
@@ -1576,11 +1745,7 @@ pub(crate) fn score_select_cards_action(
                     500 - sum
                 }
                 SelectCardsReason::AmazingGrace => ctx.card_id_keep_value(cards[0]),
-                SelectCardsReason::Pindian => {
-                    let id = cards[0];
-                    let def = card_def(id);
-                    i32::from(def.rank.value()) * 14 - ctx.card_id_keep_value(id) / 2
-                }
+                SelectCardsReason::Pindian => score_pindian_card(ctx, view, my_sv, cards[0]),
                 SelectCardsReason::FireAttackShow | SelectCardsReason::DoubleSwordsDiscard => {
                     200 - ctx.card_id_keep_value(cards[0])
                 }
@@ -1991,12 +2156,13 @@ fn select_target_unit_score(
     match reason {
         SelectTargetsReason::Tuxi
         | SelectTargetsReason::QiaobianDraw
-        | SelectTargetsReason::QuhuDamage
         | SelectTargetsReason::LiyuDuel
         | SelectTargetsReason::Leiji
         | SelectTargetsReason::LuanwuSlash
         | SelectTargetsReason::TransferTarget
         | SelectTargetsReason::SkillTarget => h,
+
+        SelectTargetsReason::QuhuDamage => quhu_damage_victim_score(ctx, view, target),
 
         SelectTargetsReason::Jieming => {
             let cap = tv.max_hp.min(5);

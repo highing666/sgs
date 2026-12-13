@@ -4,9 +4,17 @@ use sgs_ai::{
     AiPreset, AiSeat, CandidateBreadth, EvalContext, SearchBudget, generate_candidates_with_breadth,
 };
 use sgs_core::{
-    Action, CardColor, CardId, CardKind, CardSpec, GeneralId, Phase, Role, ScenarioBuilder, Seat,
-    SkillId, Suit, ViewerScope, card_def, project_view, validate_action,
+    Action, CardColor, CardId, CardKind, CardSpec, GENERALS, GeneralId, Phase, Rank, Role,
+    ScenarioBuilder, Seat, SkillId, Suit, ViewerScope, card_def, project_view, validate_action,
 };
+
+fn general_by_code(code: &str) -> GeneralId {
+    GENERALS
+        .iter()
+        .find(|g| g.code == code)
+        .unwrap_or_else(|| panic!("unknown general code {code}"))
+        .id
+}
 
 fn assert_all_legal_and_unique(
     state: &sgs_core::GameState,
@@ -1669,5 +1677,422 @@ fn qiaobian_trigger_scores_positively_in_draw_and_play_and_move_dest_targets_cor
         ),
         "QiaobianMoveDest moving enemy EightDiagram MUST target Lord(0) or self(1), got {:?}",
         eq_dest_scored[0]
+    );
+}
+
+#[test]
+fn quhu_play_phase_includes_neutral_range_covering_targets_low_rank_jieming_and_1hp_guard() {
+    let xunyu = general_by_code("xunyu");
+
+    // Part A: Rebel xunyu at Seat(3) (3/3 HP) holding Q(12) + 2(2).
+    // No non-Lord roles are revealed, so Seat(1) and Seat(7) are neutral (hostility == 0),
+    // yet their attack range covers enemy Lord Seat(0) (hostility > 0).
+    // Quhu must emit Seat(1)/Seat(7) with positive prior score (not just Seat(0) via hostility > 0).
+    let mut runner_a = ScenarioBuilder::new(9340)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_general(Seat(3), xunyu)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hp(Seat(3), 3, 3)
+        .seat_hp(Seat(7), 4, 4)
+        .seat_hand(
+            Seat(3),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Heart, Rank(12)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(2)),
+            ],
+        )
+        .seat_hand(Seat(0), &[CardSpec::kind(CardKind::Jink)])
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .seat_hand(Seat(7), &[CardSpec::kind(CardKind::Jink)])
+        .start_at(Seat(3), Phase::Play)
+        .build();
+    let prompt_a = runner_a.expect_prompt(Seat(3));
+    let view_a = project_view(runner_a.state(), ViewerScope::Seat(Seat(3)));
+    let ai_a = AiSeat::new(Seat(3), AiPreset::Standard);
+    let scored_a = ai_a.top_k_candidates(&view_a, SearchBudget::FixedSimulations(64), 101);
+    let actions_a: Vec<Action> = scored_a.iter().map(|c| c.action.clone()).collect();
+    assert_all_legal_and_unique(runner_a.state(), &prompt_a, &actions_a, "Quhu Part A");
+
+    let quhu_seat1 = scored_a.iter().find(|c| {
+        c.action
+            == Action::UseActiveSkill {
+                skill_id: SkillId::Quhu,
+                cards: Vec::new(),
+                targets: vec![Seat(1)],
+                option: None,
+            }
+    });
+    let quhu_seat7 = scored_a.iter().find(|c| {
+        c.action
+            == Action::UseActiveSkill {
+                skill_id: SkillId::Quhu,
+                cards: Vec::new(),
+                targets: vec![Seat(7)],
+                option: None,
+            }
+    });
+    assert!(
+        quhu_seat1.is_some_and(|c| c.score > 0) || quhu_seat7.is_some_and(|c| c.score > 0),
+        "Rebel xunyu holding Q must include neutral Seat(1) or Seat(7) covering enemy Lord with positive score; got {:?}",
+        scored_a
+    );
+
+    // Part B: Loyalist xunyu at Seat(2) (3/3 HP) holding only low ranks (3, 2; max_rank < 9),
+    // while Lord Seat(0) has 0/5 cards (huge Jieming refill headroom).
+    // Quhu must still be emitted with positive score for safe self-damage -> Jieming refill.
+    let mut runner_b = ScenarioBuilder::new(9341)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_general(Seat(2), xunyu)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 5, 5)
+        .seat_hp(Seat(2), 3, 3)
+        .seat_hp(Seat(4), 4, 4)
+        .seat_hand(Seat(0), &[])
+        .seat_hand(
+            Seat(2),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(3)),
+                CardSpec::exact(CardKind::Jink, Suit::Heart, Rank(2)),
+            ],
+        )
+        .seat_hand(
+            Seat(4),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let prompt_b = runner_b.expect_prompt(Seat(2));
+    let view_b = project_view(runner_b.state(), ViewerScope::Seat(Seat(2)));
+    let ai_b = AiSeat::new(Seat(2), AiPreset::Standard);
+    let scored_b = ai_b.top_k_candidates(&view_b, SearchBudget::FixedSimulations(64), 102);
+    let actions_b: Vec<Action> = scored_b.iter().map(|c| c.action.clone()).collect();
+    assert_all_legal_and_unique(runner_b.state(), &prompt_b, &actions_b, "Quhu Part B");
+
+    let best_quhu_b = scored_b
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.action,
+                Action::UseActiveSkill {
+                    skill_id: SkillId::Quhu,
+                    ..
+                }
+            )
+        })
+        .max_by_key(|c| c.score);
+    assert!(
+        best_quhu_b.is_some_and(|c| c.score > 0),
+        "Healthy Loyalist xunyu with low ranks and 0-card Lord must score Quhu -> Jieming positively; got {:?}",
+        scored_b
+    );
+
+    // Part C: 1-HP xunyu without Peach/Alcohol recovery holding mid/low ranks (7, 2)
+    // must NOT score Quhu above EndPlayPhase (0).
+    let mut runner_c = ScenarioBuilder::new(9342)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_general(Seat(3), xunyu)
+        .enable_all_general_skills()
+        .seat_hp(Seat(3), 1, 3)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hand(
+            Seat(3),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(7)),
+                CardSpec::exact(CardKind::Jink, Suit::Heart, Rank(2)),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .start_at(Seat(3), Phase::Play)
+        .build();
+    let prompt_c = runner_c.expect_prompt(Seat(3));
+    let view_c = project_view(runner_c.state(), ViewerScope::Seat(Seat(3)));
+    let ai_c = AiSeat::new(Seat(3), AiPreset::Standard);
+    let scored_c = ai_c.top_k_candidates(&view_c, SearchBudget::FixedSimulations(64), 103);
+    let actions_c: Vec<Action> = scored_c.iter().map(|c| c.action.clone()).collect();
+    assert_all_legal_and_unique(runner_c.state(), &prompt_c, &actions_c, "Quhu Part C");
+
+    assert_eq!(
+        scored_c[0].action,
+        Action::EndPlayPhase,
+        "1-HP xunyu without Peach/Alcohol holding low/mid ranks must prefer EndPlayPhase over suicidal Quhu; got {:?}",
+        scored_c
+    );
+
+    // Part D: 1-HP xunyu holding [Peach(Heart, Q=12), Jink(Diamond, 2)] must NOT double-count
+    // the single Peach as both Q-rank Pindian ammo and post-Pindian dying recovery against a
+    // multi-card opponent: Peach heal (not suicidal Quhu) must top the prior, and Quhu must score <= 0.
+    let mut runner_d = ScenarioBuilder::new(9343)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_general(Seat(3), xunyu)
+        .enable_all_general_skills()
+        .seat_hp(Seat(3), 1, 3)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hand(
+            Seat(3),
+            &[
+                CardSpec::exact(CardKind::Peach, Suit::Heart, Rank(12)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(2)),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .start_at(Seat(3), Phase::Play)
+        .build();
+    let prompt_d = runner_d.expect_prompt(Seat(3));
+    let view_d = project_view(runner_d.state(), ViewerScope::Seat(Seat(3)));
+    let ai_d = AiSeat::new(Seat(3), AiPreset::Standard);
+    let scored_d = ai_d.top_k_candidates(&view_d, SearchBudget::FixedSimulations(64), 104);
+    assert_all_legal_and_unique(
+        runner_d.state(),
+        &prompt_d,
+        &scored_d
+            .iter()
+            .map(|c| c.action.clone())
+            .collect::<Vec<_>>(),
+        "Quhu Part D",
+    );
+    assert!(
+        scored_d
+            .iter()
+            .filter(|c| matches!(
+                c.action,
+                Action::UseActiveSkill {
+                    skill_id: SkillId::Quhu,
+                    ..
+                }
+            ))
+            .all(|c| c.score <= 0),
+        "1-HP xunyu with only [Peach(Q), Jink(2)] must not double-count Peach as both Pindian ammo and save; got {:?}",
+        scored_d
+    );
+}
+
+#[test]
+fn pindian_tree_candidates_preserve_win_and_lose_anchors_and_quhu_damage_scores_victims() {
+    let xunyu = general_by_code("xunyu");
+
+    // Part A: xunyu holding 4 cards [Q(12), 10, 6, 2] enters SelectCardsReason::Pindian.
+    // Even under CandidateBreadth::Tree(3), SO-ISMCTS must see BOTH the high-rank win card (Q)
+    // and the low-rank lose/Jieming card (2).
+    let mut runner_a = ScenarioBuilder::new(9345)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_general(Seat(2), xunyu)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 5, 5)
+        .seat_hp(Seat(2), 3, 3)
+        .seat_hp(Seat(4), 4, 4)
+        .seat_hand(Seat(0), &[])
+        .seat_hand(
+            Seat(2),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Heart, Rank(12)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(10)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(6)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(2)),
+            ],
+        )
+        .seat_hand(
+            Seat(4),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(8)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(9)),
+            ],
+        )
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let _ = runner_a.expect_prompt(Seat(2));
+    runner_a.act(
+        Seat(2),
+        Action::UseActiveSkill {
+            skill_id: SkillId::Quhu,
+            cards: Vec::new(),
+            targets: vec![Seat(4)],
+            option: None,
+        },
+    );
+    let pindian_prompt_a = runner_a.expect_prompt(Seat(2));
+    let view_a = project_view(runner_a.state(), ViewerScope::Seat(Seat(2)));
+    let ctx_a = EvalContext::from_view(&view_a, AiPreset::Standard);
+    let tree_a = generate_candidates_with_breadth(&ctx_a, &view_a, CandidateBreadth::Tree(3));
+    assert_all_legal_and_unique(
+        runner_a.state(),
+        &pindian_prompt_a,
+        &tree_a,
+        "Pindian Tree(3)",
+    );
+
+    let q_id = view_a
+        .my_hand
+        .iter()
+        .find(|c| c.rank == Rank(12))
+        .unwrap()
+        .id;
+    let two_id = view_a
+        .my_hand
+        .iter()
+        .find(|c| c.rank == Rank(2))
+        .unwrap()
+        .id;
+    assert!(
+        tree_a.contains(&Action::ConfirmCards { cards: vec![q_id] })
+            && tree_a.contains(&Action::ConfirmCards {
+                cards: vec![two_id]
+            }),
+        "Pindian Tree(3) must preserve both high-rank win (Q) and low-rank lose (2) anchors; got {:?}",
+        tree_a
+    );
+
+    // Part B: Healthy Loyalist xunyu holding ONLY low ranks [7, 5, 2] with a 0-card Lord ally
+    // enters Pindian -> prior / Tree(1) must prefer throwing lowest rank (2) to trigger Jieming.
+    let mut runner_b = ScenarioBuilder::new(9346)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_general(Seat(2), xunyu)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 5, 5)
+        .seat_hp(Seat(2), 3, 3)
+        .seat_hp(Seat(4), 4, 4)
+        .seat_hand(Seat(0), &[])
+        .seat_hand(
+            Seat(2),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(7)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(5)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(2)),
+            ],
+        )
+        .seat_hand(
+            Seat(4),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(8)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(9)),
+            ],
+        )
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let _ = runner_b.expect_prompt(Seat(2));
+    runner_b.act(
+        Seat(2),
+        Action::UseActiveSkill {
+            skill_id: SkillId::Quhu,
+            cards: Vec::new(),
+            targets: vec![Seat(4)],
+            option: None,
+        },
+    );
+    let _ = runner_b.expect_prompt(Seat(2));
+    let view_b = project_view(runner_b.state(), ViewerScope::Seat(Seat(2)));
+    let two_b = view_b
+        .my_hand
+        .iter()
+        .find(|c| c.rank == Rank(2))
+        .unwrap()
+        .id;
+    let ai_b = AiSeat::new(Seat(2), AiPreset::Standard);
+    let scored_b = ai_b.top_k_candidates(&view_b, SearchBudget::FixedSimulations(64), 104);
+    assert_eq!(
+        scored_b[0].action,
+        Action::ConfirmCards { cards: vec![two_b] },
+        "Low-rank Jieming Pindian prior must prefer lowest-rank card (2) over (7); got {:?}",
+        scored_b
+    );
+
+    // Part C: QuhuDamage victim selection — when no hostile seat is in pindian_target's range,
+    // healthy Loyalist xunyu (with Jieming refill headroom) must choose self over a 1-HP Lord ally!
+    let mut runner_c = ScenarioBuilder::new(9347)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Rebel)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_general(Seat(2), xunyu)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 1, 5)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hp(Seat(2), 3, 3)
+        .seat_hand(Seat(0), &[])
+        .seat_hand(
+            Seat(1),
+            &[CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(2))],
+        )
+        .seat_hand(
+            Seat(2),
+            &[CardSpec::exact(CardKind::Jink, Suit::Heart, Rank(13))],
+        )
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let _ = runner_c.expect_prompt(Seat(2));
+    runner_c.act(
+        Seat(2),
+        Action::UseActiveSkill {
+            skill_id: SkillId::Quhu,
+            cards: Vec::new(),
+            targets: vec![Seat(1)],
+            option: None,
+        },
+    );
+    let p_c1 = runner_c.expect_prompt(Seat(2));
+    let k_id = match p_c1.kind {
+        sgs_core::PromptKind::SelectCards {
+            selectable_cards, ..
+        } => selectable_cards[0],
+        other => panic!("expected Pindian SelectCards for Seat(2), got {other:?}"),
+    };
+    runner_c.act(Seat(2), Action::ConfirmCards { cards: vec![k_id] });
+    let p_c2 = runner_c.expect_prompt(Seat(1));
+    let opp_id = match p_c2.kind {
+        sgs_core::PromptKind::SelectCards {
+            selectable_cards, ..
+        } => selectable_cards[0],
+        other => panic!("expected Pindian SelectCards for Seat(1), got {other:?}"),
+    };
+    runner_c.act(
+        Seat(1),
+        Action::ConfirmCards {
+            cards: vec![opp_id],
+        },
+    );
+    let victim_prompt = runner_c.expect_prompt(Seat(2));
+    let view_c = project_view(runner_c.state(), ViewerScope::Seat(Seat(2)));
+    let ai_c = AiSeat::new(Seat(2), AiPreset::Standard);
+    let scored_c = ai_c.top_k_candidates(&view_c, SearchBudget::FixedSimulations(64), 105);
+    assert_all_legal_and_unique(
+        runner_c.state(),
+        &victim_prompt,
+        &scored_c
+            .iter()
+            .map(|c| c.action.clone())
+            .collect::<Vec<_>>(),
+        "QuhuDamage fallback",
+    );
+    assert_eq!(
+        scored_c[0].action,
+        Action::ConfirmTargets {
+            targets: vec![Seat(2)]
+        },
+        "QuhuDamage with only 1-HP Lord(0) and healthy Jieming self(2) in range must pick self(2), never kill 1-HP Lord; got {:?}",
+        scored_c
     );
 }

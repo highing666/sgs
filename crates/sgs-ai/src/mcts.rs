@@ -893,7 +893,7 @@ fn select_or_expand_interior(
             ) {
             EdgeKey::Exact(sc.action.clone())
         } else {
-            EdgeKey::Canonical(canonicalize_action(&sc.action))
+            EdgeKey::Canonical(canonicalize_action(&sc.action, &prompt.kind))
         };
         if !legal_entries.iter().any(|(k, _, _)| *k == key) {
             legal_entries.push((key, sc.action, priors[idx]));
@@ -1327,9 +1327,26 @@ fn alive_rebel_count(world: &SimWorld) -> u8 {
     n
 }
 
+/// Rank-tier buckets for canonicalizing another seat's `SelectCardsReason::Pindian` response
+/// inside `depth > 0` search trees without exploding across 40+ `CardKind` variants.
+const PINDIAN_RANK_TIER_LOW: u8 = 0;
+const PINDIAN_RANK_TIER_MID: u8 = 1;
+const PINDIAN_RANK_TIER_HIGH: u8 = 2;
+
+#[inline]
+const fn pindian_rank_tier(rank: u8) -> u8 {
+    if rank <= 5 {
+        PINDIAN_RANK_TIER_LOW
+    } else if rank <= 9 {
+        PINDIAN_RANK_TIER_MID
+    } else {
+        PINDIAN_RANK_TIER_HIGH
+    }
+}
+
 /// Strip hidden `CardId`s from another `Seat`'s interior `Action` into a canonical semantic key
 /// `(ActionTag, CardKind/SkillId, targets, recast, option, card_count)`.
-fn canonicalize_action(action: &Action) -> CanonicalActionKey {
+fn canonicalize_action(action: &Action, prompt_kind: &PromptKind) -> CanonicalActionKey {
     let mut key = CanonicalActionKey {
         tag: 0,
         card_kind: None,
@@ -1424,7 +1441,19 @@ fn canonicalize_action(action: &Action) -> CanonicalActionKey {
             key.tag = 9;
             key.card_count = cards.len().min(255) as u8;
             if cards.len() == 1 {
-                key.card_kind = Some(card_def(cards[0]).kind);
+                if matches!(
+                    prompt_kind,
+                    PromptKind::SelectCards {
+                        reason: SelectCardsReason::Pindian,
+                        ..
+                    }
+                ) {
+                    // For opponent Pindian responses, rank tier (low/mid/high) drives outcome;
+                    // keying by CardKind would explode into 40+ edges and saturate MAX_INTERIOR_EDGES.
+                    key.option = Some(pindian_rank_tier(card_def(cards[0]).rank.value()));
+                } else {
+                    key.card_kind = Some(card_def(cards[0]).kind);
+                }
             }
         }
         Action::ConfirmTargets { targets } => {

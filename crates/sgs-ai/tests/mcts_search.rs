@@ -8,9 +8,9 @@ use sgs_ai::{
 };
 use sgs_core::{
     Action, CardKind, CardSpec, EquipSlot, GeneralId, MatchConfig, Phase, PlayerView, PromptKind,
-    RecordingSink, Role, ScenarioBuilder, Seat, SeatDeterminizer, SimWorld, StepOutcome, Suit,
-    ViewerScope, apply_action, card_def, project_events, project_view, step_until_decision,
-    validate_action, verify_zero_leakage,
+    Rank, RecordingSink, Role, ScenarioBuilder, Seat, SeatDeterminizer, SimWorld, SkillId,
+    StepOutcome, Suit, ViewerScope, apply_action, card_def, project_events, project_view,
+    step_until_decision, validate_action, verify_zero_leakage,
 };
 
 #[test]
@@ -1561,4 +1561,399 @@ fn issue86_jieming_multi_point_damage_triggers_repeats_for_allies_and_passes_whe
         Action::Pass,
         "SO-ISMCTS must pass Jieming when only hostile Lord can draw"
     );
+}
+
+#[test]
+fn mcts_xunyu_uses_quhu_with_high_rank_to_redirect_damage_to_hostile_seat() {
+    let xunyu = general_by_code("xunyu");
+    let zhangliao = general_by_code("jie_zhangliao");
+
+    // Part A: Rebel xunyu at Seat(3) (3/3 HP) holding high ranks Q(12) and J(11).
+    // No non-Lord roles are revealed, so Seat(1) and Seat(7) are neutral (hostility == 0),
+    // yet both cover the enemy Lord Seat(0) (4/5 HP) in their attack range.
+    // SO-ISMCTS must activate Quhu targeting Seat(1) or Seat(7) rather than ending PlayPhase.
+    let runner_a = ScenarioBuilder::new(9871)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Loyalist)
+        .seat_role(Seat(6), Role::Renegade)
+        .seat_role(Seat(7), Role::Rebel)
+        .seat_general(Seat(0), zhangliao)
+        .seat_general(Seat(1), zhangliao)
+        .seat_general(Seat(3), xunyu)
+        .seat_general(Seat(7), zhangliao)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hp(Seat(3), 3, 3)
+        .seat_hp(Seat(7), 4, 4)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(Seat(1), &[CardSpec::kind(CardKind::Jink)])
+        .seat_hand(
+            Seat(3),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Heart, Rank(12)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(11)),
+            ],
+        )
+        .seat_hand(Seat(7), &[CardSpec::kind(CardKind::Jink)])
+        .start_at(Seat(3), Phase::Play)
+        .build();
+    let mut state_a = *runner_a.state();
+    let mut sink_a = RecordingSink::new();
+    let prompt_a = match step_until_decision(&mut state_a, &mut sink_a) {
+        StepOutcome::NeedDecision(p) => p,
+        other => panic!("expected PlayPhase for Seat(3), got {other:?}"),
+    };
+    let view_a = project_view(&state_a, ViewerScope::Seat(Seat(3)));
+    let det_a = SeatDeterminizer::from_state(&state_a, Seat(3));
+
+    for seed in [1001u64, 2002, 3003] {
+        let mut ai = AiSeat::new(Seat(3), AiPreset::Standard).with_worker_threads(Some(1));
+        let act = ai.decide(
+            &view_a,
+            Some(det_a),
+            SearchBudget::FixedSimulations(512),
+            seed,
+        );
+        assert!(validate_action(&state_a, &prompt_a, &act).is_ok());
+        assert!(
+            matches!(
+                &act,
+                Action::UseActiveSkill {
+                    skill_id: SkillId::Quhu,
+                    targets,
+                    ..
+                } if targets.len() == 1 && (targets[0] == Seat(1) || targets[0] == Seat(7))
+            ),
+            "Rebel xunyu holding Q/J must Quhu Seat(1) or Seat(7) to redirect damage onto Lord Seat(0) (seed={seed}); got {act:?}"
+        );
+    }
+
+    // Part B: Loyalist xunyu at Seat(2) (3/3 HP) holding Q(12) + J(11).
+    // Higher-HP Seat(4) (4/4 HP, 1 card) is adjacent to 2-HP enemy Seat(5) (2/4 HP, 0 cards).
+    // (Using 2 HP avoids handing Rebel Seat(4) a +3 Rebel-kill reward.)
+    // SO-ISMCTS must activate Quhu on Seat(4) rather than ending PlayPhase.
+    let runner_b = ScenarioBuilder::new(9872)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Loyalist)
+        .seat_role(Seat(3), Role::Renegade)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Rebel)
+        .seat_role(Seat(7), Role::Rebel)
+        .seat_general(Seat(2), xunyu)
+        .seat_general(Seat(4), zhangliao)
+        .seat_general(Seat(5), zhangliao)
+        .enable_all_general_skills()
+        .seat_hp(Seat(2), 3, 3)
+        .seat_hp(Seat(4), 4, 4)
+        .seat_hp(Seat(5), 2, 4)
+        .seat_hand(
+            Seat(2),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Heart, Rank(12)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(11)),
+            ],
+        )
+        .seat_hand(
+            Seat(4),
+            &[CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(3))],
+        )
+        .seat_hand(Seat(5), &[])
+        .start_at(Seat(2), Phase::Play)
+        .build();
+    let mut state_b = *runner_b.state();
+    let mut sink_b = RecordingSink::new();
+    let prompt_b = match step_until_decision(&mut state_b, &mut sink_b) {
+        StepOutcome::NeedDecision(p) => p,
+        other => panic!("expected PlayPhase for Seat(2), got {other:?}"),
+    };
+    let view_b = project_view(&state_b, ViewerScope::Seat(Seat(2)));
+    let det_b = SeatDeterminizer::from_state(&state_b, Seat(2));
+    for seed in [1001u64, 2002, 3003] {
+        let mut ai = AiSeat::new(Seat(2), AiPreset::Standard).with_worker_threads(Some(1));
+        let act = ai.decide(
+            &view_b,
+            Some(det_b),
+            SearchBudget::FixedSimulations(512),
+            seed,
+        );
+        assert!(validate_action(&state_b, &prompt_b, &act).is_ok());
+        assert_eq!(
+            act,
+            Action::UseActiveSkill {
+                skill_id: SkillId::Quhu,
+                cards: Vec::new(),
+                targets: vec![Seat(4)],
+                option: None,
+            },
+            "Loyalist xunyu holding Q/J must Quhu Seat(4) to damage 2-HP enemy Seat(5) (seed={seed})"
+        );
+    }
+}
+
+#[test]
+fn mcts_xunyu_uses_low_rank_quhu_for_jieming_refill_when_hp_is_safe() {
+    let xunyu = general_by_code("xunyu");
+    let zhangliao = general_by_code("jie_zhangliao");
+
+    // Healthy, well-defended Loyalist xunyu at Seat(7) (3/3 HP, RenwangShield + Jueying +1 Horse,
+    // acting right before Lord Seat(0)) holding only low ranks [3, 2] (max_rank < 9), while
+    // Lord Seat(0) (4/5 HP) is empty-handed (0/5 cards -> immediate +5 Jieming refill!) and
+    // Rebel Seat(4) (4/4 HP) holds 3 cards.
+    // SO-ISMCTS must activate Quhu (not EndPlayPhase), submit a low card in Pindian, and on loss
+    // trigger Jieming to refill Lord Seat(0).
+    let runner = ScenarioBuilder::new(9873)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Renegade)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Rebel)
+        .seat_role(Seat(6), Role::Rebel)
+        .seat_role(Seat(7), Role::Loyalist)
+        .seat_general(Seat(0), zhangliao)
+        .seat_general(Seat(4), zhangliao)
+        .seat_general(Seat(7), xunyu)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hp(Seat(4), 4, 4)
+        .seat_hp(Seat(7), 3, 3)
+        .seat_equip(Seat(7), CardSpec::kind(CardKind::RenwangShield))
+        .seat_equip(Seat(7), CardSpec::kind(CardKind::Jueying))
+        .seat_hand(Seat(0), &[])
+        .seat_hand(
+            Seat(4),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(10)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(9)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(8)),
+            ],
+        )
+        .seat_hand(
+            Seat(7),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(3)),
+                CardSpec::exact(CardKind::Jink, Suit::Heart, Rank(2)),
+            ],
+        )
+        .start_at(Seat(7), Phase::Play)
+        .build();
+    let mut state = *runner.state();
+    let mut sink = RecordingSink::new();
+    let play_prompt = match step_until_decision(&mut state, &mut sink) {
+        StepOutcome::NeedDecision(p) => p,
+        other => panic!("expected PlayPhase for Seat(7), got {other:?}"),
+    };
+    let view = project_view(&state, ViewerScope::Seat(Seat(7)));
+    let det = SeatDeterminizer::from_state(&state, Seat(7));
+
+    let mut chosen_quhu: Option<Action> = None;
+    for seed in [1001u64, 2002, 3003] {
+        let mut ai = AiSeat::new(Seat(7), AiPreset::Standard).with_worker_threads(Some(1));
+        let act = ai.decide(&view, Some(det), SearchBudget::FixedSimulations(512), seed);
+        assert!(validate_action(&state, &play_prompt, &act).is_ok());
+        assert!(
+            matches!(
+                act,
+                Action::UseActiveSkill {
+                    skill_id: SkillId::Quhu,
+                    ..
+                }
+            ),
+            "Healthy 3-HP Loyalist xunyu with low ranks and 0-card Lord acting next must activate Quhu -> Jieming (seed={seed}); got {act:?}"
+        );
+        if chosen_quhu.is_none() {
+            chosen_quhu = Some(act);
+        }
+    }
+
+    // Drive the chosen Quhu through Pindian -> Damage -> Jieming to verify full line coherence.
+    let quhu_act = chosen_quhu.unwrap();
+    let pindian_target = match &quhu_act {
+        Action::UseActiveSkill { targets, .. } => targets[0],
+        _ => unreachable!(),
+    };
+    apply_action(&mut state, quhu_act, &mut sink).unwrap();
+    let pindian_prompt = match step_until_decision(&mut state, &mut sink) {
+        StepOutcome::NeedDecision(p) => p,
+        other => panic!("expected Pindian prompt for Seat(7), got {other:?}"),
+    };
+    let pview = project_view(&state, ViewerScope::Seat(Seat(7)));
+    let pdet = SeatDeterminizer::from_state(&state, Seat(7));
+    let mut ai = AiSeat::new(Seat(7), AiPreset::Standard).with_worker_threads(Some(1));
+    let p_act = ai.decide(
+        &pview,
+        Some(pdet),
+        SearchBudget::FixedSimulations(256),
+        1001,
+    );
+    assert!(validate_action(&state, &pindian_prompt, &p_act).is_ok());
+    apply_action(&mut state, p_act, &mut sink).unwrap();
+
+    // Target submits its highest card so xunyu loses Pindian and enters Jieming.
+    let opp_prompt = match step_until_decision(&mut state, &mut sink) {
+        StepOutcome::NeedDecision(p) if p.seat == pindian_target => p,
+        other => panic!("expected Pindian prompt for {pindian_target:?}, got {other:?}"),
+    };
+    let opp_card = match &opp_prompt.kind {
+        PromptKind::SelectCards {
+            selectable_cards, ..
+        } => *selectable_cards
+            .iter()
+            .max_by_key(|&&cid| card_def(cid).rank.value())
+            .unwrap(),
+        other => panic!("expected SelectCards for {pindian_target:?}, got {other:?}"),
+    };
+    apply_action(
+        &mut state,
+        Action::ConfirmCards {
+            cards: vec![opp_card],
+        },
+        &mut sink,
+    )
+    .unwrap();
+
+    let trig_prompt = match step_until_decision(&mut state, &mut sink) {
+        StepOutcome::NeedDecision(p) => p,
+        other => panic!("expected ChooseTriggerSkill(Jieming), got {other:?}"),
+    };
+    let tview = project_view(&state, ViewerScope::Seat(Seat(7)));
+    let tdet = SeatDeterminizer::from_state(&state, Seat(7));
+    let trig_act = ai.decide(
+        &tview,
+        Some(tdet),
+        SearchBudget::FixedSimulations(256),
+        1001,
+    );
+    assert!(validate_action(&state, &trig_prompt, &trig_act).is_ok());
+    assert_eq!(
+        trig_act,
+        Action::TriggerSkill {
+            skill_id: SkillId::Jieming
+        },
+        "xunyu must trigger Jieming after intentional Quhu Pindian loss"
+    );
+    apply_action(&mut state, trig_act, &mut sink).unwrap();
+
+    let jieming_target_prompt = match step_until_decision(&mut state, &mut sink) {
+        StepOutcome::NeedDecision(p) => p,
+        other => panic!("expected SelectTargets(Jieming), got {other:?}"),
+    };
+    let jview = project_view(&state, ViewerScope::Seat(Seat(7)));
+    let jdet = SeatDeterminizer::from_state(&state, Seat(7));
+    let j_act = ai.decide(
+        &jview,
+        Some(jdet),
+        SearchBudget::FixedSimulations(256),
+        1001,
+    );
+    assert!(validate_action(&state, &jieming_target_prompt, &j_act).is_ok());
+    assert_eq!(
+        j_act,
+        Action::ConfirmTargets {
+            targets: vec![Seat(0)]
+        },
+        "Loyalist xunyu must Jieming-refill 0-card Lord Seat(0)"
+    );
+}
+
+#[test]
+fn mcts_xunyu_does_not_quhu_suicide_at_1hp_without_safe_recovery() {
+    let xunyu = general_by_code("xunyu");
+    let zhangliao = general_by_code("jie_zhangliao");
+
+    // 1-HP Rebel xunyu at Seat(3) without Peach/Alcohol recovery holding [9, 4] against
+    // 4-HP seats holding 3 cards each. Both HeuristicOnly and Standard SO-ISMCTS must end
+    // PlayPhase rather than recklessly suiciding via Quhu.
+    let runner = ScenarioBuilder::new(9874)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Loyalist)
+        .seat_role(Seat(6), Role::Renegade)
+        .seat_role(Seat(7), Role::Rebel)
+        .seat_general(Seat(0), zhangliao)
+        .seat_general(Seat(1), zhangliao)
+        .seat_general(Seat(3), xunyu)
+        .seat_general(Seat(7), zhangliao)
+        .enable_all_general_skills()
+        .seat_hp(Seat(0), 4, 5)
+        .seat_hp(Seat(1), 4, 4)
+        .seat_hp(Seat(3), 1, 3)
+        .seat_hp(Seat(7), 4, 4)
+        .seat_hand(
+            Seat(0),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .seat_hand(
+            Seat(1),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .seat_hand(
+            Seat(3),
+            &[
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(9)),
+                CardSpec::exact(CardKind::Jink, Suit::Diamond, Rank(4)),
+            ],
+        )
+        .seat_hand(
+            Seat(7),
+            &[
+                CardSpec::kind(CardKind::Jink),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Slash),
+            ],
+        )
+        .start_at(Seat(3), Phase::Play)
+        .build();
+    let mut state = *runner.state();
+    let mut sink = RecordingSink::new();
+    let prompt = match step_until_decision(&mut state, &mut sink) {
+        StepOutcome::NeedDecision(p) => p,
+        other => panic!("expected PlayPhase for Seat(3), got {other:?}"),
+    };
+    let view = project_view(&state, ViewerScope::Seat(Seat(3)));
+    let det = SeatDeterminizer::from_state(&state, Seat(3));
+
+    let mut h_ai = AiSeat::new(Seat(3), AiPreset::Standard)
+        .with_engine_mode(AiEngineMode::HeuristicOnly)
+        .with_worker_threads(Some(1));
+    assert_eq!(
+        h_ai.decide(&view, Some(det), SearchBudget::FixedSimulations(64), 1001),
+        Action::EndPlayPhase,
+        "HeuristicOnly 1-HP xunyu without recovery must not suicide with Quhu"
+    );
+
+    for seed in [1001u64, 2002, 3003] {
+        let mut ai = AiSeat::new(Seat(3), AiPreset::Standard).with_worker_threads(Some(1));
+        let act = ai.decide(&view, Some(det), SearchBudget::FixedSimulations(512), seed);
+        assert!(validate_action(&state, &prompt, &act).is_ok());
+        assert_eq!(
+            act,
+            Action::EndPlayPhase,
+            "SO-ISMCTS 1-HP xunyu without safe recovery must choose EndPlayPhase, never Quhu-suicide (seed={seed})"
+        );
+    }
 }
