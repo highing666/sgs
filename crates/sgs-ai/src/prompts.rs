@@ -2142,6 +2142,10 @@ pub(crate) fn score_select_targets_action(
     }
 }
 
+/// Minimum hostility required before `SkillId::Tuxi` steals from a target instead of drawing
+/// a fresh card from the draw pile (prevents stripping an uncertain/cooperative `Renegade`).
+const TUXI_HOSTILE_THRESHOLD: i32 = 18;
+
 fn select_target_unit_score(
     ctx: &EvalContext,
     view: &PlayerView,
@@ -2154,8 +2158,17 @@ fn select_target_unit_score(
     let tv = seat_view(view, target);
 
     match reason {
-        SelectTargetsReason::Tuxi
-        | SelectTargetsReason::QiaobianDraw
+        // `Tuxi` replaces drawing from the deck card-for-card, so stealing from a barely-positive
+        // uncertain/cooperative seat (e.g., likely Renegade counterbalancing LordTeam) is worse
+        // than drawing fresh from the deck; preserve full `h` for genuinely hostile seats.
+        SelectTargetsReason::Tuxi => {
+            if h > TUXI_HOSTILE_THRESHOLD {
+                h
+            } else {
+                h - TUXI_HOSTILE_THRESHOLD
+            }
+        }
+        SelectTargetsReason::QiaobianDraw
         | SelectTargetsReason::LiyuDuel
         | SelectTargetsReason::Leiji
         | SelectTargetsReason::LuanwuSlash
@@ -2478,7 +2491,17 @@ pub(crate) fn score_trigger_skill_action(
                 if has_non_hostile_target { 90 } else { -40 }
             }
 
-            SkillId::Fangzhu | SkillId::Fankui | SkillId::Tuxi | SkillId::Liyu => 82,
+            SkillId::Tuxi => {
+                let has_hostile_hand = view.seats.iter().any(|sv| {
+                    sv.alive
+                        && sv.seat != me
+                        && sv.hand_count > 0
+                        && ctx.hostility(sv.seat) > TUXI_HOSTILE_THRESHOLD
+                });
+                if has_hostile_hand { 82 } else { -20 }
+            }
+
+            SkillId::Fangzhu | SkillId::Fankui | SkillId::Liyu => 82,
 
             SkillId::Haoshi => {
                 if view.my_hand.len() <= 1 || ctx.has_strong_ally() {

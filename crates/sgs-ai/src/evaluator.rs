@@ -459,6 +459,10 @@ pub fn aggregate_faction_values(input: &BoardFactionInput, weights: &EvalWeights
         sigmoid(weights.faction_sigmoid_scale * (lord_team_strength - lord_threat))
     };
 
+    let raw_lord_team_strength = (lord_team_strength - lord_hp_bonus).max(0.0);
+    let lord_str = input.strengths[Seat::LORD.index()].max(0.0);
+    let remaining_loyalist_str = (raw_lord_team_strength - lord_str).max(0.0);
+
     let rebel = if !lord_alive {
         if renegade_alive && alive_count == 1 {
             0.0
@@ -468,7 +472,33 @@ pub fn aggregate_faction_values(input: &BoardFactionInput, weights: &EvalWeights
     } else if alive_rebels == 0 {
         0.0
     } else {
-        sigmoid(weights.faction_sigmoid_scale * (rebel_strength - lord_team_strength))
+        // Continuous three-Faction counterbalancing term: when `LordTeam` outweighs `Rebel`s in
+        // raw board strength while `Loyalist`s remain active (`remaining_loyalist_str > 0`) and
+        // `Lord` is not critical (`hp > 1`), a healthy `Renegade` slows `LordTeam` down and helps
+        // `Rebel`s survive. Gating with `min(deficit_gate, loyalist_gate)` (`D_0 = 5.0`,
+        // `Y_0 = 4.0`) and bounded `eff_renegade < 6.5` keeps the gate flat (`slope = 0`) across
+        // healthy `Loyalist` combat, keeps max ramp slope `0.22 * 6.4 / 4.0 = 0.352` (preserving
+        // strong attack gradient against `LordTeam` and strictly positive reward even for
+        // finishing a 1-HP empty-hand `Loyalist`, zero discontinuity cliffs), and vanishes cleanly
+        // in 3p `1v1v1` (avoiding stall draws), at `Lord` 1 HP, or when `Rebel`s lead.
+        let renegade_counter = if renegade_alive && weights.rebel_renegade_counter_weight > 0.0 {
+            let raw_lt_deficit = (raw_lord_team_strength - rebel_strength).max(0.0);
+            let deficit_gate = (raw_lt_deficit / 5.0).clamp(0.0, 1.0);
+            let loyalist_gate = (remaining_loyalist_str / 4.0).clamp(0.0, 1.0);
+            let lord_safety_gate = ((f32::from(input.lord_hp) - 1.0) / 2.0).clamp(0.0, 1.0);
+            let eff_renegade =
+                renegade_strength.min(6.0) + 0.1 * (renegade_strength - 6.0).clamp(0.0, 4.0);
+            weights.rebel_renegade_counter_weight
+                * lord_safety_gate
+                * deficit_gate.min(loyalist_gate)
+                * eff_renegade
+        } else {
+            0.0
+        };
+        sigmoid(
+            weights.faction_sigmoid_scale
+                * (rebel_strength - lord_team_strength + renegade_counter),
+        )
     };
 
     let renegade = if !renegade_alive || !lord_alive {
@@ -481,10 +511,7 @@ pub fn aggregate_faction_values(input: &BoardFactionInput, weights: &EvalWeights
             lord_alive,
             renegade_alive,
         );
-        let raw_lord_team_strength = (lord_team_strength - lord_hp_bonus).max(0.0);
         if phase_b {
-            let lord_str = input.strengths[Seat::LORD.index()].max(0.0);
-            let remaining_loyalist_str = (raw_lord_team_strength - lord_str).max(0.0);
             // In 1v1v1 (`Lord + 1 Rebel + Renegade`), Lord and Rebel fight each other so they do
             // not combine at full 1+1 strength against Renegade, while keeping `0.78x` weight on
             // the weaker opponent (strictly rewarding spending a `Slash` to damage either opponent

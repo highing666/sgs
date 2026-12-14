@@ -443,6 +443,7 @@ impl EvalContext {
         let mut expected_lt_power = 0.0f64;
         let mut expected_reb_power = 0.0f64;
         let mut expected_alive_rebels = 0.0f64;
+        let mut expected_alive_loyalists = 0.0f64;
         for s in 0..SEAT_COUNT {
             let sv = &view.seats[usize::from(s)];
             if !sv.alive {
@@ -465,6 +466,7 @@ impl EvalContext {
             expected_lt_power += (p_lord + p_loy) * power;
             expected_reb_power += p_reb * power;
             expected_alive_rebels += p_reb;
+            expected_alive_loyalists += p_loy;
         }
         let board_balance = HostilityBoardSummary {
             alive_count,
@@ -472,6 +474,7 @@ impl EvalContext {
             expected_lt_power,
             expected_reb_power,
             expected_alive_rebels,
+            expected_alive_loyalists,
         };
 
         let mut hostility = [0i32; SEAT_COUNT as usize];
@@ -891,6 +894,7 @@ struct HostilityBoardSummary {
     expected_lt_power: f64,
     expected_reb_power: f64,
     expected_alive_rebels: f64,
+    expected_alive_loyalists: f64,
 }
 
 fn renegade_lord_hostility(board: &HostilityBoardSummary) -> i32 {
@@ -954,6 +958,25 @@ fn lord_team_renegade_tier<T>(expected_alive_rebels: f64, many: T, single: T, no
     }
 }
 
+/// Continuous Rebel-vs-Renegade hostility weight driven by expected faction balance,
+/// remaining `Loyalist` presence, and `Lord` HP safety (symmetric to `lord_team_renegade_tier`).
+///
+/// - When `LordTeam` outweighs `Rebel`s while `Loyalist`s remain alive and `Lord` is not
+///   near death, `Renegade` is a vital counterbalance (modulated smoothly down toward `-18.0`,
+///   sparing `Renegade` from offensive/steal targeting without crossing the `<= -20` / `<= -30`
+///   ally-save/gift thresholds).
+/// - When `Rebel`s are even/ahead, no `Loyalist`s remain (`1v1v1`), or `Lord` is critical
+///   (`hp <= 1`), `Renegade` returns smoothly to standard rivalry (`+35.0`).
+#[inline]
+fn rebel_renegade_weight(board: &HostilityBoardSummary) -> f64 {
+    let lt_advantage = (board.expected_lt_power - board.expected_reb_power).max(0.0);
+    let power_factor = (lt_advantage / 4.0).clamp(0.0, 1.0);
+    let loyalist_factor = board.expected_alive_loyalists.clamp(0.0, 1.0);
+    let lord_safety_factor = ((f64::from(board.lord_hp) - 1.5) / 1.5).clamp(0.0, 1.0);
+    let coop = power_factor * loyalist_factor * lord_safety_factor;
+    35.0 - 53.0 * coop
+}
+
 fn compute_seat_hostility(
     me: Option<Seat>,
     my_role: Role,
@@ -984,7 +1007,7 @@ fn compute_seat_hostility(
             (Role::Rebel, Role::Lord) => 145,
             (Role::Rebel, Role::Loyalist) => 90,
             (Role::Rebel, Role::Rebel) => -80,
-            (Role::Rebel, Role::Renegade) => 35,
+            (Role::Rebel, Role::Renegade) => rebel_renegade_weight(board).round() as i32,
             (Role::Renegade, Role::Lord) => renegade_lord_hostility(board),
             (Role::Renegade, Role::Loyalist) => renegade_role_weights(board).0.round() as i32,
             (Role::Renegade, Role::Rebel) => renegade_role_weights(board).1.round() as i32,
@@ -1020,10 +1043,9 @@ fn compute_seat_hostility(
         Role::Rebel => {
             if target_is_lord {
                 145
-            } else if p_reb <= 1e-6 {
-                95
             } else {
-                (p_loy * 95.0 + p_reb * -75.0 + p_ren * 35.0).round() as i32
+                let rebel_ren_w = rebel_renegade_weight(board);
+                (p_loy * 95.0 + p_reb * -75.0 + p_ren * rebel_ren_w).round() as i32
             }
         }
         Role::Renegade => {
@@ -1037,7 +1059,7 @@ fn compute_seat_hostility(
     };
 
     let mut score = base;
-    if base > 0 {
+    if base >= 20 {
         if tv.hp <= 1 {
             score += 32;
         } else if tv.hp == 2 {

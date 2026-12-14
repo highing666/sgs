@@ -1957,3 +1957,431 @@ fn mcts_xunyu_does_not_quhu_suicide_at_1hp_without_safe_recovery() {
         );
     }
 }
+
+/// Shared 4-player (`Lord + Loyalist + lone Rebel + cooperative Renegade`) endgame prelude
+/// used by #88 regression tests: dead Seat(1) Loyalist and Seats(2..=4) Rebels, then Renegade
+/// Seat(5) visibly opposes LordTeam (Dismantlement + Slash on Loyalist Seat(7)) before
+/// advancing to lone Rebel Seat(6)'s turn.
+fn build_4p_lone_rebel_cooperative_renegade_endgame(
+    seed: u64,
+    lord_hp: i8,
+    lord_hand: &[CardSpec],
+    rebel_hand: &[CardSpec],
+    rebel_equips: &[CardSpec],
+    stop_at_tuxi: bool,
+) -> (
+    sgs_core::GameState,
+    Vec<sgs_core::ViewEvent>,
+    sgs_core::Prompt,
+) {
+    use sgs_core::{SelectTargetsReason, ViewEvent, project_events};
+
+    let sunquan = general_by_code("jie_sunquan");
+    let zhangliao = general_by_code("jie_zhangliao");
+    let zhaoyun = general_by_code("jie_zhaoyun");
+    let zhouyu = general_by_code("jie_zhouyu");
+    let guanyu = general_by_code("jie_guanyu");
+    let zhangfei = general_by_code("jie_zhangfei");
+    let ganning = general_by_code("jie_ganning");
+    let huanggai = general_by_code("jie_huanggai");
+
+    let mut builder = ScenarioBuilder::new(seed)
+        .seat_role(Seat(0), Role::Lord)
+        .seat_role(Seat(1), Role::Loyalist)
+        .seat_role(Seat(2), Role::Rebel)
+        .seat_role(Seat(3), Role::Rebel)
+        .seat_role(Seat(4), Role::Rebel)
+        .seat_role(Seat(5), Role::Renegade)
+        .seat_role(Seat(6), Role::Rebel)
+        .seat_role(Seat(7), Role::Loyalist)
+        .seat_general(Seat(0), sunquan)
+        .seat_general(Seat(1), guanyu)
+        .seat_general(Seat(2), zhangfei)
+        .seat_general(Seat(3), ganning)
+        .seat_general(Seat(4), huanggai)
+        .seat_general(Seat(5), zhaoyun)
+        .seat_general(Seat(6), zhangliao)
+        .seat_general(Seat(7), zhouyu)
+        .enable_all_general_skills()
+        .seat_dead(Seat(1))
+        .seat_dead(Seat(2))
+        .seat_dead(Seat(3))
+        .seat_dead(Seat(4))
+        .seat_hp(Seat(0), lord_hp, 5)
+        .seat_hp(Seat(5), 2, 4)
+        .seat_hp(Seat(6), 3, 4)
+        .seat_hp(Seat(7), 4, 4)
+        .seat_equip(Seat(0), CardSpec::kind(CardKind::EightDiagram))
+        .seat_equip(Seat(5), CardSpec::kind(CardKind::QinggangSword))
+        .seat_equip(Seat(5), CardSpec::kind(CardKind::EightDiagram))
+        .seat_equip(Seat(7), CardSpec::kind(CardKind::RenwangShield))
+        .seat_hand(Seat(0), lord_hand)
+        .seat_hand(
+            Seat(5),
+            &[
+                CardSpec::kind(CardKind::Dismantlement),
+                CardSpec::kind(CardKind::Dismantlement),
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .seat_hand(Seat(6), rebel_hand)
+        .seat_hand(
+            Seat(7),
+            &[
+                CardSpec::kind(CardKind::Slash),
+                CardSpec::kind(CardKind::Jink),
+            ],
+        )
+        .draw_pile_top(&[
+            CardSpec::kind(CardKind::Jink),
+            CardSpec::kind(CardKind::Jink),
+        ])
+        .start_at(Seat(5), Phase::Play);
+    for eq in rebel_equips {
+        builder = builder.seat_equip(Seat(6), *eq);
+    }
+
+    let runner = builder.build();
+    let mut state = *runner.state();
+    let mut history: Vec<ViewEvent> = Vec::new();
+    let init_generals = core::array::from_fn(|i| state.players[i].general);
+    let init_max_hps = core::array::from_fn(|i| state.players[i].max_hp);
+    history.push(ViewEvent::GeneralsRevealed {
+        generals: init_generals,
+        max_hps: init_max_hps,
+    });
+    for dead_s in [Seat(1), Seat(2), Seat(3), Seat(4)] {
+        history.push(ViewEvent::PlayerDied {
+            seat: dead_s,
+            role: state.players[dead_s.index()].role,
+            killer: None,
+        });
+    }
+
+    let mut sink = RecordingSink::new();
+    let drain =
+        |history: &mut Vec<ViewEvent>, state: &sgs_core::GameState, sink: &mut RecordingSink| {
+            history.extend(project_events(
+                state,
+                ViewerScope::Seat(Seat(6)),
+                sink.events(),
+            ));
+            *sink = RecordingSink::new();
+        };
+
+    let _ = step_until_decision(&mut state, &mut sink);
+    drain(&mut history, &state, &mut sink);
+
+    // Renegade Seat(5) Dismantles Lord Seat(0)'s armor (ruling out Loyalist under Bayesian
+    // inverse planning) and Loyalist Seat(7)'s RenwangShield, then Slashes Seat(7).
+    let dismantle_armor = |state: &mut sgs_core::GameState,
+                           history: &mut Vec<ViewEvent>,
+                           sink: &mut RecordingSink,
+                           target: Seat| {
+        let dis_card = state
+            .zones
+            .hand(Seat(5))
+            .iter()
+            .copied()
+            .find(|&c| card_def(c).kind == CardKind::Dismantlement)
+            .expect("Renegade holds Dismantlement");
+        apply_action(
+            state,
+            Action::UseCard {
+                cards: vec![dis_card],
+                targets: vec![target],
+                as_card: None,
+                recast: false,
+                skill_id: None,
+            },
+            sink,
+        )
+        .expect("Renegade dismantles target armor");
+        drain(history, state, sink);
+        loop {
+            match step_until_decision(state, sink) {
+                StepOutcome::NeedDecision(p) => {
+                    drain(history, state, sink);
+                    if p.seat == Seat(5) && matches!(p.kind, PromptKind::PlayPhase { .. }) {
+                        break;
+                    }
+                    if matches!(p.kind, PromptKind::ChooseZoneCard { .. }) {
+                        apply_action(
+                            state,
+                            Action::PickZoneCard {
+                                pick: sgs_core::ZoneCardPick::Equip {
+                                    slot: sgs_core::EquipSlot::Armor,
+                                },
+                            },
+                            sink,
+                        )
+                        .unwrap();
+                    } else {
+                        apply_action(state, Action::Pass, sink).unwrap();
+                    }
+                    drain(history, state, sink);
+                }
+                StepOutcome::Finished(res) => panic!("unexpected finish: {res:?}"),
+            }
+        }
+    };
+    dismantle_armor(&mut state, &mut history, &mut sink, Seat(0));
+    dismantle_armor(&mut state, &mut history, &mut sink, Seat(7));
+
+    // Renegade Seat(5) Slashes Loyalist Seat(7) (dealing 1 damage, Loyalist 4 -> 3 HP).
+    let ren_slash = state
+        .zones
+        .hand(Seat(5))
+        .iter()
+        .copied()
+        .find(|&c| card_def(c).kind == CardKind::Slash)
+        .expect("Renegade holds Slash");
+    apply_action(
+        &mut state,
+        Action::UseCard {
+            cards: vec![ren_slash],
+            targets: vec![Seat(7)],
+            as_card: None,
+            recast: false,
+            skill_id: None,
+        },
+        &mut sink,
+    )
+    .expect("Renegade slashes Loyalist");
+    drain(&mut history, &state, &mut sink);
+
+    // Advance into lone Rebel Seat(6)'s turn (either Tuxi SelectTargets or PlayPhase).
+    let target_prompt = loop {
+        match step_until_decision(&mut state, &mut sink) {
+            StepOutcome::NeedDecision(p) => {
+                drain(&mut history, &state, &mut sink);
+                if p.seat == Seat(5) && matches!(p.kind, PromptKind::PlayPhase { .. }) {
+                    apply_action(&mut state, Action::EndPlayPhase, &mut sink).unwrap();
+                    drain(&mut history, &state, &mut sink);
+                } else if p.seat == Seat(6)
+                    && let PromptKind::ChooseTriggerSkill { options, .. } = &p.kind
+                    && options.iter().any(|o| o.skill_id == SkillId::Tuxi)
+                {
+                    if stop_at_tuxi {
+                        apply_action(
+                            &mut state,
+                            Action::TriggerSkill {
+                                skill_id: SkillId::Tuxi,
+                            },
+                            &mut sink,
+                        )
+                        .unwrap();
+                    } else {
+                        apply_action(&mut state, Action::Pass, &mut sink).unwrap();
+                    }
+                    drain(&mut history, &state, &mut sink);
+                } else if p.seat == Seat(6)
+                    && ((stop_at_tuxi
+                        && matches!(
+                            p.kind,
+                            PromptKind::SelectTargets {
+                                reason: SelectTargetsReason::Tuxi,
+                                ..
+                            }
+                        ))
+                        || (!stop_at_tuxi && matches!(p.kind, PromptKind::PlayPhase { .. })))
+                {
+                    break p;
+                } else {
+                    apply_action(&mut state, Action::Pass, &mut sink).unwrap();
+                    drain(&mut history, &state, &mut sink);
+                }
+            }
+            StepOutcome::Finished(res) => panic!("unexpected finish: {res:?}"),
+        }
+    };
+
+    (state, history, target_prompt)
+}
+
+#[test]
+fn mcts_lone_rebel_tuxi_prioritizes_lord_and_loyalist_over_cooperative_renegade() {
+    // Case A: Lord(Seat 0), Loyalist(Seat 7), and Renegade(Seat 5) all hold cards.
+    // Lone Rebel jie_zhangliao MUST Tuxi [Seat(0), Seat(7)] (Lord + Loyalist), never Renegade.
+    let (state_a, history_a, prompt_a) = build_4p_lone_rebel_cooperative_renegade_endgame(
+        9881,
+        4,
+        &[
+            CardSpec::kind(CardKind::Jink),
+            CardSpec::kind(CardKind::Slash),
+        ],
+        &[CardSpec::kind(CardKind::Slash)],
+        &[],
+        true,
+    );
+    let view_a = project_view(&state_a, ViewerScope::Seat(Seat(6)));
+    let det_a = SeatDeterminizer::from_state(&state_a, Seat(6));
+    for seed in [1001u64, 2002, 3003] {
+        let mut ai = AiSeat::new(Seat(6), AiPreset::Standard).with_worker_threads(Some(1));
+        ai.rebuild_from_history(&history_a);
+        let act = ai.decide(
+            &view_a,
+            Some(det_a),
+            SearchBudget::FixedSimulations(512),
+            seed,
+        );
+        assert!(validate_action(&state_a, &prompt_a, &act).is_ok());
+        match act {
+            Action::ConfirmTargets { targets } => assert!(
+                !targets.is_empty() && targets.iter().all(|&t| t == Seat(0) || t == Seat(7)),
+                "SO-ISMCTS lone Rebel Tuxi must target only Lord/Loyalist ({{Seat(0), Seat(7)}}), never cooperative Renegade Seat(5) (seed={seed}, m5={:?}, m7={:?}); got {targets:?}",
+                ai.role_marginals(Role::Rebel)[5],
+                ai.role_marginals(Role::Rebel)[7],
+            ),
+            other => panic!("Expected Tuxi targets on Lord/Loyalist (seed={seed}), got {other:?}"),
+        }
+    }
+
+    // Case B: Lord(Seat 0) has 0 hand cards while Loyalist(Seat 7) and low-HP Renegade(Seat 5)
+    // both hold cards. Lone Rebel MUST Tuxi only [Seat(7)] (drawing 1 from deck) and spare Renegade!
+    let (state_b, history_b, prompt_b) = build_4p_lone_rebel_cooperative_renegade_endgame(
+        9882,
+        4,
+        &[],
+        &[CardSpec::kind(CardKind::Slash)],
+        &[],
+        true,
+    );
+    let view_b = project_view(&state_b, ViewerScope::Seat(Seat(6)));
+    let det_b = SeatDeterminizer::from_state(&state_b, Seat(6));
+    for seed in [1001u64, 2002, 3003] {
+        let mut ai = AiSeat::new(Seat(6), AiPreset::Standard).with_worker_threads(Some(1));
+        ai.rebuild_from_history(&history_b);
+        let act = ai.decide(
+            &view_b,
+            Some(det_b),
+            SearchBudget::FixedSimulations(512),
+            seed,
+        );
+        assert!(validate_action(&state_b, &prompt_b, &act).is_ok());
+        assert_eq!(
+            act,
+            Action::ConfirmTargets {
+                targets: vec![Seat(7)],
+            },
+            "SO-ISMCTS lone Rebel Tuxi with 0-card Lord must steal only from Loyalist Seat(7) and spare cooperative Renegade Seat(5) (seed={seed}); got {act:?}"
+        );
+    }
+}
+
+#[test]
+fn mcts_lone_rebel_play_phase_prioritizes_lord_team_over_cooperative_renegade_and_keeps_lord_kill()
+{
+    // 1. Slash: both Loyalist(Seat 7, 3 HP) and Renegade(Seat 5, 2 HP) are at distance 1,
+    //    while Lord(Seat 0, 4 HP) is out of range (dist 2). Lone Rebel must Slash Loyalist Seat(7).
+    let (state_slash, history_slash, prompt_slash) =
+        build_4p_lone_rebel_cooperative_renegade_endgame(
+            9883,
+            4,
+            &[CardSpec::kind(CardKind::Jink)],
+            &[CardSpec::kind(CardKind::Slash)],
+            &[],
+            false,
+        );
+    let view_slash = project_view(&state_slash, ViewerScope::Seat(Seat(6)));
+    let det_slash = SeatDeterminizer::from_state(&state_slash, Seat(6));
+    for seed in [1001u64, 2002, 3003] {
+        let mut ai = AiSeat::new(Seat(6), AiPreset::Standard).with_worker_threads(Some(1));
+        ai.rebuild_from_history(&history_slash);
+        let act = ai.decide(
+            &view_slash,
+            Some(det_slash),
+            SearchBudget::FixedSimulations(512),
+            seed,
+        );
+        assert!(validate_action(&state_slash, &prompt_slash, &act).is_ok());
+        match act {
+            Action::UseCard { targets, .. } => assert_eq!(
+                targets,
+                vec![Seat(7)],
+                "SO-ISMCTS lone Rebel must Slash Loyalist Seat(7), not lower-HP cooperative Renegade Seat(5) (seed={seed})"
+            ),
+            other => panic!("Expected Slash on Loyalist Seat(7) (seed={seed}), got {other:?}"),
+        }
+    }
+
+    // 2. Control trick (Dismantlement + Indulgence over hand limit): Lord(Seat 0),
+    //    Loyalist(Seat 7, equipped with RenwangShield), and Renegade(Seat 5, equipped with
+    //    EightDiagram + QinggangSword) are all legal targets. Lone Rebel must target Lord
+    //    Seat(0) or Loyalist Seat(7), never cooperative Renegade Seat(5).
+    let (state_ctrl, history_ctrl, prompt_ctrl) = build_4p_lone_rebel_cooperative_renegade_endgame(
+        9884,
+        4,
+        &[
+            CardSpec::kind(CardKind::Jink),
+            CardSpec::kind(CardKind::Slash),
+        ],
+        &[
+            CardSpec::kind(CardKind::Dismantlement),
+            CardSpec::kind(CardKind::Indulgence),
+        ],
+        &[],
+        false,
+    );
+    let view_ctrl = project_view(&state_ctrl, ViewerScope::Seat(Seat(6)));
+    let det_ctrl = SeatDeterminizer::from_state(&state_ctrl, Seat(6));
+    for seed in [1001u64, 2002, 3003] {
+        let mut ai = AiSeat::new(Seat(6), AiPreset::Standard).with_worker_threads(Some(1));
+        ai.rebuild_from_history(&history_ctrl);
+        let act = ai.decide(
+            &view_ctrl,
+            Some(det_ctrl),
+            SearchBudget::FixedSimulations(512),
+            seed,
+        );
+        assert!(validate_action(&state_ctrl, &prompt_ctrl, &act).is_ok());
+        match act {
+            Action::UseCard { targets, .. } => assert!(
+                targets == vec![Seat(0)] || targets == vec![Seat(7)],
+                "SO-ISMCTS lone Rebel control tricks must target Lord or Loyalist, never cooperative Renegade Seat(5) (seed={seed}); got {targets:?}"
+            ),
+            other => {
+                let cands =
+                    ai.top_k_candidates(&view_ctrl, SearchBudget::FixedSimulations(512), seed);
+                panic!(
+                    "Expected control trick on Lord or Loyalist (seed={seed}), got {other:?}; m5={:?}, m7={:?}, cands={cands:?}",
+                    ai.role_marginals(Role::Rebel)[5],
+                    ai.role_marginals(Role::Rebel)[7],
+                )
+            }
+        }
+    }
+
+    // 3. Clear Lord-kill line preservation: Lord(Seat 0) is at 1 HP with 0 cards and in range
+    //    via Chitu (-1 horse). Lone Rebel must immediately Slash Lord Seat(0) for the win!
+    let (state_kill, history_kill, prompt_kill) = build_4p_lone_rebel_cooperative_renegade_endgame(
+        9885,
+        1,
+        &[],
+        &[CardSpec::kind(CardKind::Slash)],
+        &[CardSpec::kind(CardKind::Chitu)],
+        false,
+    );
+    let view_kill = project_view(&state_kill, ViewerScope::Seat(Seat(6)));
+    let det_kill = SeatDeterminizer::from_state(&state_kill, Seat(6));
+    for seed in [1001u64, 2002, 3003] {
+        let mut ai = AiSeat::new(Seat(6), AiPreset::Standard).with_worker_threads(Some(1));
+        ai.rebuild_from_history(&history_kill);
+        let act = ai.decide(
+            &view_kill,
+            Some(det_kill),
+            SearchBudget::FixedSimulations(512),
+            seed,
+        );
+        assert!(validate_action(&state_kill, &prompt_kill, &act).is_ok());
+        match act {
+            Action::UseCard { targets, .. } => assert_eq!(
+                targets,
+                vec![Seat(0)],
+                "SO-ISMCTS lone Rebel must immediately finish 1-HP Lord Seat(0) (seed={seed})"
+            ),
+            other => panic!("Expected lethal Slash on Lord Seat(0) (seed={seed}), got {other:?}"),
+        }
+    }
+}

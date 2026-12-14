@@ -1612,3 +1612,204 @@ fn renegade_prefers_trimming_second_loyalist_over_killing_rebel_in_two_vs_two_mi
         "In 6p (Lord+2 Loy vs 2 Reb+Ren), trimming the 2nd Loyalist must strongly beat base and killing a Rebel: base={v_base}, trim_loy={v_trim_loy}, trim_reb={v_trim_reb}"
     );
 }
+
+#[test]
+fn rebel_value_reflects_renegade_counterbalancing_when_behind_lord_team() {
+    use sgs_ai::{BoardFactionInput, aggregate_faction_values};
+
+    let eval = StaticEvaluator::default();
+    // Keep non-viewer hands empty in the `SimWorld` probe so `SeatDeterminizer` does not
+    // re-shuffle hidden opponent hands when `Seat(6)` spends a `Slash`.
+    let build = |lord_hp: i8, loy_hp: i8, ren_hp: i8, reb_has_slash: bool| {
+        let mut b = ScenarioBuilder::new(70_325)
+            .seat_role(Seat(0), Role::Lord)
+            .seat_role(Seat(1), Role::Loyalist)
+            .seat_role(Seat(6), Role::Rebel)
+            .seat_role(Seat(7), Role::Renegade)
+            .seat_general(Seat(0), sgs_core::GeneralId(17))
+            .seat_general(Seat(1), sgs_core::GeneralId(11))
+            .seat_general(Seat(6), sgs_core::GeneralId(3))
+            .seat_general(Seat(7), sgs_core::GeneralId(20))
+            .seat_dead(Seat(2))
+            .seat_dead(Seat(3))
+            .seat_dead(Seat(4))
+            .seat_dead(Seat(5))
+            .seat_hp(Seat(0), lord_hp, 5)
+            .seat_hp(Seat(1), loy_hp, 4)
+            .seat_hp(Seat(6), 3, 4)
+            .seat_hp(Seat(7), ren_hp, 4)
+            .seat_hand(Seat(0), &[])
+            .seat_hand(Seat(1), &[])
+            .seat_hand(Seat(7), &[])
+            .start_at(Seat(6), Phase::Play);
+        if reb_has_slash {
+            b = b.seat_hand(
+                Seat(6),
+                &[
+                    CardSpec::kind(CardKind::Slash),
+                    CardSpec::kind(CardKind::Jink),
+                ],
+            );
+        } else {
+            b = b.seat_hand(Seat(6), &[CardSpec::kind(CardKind::Jink)]);
+        }
+        sample_world(b.build().state(), Seat(6), 325)
+    };
+
+    // Baseline 4p endgame: Lord(4 HP) + Loyalist(3 HP) vs lone Rebel(3 HP) + Renegade(3 HP).
+    let base = eval.evaluate(&build(4, 3, 3, true)).rebel;
+    let damage_ren = eval.evaluate(&build(4, 3, 2, true)).rebel;
+    let slash_loyalist = eval.evaluate(&build(4, 2, 3, false)).rebel;
+    let slash_lord = eval.evaluate(&build(3, 3, 3, false)).rebel;
+    let slash_ren = eval.evaluate(&build(4, 3, 2, false)).rebel;
+
+    assert!(
+        damage_ren < base,
+        "Damaging cooperative Renegade while behind LordTeam must strictly reduce Rebel utility: base={base}, damage_ren={damage_ren}"
+    );
+    assert!(
+        slash_lord > slash_loyalist && slash_loyalist > base && base > slash_ren,
+        "Priority order for lone Rebel must be Slash Lord > Slash Loyalist > Pass > Slash Renegade: lord={slash_lord}, loy={slash_loyalist}, base={base}, ren={slash_ren}"
+    );
+
+    // Direct `aggregate_faction_values` check (zero sampling noise): stealing 1 card (~0.8 strength)
+    // from Renegade (`Tuxi` [Loyalist, Renegade] vs [Loyalist]) must strictly decrease `rebel`,
+    // and `EvalWeights::rebel_renegade_counter_weight` must control the effect cleanly.
+    let mut roles = [Role::Rebel; 8];
+    roles[0] = Role::Lord;
+    roles[1] = Role::Loyalist;
+    roles[2] = Role::Loyalist;
+    roles[7] = Role::Renegade;
+    let alive = [true, true, false, false, false, false, true, true];
+    let make_input = |ren_str: f32| BoardFactionInput {
+        roles,
+        alive,
+        strengths: [7.0, 6.0, 0.0, 0.0, 0.0, 0.0, 6.0, ren_str],
+        lord_hp: 4,
+        lord_hand_len: 2,
+        renegade_sustain: 4.0,
+        renegade_early_exposure: 0.0,
+    };
+    let w_default = EvalWeights::default();
+    let v_keep_ren = aggregate_faction_values(&make_input(6.0), &w_default).rebel;
+    let v_steal_ren = aggregate_faction_values(&make_input(5.2), &w_default).rebel;
+    assert!(
+        v_steal_ren < v_keep_ren,
+        "Stripping 1 card from Renegade in 4p endgame must strictly lower FactionValues.rebel: keep={v_keep_ren}, steal={v_steal_ren}"
+    );
+
+    let w_zero = EvalWeights {
+        rebel_renegade_counter_weight: 0.0,
+        ..EvalWeights::default()
+    };
+    let v_zero_keep = aggregate_faction_values(&make_input(6.0), &w_zero).rebel;
+    let v_zero_steal = aggregate_faction_values(&make_input(5.2), &w_zero).rebel;
+    assert!(
+        (v_zero_keep - v_zero_steal).abs() < 1e-6 && v_keep_ren > v_zero_keep,
+        "Custom rebel_renegade_counter_weight=0 must disable counterbalancing cleanly: keep={v_keep_ren}, zero_keep={v_zero_keep}, zero_steal={v_zero_steal}"
+    );
+}
+
+#[test]
+fn rebel_value_stays_continuous_across_loyalist_elimination_and_preserves_lord_kill_lines() {
+    let eval = StaticEvaluator::default();
+
+    // 1. Eliminating the last 1-HP Loyalist while Renegade is healthy must strictly improve
+    //    Rebel utility (zero discontinuity cliff as loyalist_str -> 0).
+    let build_loy_kill = |loy_alive: bool| {
+        let mut b = ScenarioBuilder::new(70_326)
+            .seat_role(Seat(0), Role::Lord)
+            .seat_role(Seat(1), Role::Loyalist)
+            .seat_role(Seat(6), Role::Rebel)
+            .seat_role(Seat(7), Role::Renegade)
+            .seat_general(Seat(0), sgs_core::GeneralId(17))
+            .seat_general(Seat(1), sgs_core::GeneralId(11))
+            .seat_general(Seat(6), sgs_core::GeneralId(3))
+            .seat_general(Seat(7), sgs_core::GeneralId(20))
+            .seat_dead(Seat(2))
+            .seat_dead(Seat(3))
+            .seat_dead(Seat(4))
+            .seat_dead(Seat(5))
+            .seat_hp(Seat(0), 4, 5)
+            .seat_hp(Seat(1), 1, 4)
+            .seat_hp(Seat(6), 3, 4)
+            .seat_hp(Seat(7), 4, 4)
+            .seat_hand(Seat(1), &[])
+            .seat_hand(
+                Seat(7),
+                &[
+                    CardSpec::kind(CardKind::Jink),
+                    CardSpec::kind(CardKind::Slash),
+                    CardSpec::kind(CardKind::Peach),
+                ],
+            )
+            .start_at(Seat(6), Phase::Play);
+        if !loy_alive {
+            b = b.seat_dead(Seat(1));
+        }
+        sample_world(b.build().state(), Seat(6), 326)
+    };
+    let v_before_kill = eval.evaluate(&build_loy_kill(true)).rebel;
+    let v_after_kill = eval.evaluate(&build_loy_kill(false)).rebel;
+    assert!(
+        v_after_kill > v_before_kill,
+        "Killing the last 1-HP Loyalist while Renegade is healthy must strictly increase Rebel utility without a discontinuity cliff: before={v_before_kill}, after={v_after_kill}"
+    );
+
+    let build_endgame = |seed: u64, loy_hp: Option<i8>, lord_hp: i8, reb_hp: i8, ren_hp: i8| {
+        let mut b = ScenarioBuilder::new(seed)
+            .seat_role(Seat(0), Role::Lord)
+            .seat_role(Seat(1), Role::Loyalist)
+            .seat_role(Seat(6), Role::Rebel)
+            .seat_role(Seat(7), Role::Renegade)
+            .seat_general(Seat(0), sgs_core::GeneralId(17))
+            .seat_general(Seat(1), sgs_core::GeneralId(11))
+            .seat_general(Seat(6), sgs_core::GeneralId(3))
+            .seat_general(Seat(7), sgs_core::GeneralId(20))
+            .seat_dead(Seat(2))
+            .seat_dead(Seat(3))
+            .seat_dead(Seat(4))
+            .seat_dead(Seat(5))
+            .seat_hp(Seat(0), lord_hp, 5)
+            .seat_hp(Seat(6), reb_hp, 4)
+            .seat_hp(Seat(7), ren_hp, 4)
+            .start_at(Seat(6), Phase::Play);
+        if let Some(hp) = loy_hp {
+            b = b.seat_hp(Seat(1), hp, 4);
+        } else {
+            b = b.seat_dead(Seat(1));
+        }
+        sample_world(b.build().state(), Seat(6), seed)
+    };
+
+    // 2. When Lord is at 1 HP (near death), Renegade counterbalancing bonus must vanish so
+    //    Rebel focuses purely on killing Lord without distorting lethal lines.
+    let v_crit_ren4 = eval
+        .evaluate(&build_endgame(70_327, Some(4), 1, 3, 4))
+        .rebel;
+    let v_crit_ren1 = eval
+        .evaluate(&build_endgame(70_327, Some(4), 1, 3, 1))
+        .rebel;
+    assert!(
+        (v_crit_ren4 - v_crit_ren1).abs() < 1e-6,
+        "At Lord 1 HP, Renegade counterbalancing must vanish so lethal Lord lines are undistorted: ren4={v_crit_ren4}, ren1={v_crit_ren1}"
+    );
+
+    // 3. When Rebels are even or ahead in raw board strength (e.g. healthy Rebel vs equal Lord
+    //    with no Loyalists), Renegade counterbalancing must vanish cleanly (zero distortion).
+    let v_ahead_ren4 = eval.evaluate(&build_endgame(70_328, None, 3, 4, 4)).rebel;
+    let v_ahead_ren2 = eval.evaluate(&build_endgame(70_328, None, 3, 4, 2)).rebel;
+    assert!(
+        (v_ahead_ren4 - v_ahead_ren2).abs() < 1e-6,
+        "When Rebel outweighs LordTeam, Renegade counterbalancing must vanish: ren4={v_ahead_ren4}, ren2={v_ahead_ren2}"
+    );
+
+    // 4. In 3p 1v1v1 (0 Loyalists alive), even if Lord outweighs Rebel, Renegade is in Phase B
+    //    (a free-for-all rival), so counterbalancing must vanish to avoid 3p stall loops.
+    let v_3p_ren4 = eval.evaluate(&build_endgame(70_329, None, 5, 2, 4)).rebel;
+    let v_3p_ren2 = eval.evaluate(&build_endgame(70_329, None, 5, 2, 2)).rebel;
+    assert!(
+        (v_3p_ren4 - v_3p_ren2).abs() < 1e-6,
+        "In 3p 1v1v1 (0 Loyalists alive), Renegade counterbalancing must vanish: ren4={v_3p_ren4}, ren2={v_3p_ren2}"
+    );
+}

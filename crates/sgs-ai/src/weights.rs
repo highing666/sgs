@@ -142,6 +142,10 @@ pub struct EvalWeights {
     pub lord_survival_weight: f32,
     /// Sigmoid temperature mapping `LordTeam` vs `Rebel` strength delta into `[0.0, 1.0]`.
     pub faction_sigmoid_scale: f32,
+    /// Continuous three-`Faction` counterbalancing weight for `Renegade` strength inside
+    /// `FactionValues.rebel` when `LordTeam` outweighs `Rebel`s with `Loyalist`s alive and
+    /// `Lord` not near death.
+    pub rebel_renegade_counter_weight: f32,
 
     // --- Continuous two-phase Renegade control ---
     /// Phase A asymmetric steep penalty when `Rebel`s live and `Lord` `hp <= 2`.
@@ -258,6 +262,7 @@ impl Default for EvalWeights {
 
             lord_survival_weight: 1.00,
             faction_sigmoid_scale: 0.14,
+            rebel_renegade_counter_weight: 0.22,
 
             renegade_lord_danger_penalty: 3.60,
             renegade_lord_hp1_extra_penalty: 4.80,
