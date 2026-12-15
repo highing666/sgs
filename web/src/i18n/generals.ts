@@ -40,7 +40,7 @@ export const GENERAL_TEXT: Record<GeneralCode, GeneralText> = {
   },
   jie_zhenji: {
     name: "界甄姬",
-    brief: "倾国：黑手牌当【闪】；洛神：准备阶段连判收黑牌",
+    brief: "倾国：黑手牌当【闪】；洛神：准备阶段连判收黑牌且本回合不计入手牌上限",
   },
   xunyu: {
     name: "荀彧",

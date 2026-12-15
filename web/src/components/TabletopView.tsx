@@ -29,6 +29,7 @@ export function TabletopView() {
   const room = useRoomStore((s) => s.room);
   const myMemberId = useRoomStore((s) => s.myMemberId);
   const submitAction = useRoomStore((s) => s.submitAction);
+  const matchId = useTableStore((s) => s.matchId);
   const view = useTableStore((s) => s.view);
   const battleLog = useTableStore((s) => s.battleLog);
   const promptSession = useTableStore((s) => s.promptSession);
@@ -46,13 +47,15 @@ export function TabletopView() {
   const [govOpen, setGovOpen] = useState(false);
   const [skillsGuideOpen, setSkillsGuideOpen] = useState(false);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
+  const hasTable = Boolean(room && view);
+  const latestLogId = battleLog[battleLog.length - 1]?.id ?? null;
 
   useEffect(() => {
     const el = logContainerRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [battleLog.length]);
+  }, [hasTable, matchId, latestLogId]);
 
   if (!room || !view) {
     return (

@@ -74,7 +74,7 @@ export const SKILL_DICT: Record<SkillId, SkillInfo> = {
   Qingguo: { name: "倾国", desc: "可将黑色手牌当【闪】使用或打出" },
   Luoshen: {
     name: "洛神",
-    desc: "准备阶段可连续判定，黑色牌收入手牌直至判出红色牌",
+    desc: "准备阶段可连续判定，黑色牌收入手牌直至判出红色牌；以此法获得的牌本回合不计入手牌上限",
   },
   Quhu: {
     name: "驱虎",
